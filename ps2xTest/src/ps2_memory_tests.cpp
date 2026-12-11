@@ -1154,6 +1154,30 @@ void register_ps2_memory_tests()
             t.Equals(order[2], static_cast<uint8_t>(0x33u), "PATH3 should be drained third");
         });
 
+        // MKSM: patch 0057
+        tc.Run("GIF arbiter sends a PATH1 packet into an empty queue at once, and still by priority otherwise", [](TestCase &t)
+        {
+            std::vector<uint8_t> order;
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                if (data && sizeBytes > 0u)
+                    order.push_back(data[0]);
+            });
+            std::vector<uint8_t> p1(16u, 0x11u);
+            const std::vector<uint8_t> p3(16u, 0x33u);
+            arbiter.submit(GifPathId::Path1, p1.data(), static_cast<uint32_t>(p1.size()));
+            t.Equals(order.size(), static_cast<size_t>(1u), "a PATH1 packet into an empty queue should be sent at once");
+            t.IsTrue(arbiter.empty(), "the packet sent at once should not stay queued");
+            arbiter.submit(GifPathId::Path3, p3.data(), static_cast<uint32_t>(p3.size()));
+            p1.assign(16u, 0x12u);
+            arbiter.submit(GifPathId::Path1, p1.data(), static_cast<uint32_t>(p1.size()));
+            p1.assign(16u, 0x00u); // the queued packet is a copy
+            t.Equals(order.size(), static_cast<size_t>(1u), "a PATH1 packet behind a queued one should wait for the drain");
+            arbiter.drain();
+            t.IsTrue(order.size() == 3u && order[1] == 0x12u && order[2] == 0x33u,
+                     "the drain should send PATH1 before PATH3");
+        });
+
         tc.Run("VIF DIRECTHL stalls behind queued PATH3 IMAGE packets", [](TestCase &t)
         {
             PS2Memory mem;

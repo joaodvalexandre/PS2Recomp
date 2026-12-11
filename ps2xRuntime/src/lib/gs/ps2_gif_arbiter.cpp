@@ -24,6 +24,14 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     if (!data || sizeBytes < 16 || !m_processFn)
         return;
 
+    // MKSM: a PATH1 packet into an empty queue is drawn first whatever is queued after it before the next drain
+    // (PATH1 has the highest priority and the sort is stable): it goes to the GS at once, without a copy
+    if (pathId == GifPathId::Path1 && m_queue.empty())
+    {
+        m_processFn(pathId, data, sizeBytes);
+        return;
+    }
+
     GifArbiterPacket pkt;
     pkt.pathId = pathId;
     pkt.path2DirectHl = (pathId == GifPathId::Path2) && path2DirectHl;
