@@ -11,6 +11,7 @@
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
+#include "ps2_frame_counter.h"
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
 
@@ -91,6 +92,8 @@ namespace
     constexpr uint32_t kGuestHeapDefaultAlignment = 16u;
     constexpr uint32_t kGuestHeapSafetyPad = 0x1000u;
     constexpr uint32_t kGuestHeapHardLimit = 0x01F00000u;
+
+    std::string g_windowTitle; // MKSM: the title given to initialize(), extended with the frame counter
 
     constexpr uint32_t COP0_CAUSE_EXCCODE_MASK = 0x0000007Cu;
     constexpr uint32_t COP0_CAUSE_BD = 0x80000000u;
@@ -728,6 +731,7 @@ bool PS2Runtime::initialize(const char *title)
             std::cerr << "Failed to bind runtime core subsystems" << std::endl;
             return false;
         }
+        g_windowTitle = title ? title : ""; // MKSM: frame counter
 #if defined(PLATFORM_VITA)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
@@ -2363,6 +2367,7 @@ void PS2Runtime::run()
     UnloadImage(blank);
 
     std::atomic<bool> gameThreadFinished{false};
+    ps2_frame_counter::reset(); // MKSM: the EE scheduler counts the displayed frames from here on
 
     std::thread gameThread([&]()
                            {
@@ -2384,6 +2389,9 @@ void PS2Runtime::run()
             std::cerr << "Error during program execution: unknown exception" << std::endl;
         }
         gameThreadFinished.store(true, std::memory_order_release); });
+
+    // MKSM: the window title shows the displayed frames and their rate, refreshed twice a second.
+    ps2_frame_counter::RateTracker frameRate;
 
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
@@ -2420,6 +2428,15 @@ void PS2Runtime::run()
 
             }
         });
+#if !defined(PLATFORM_VITA)
+        {
+            const uint64_t frames = ps2_frame_counter::displayedFrames();
+            if (frameRate.refresh(frames, GetTime()))
+            {
+                SetWindowTitle(ps2_frame_counter::windowTitle(g_windowTitle, frames, frameRate.fps()).c_str());
+            }
+        }
+#endif
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);

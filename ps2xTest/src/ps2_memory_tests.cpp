@@ -1,5 +1,6 @@
 #include "MiniTest.h"
 #include "runtime/ps2_memory.h"
+#include "ps2_frame_counter.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "ps2_runtime.h"
@@ -177,6 +178,34 @@ void register_ps2_memory_tests()
 
             mem.write32(0x30103000u, 0x2468ACE0u);
             t.Equals(mem.read32(0x00103000u), 0x2468ACE0u, "writes through 0x3010 alias should land in base RDRAM");
+        });
+
+        // MKSM: the window title frame counter counts the vertical blanks at which a display buffer register
+        // changed, whichever path wrote it (privileged register store, sceGsSwapDBuff handler, GIF packet).
+        tc.Run("display buffer flips between vblanks count the displayed frames", [](TestCase &t)
+        {
+            ps2_frame_counter::reset();
+            ps2_frame_counter::noteVBlank(0x1400u, 0x1400u);
+            t.Equals(ps2_frame_counter::displayedFrames(), 0ull, "the first vblank only records the buffers");
+            ps2_frame_counter::noteVBlank(0x1400u, 0x1400u);
+            t.Equals(ps2_frame_counter::displayedFrames(), 0ull, "the same buffer again is not a frame");
+            ps2_frame_counter::noteVBlank(0x1450u, 0x1400u);
+            ps2_frame_counter::noteVBlank(0x1400u, 0x1400u);
+            t.Equals(ps2_frame_counter::displayedFrames(), 2ull, "each flip of DISPFB1 is a displayed frame");
+            ps2_frame_counter::noteVBlank(0x1400u, 0x1450u);
+            t.Equals(ps2_frame_counter::displayedFrames(), 3ull, "a flip of DISPFB2 counts as well");
+            ps2_frame_counter::noteVBlank(0x1450u, 0x1400u);
+            t.Equals(ps2_frame_counter::displayedFrames(), 4ull, "both circuits flipping at once is one frame");
+
+            t.Equals(ps2_frame_counter::windowTitle("PS2-Recomp | X", 1234u, 49.96),
+                     std::string("PS2-Recomp | X | frame 1234 | 50.0 fps"), "title format");
+
+            ps2_frame_counter::RateTracker rate;
+            t.IsTrue(rate.refresh(0u, 10.0), "the first refresh updates the title");
+            t.IsFalse(rate.refresh(10u, 10.25), "no refresh before the interval has elapsed");
+            t.IsTrue(rate.refresh(30u, 11.0), "refresh after the interval");
+            t.Equals(rate.fps(), 30.0, "30 frames in one second");
+            ps2_frame_counter::reset();
         });
 
         tc.Run("translateAddress handles kseg and uncached aliases", [](TestCase &t)
