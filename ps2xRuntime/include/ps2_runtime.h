@@ -440,6 +440,10 @@ public:
 
     inline GS &gs() { return m_gs; }
     inline const GS &gs() const { return m_gs; }
+    // MKSM: the aspect the host window shows the PS2 picture at (ps2_host_aspect.h): 4:3, a TV's, by default; 0
+    // fills the window. shownDisplayAspect is the one in use, the window's own while the picture fills it.
+    void setDisplayAspect(float aspect) { m_displayAspect.store(aspect, std::memory_order_relaxed); }
+    float shownDisplayAspect() const { return m_shownDisplayAspect.load(std::memory_order_relaxed); }
     inline GifArbiter &gifArbiter() { return m_gifArbiter; }
     inline const GifArbiter &gifArbiter() const { return m_gifArbiter; }
     inline VU1Interpreter &vu0() { return m_vu0; }
@@ -519,6 +523,8 @@ private:
     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
     std::atomic<bool> m_missingFunctionReported{false};
     std::atomic<bool> m_stopRequested{false};
+    std::atomic<float> m_displayAspect{4.0f / 3.0f};      // MKSM: see setDisplayAspect
+    std::atomic<float> m_shownDisplayAspect{4.0f / 3.0f}; // MKSM
     DebugUiCallback m_debugUiInitCallback = nullptr;
     DebugUiCallback m_debugUiDrawCallback = nullptr;
     DebugUiCallback m_debugUiShutdownCallback = nullptr;

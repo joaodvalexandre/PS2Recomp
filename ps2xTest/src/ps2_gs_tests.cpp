@@ -11,6 +11,7 @@
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
+#include "ps2_host_aspect.h"
 
 #include <atomic>
 #include <chrono>
@@ -4352,6 +4353,22 @@ void register_ps2_gs_tests()
             std::vector<uint8_t> resized(16u, 0x70u);
             blend.apply(resized, 2u, 2u, 80u);
             t.Equals(static_cast<uint32_t>(resized[0]), 0x70u, "a new frame size should start over");
+        });
+
+        // MKSM: the window shows a PS2 frame at its display aspect, as large as it fits and centred; 0 fills the window.
+        // The picture was scaled with square pixels, so a 640x448 frame came out 1.43:1 instead of a TV's 4:3.
+        tc.Run("the host picture keeps its display aspect in any window", [](TestCase &t)
+        {
+            const auto approx = [](float a, float b) { return a - b < 0.01f && b - a < 0.01f; };
+            const Ps2HostPictureRect wide = ps2HostPictureRect(1920.0f, 1080.0f, 4.0f / 3.0f);
+            t.IsTrue(approx(wide.width, 1440.0f) && approx(wide.height, 1080.0f), "a 4:3 picture in a 16:9 window is pillarboxed");
+            t.IsTrue(approx(wide.x, 240.0f) && approx(wide.y, 0.0f), "the pillarboxed picture is centred");
+            const Ps2HostPictureRect tall = ps2HostPictureRect(640.0f, 960.0f, 16.0f / 9.0f);
+            t.IsTrue(approx(tall.width, 640.0f) && approx(tall.height, 360.0f), "a 16:9 picture in a tall window is letterboxed");
+            t.IsTrue(approx(tall.x, 0.0f) && approx(tall.y, 300.0f), "the letterboxed picture is centred");
+            const Ps2HostPictureRect fill = ps2HostPictureRect(1000.0f, 500.0f, 0.0f);
+            t.IsTrue(approx(fill.width, 1000.0f) && approx(fill.height, 500.0f) && approx(fill.x, 0.0f) && approx(fill.y, 0.0f),
+                     "aspect 0 fills the window");
         });
 
         // MKSM: sceGsSetDefDispEnv fills PMODE and SMODE2 like libgraph, so that sceGsPutDispEnv of a fresh

@@ -13,6 +13,7 @@
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
 #include "ps2_frame_counter.h"
+#include "ps2_host_aspect.h"
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
 
@@ -48,8 +49,9 @@ static constexpr uint32_t DEFAULT_FB_ADDR = (PS2_RAM_SIZE - DEFAULT_FB_SIZE - 0x
 static constexpr int HOST_WINDOW_WIDTH = 960;
 static constexpr int HOST_WINDOW_HEIGHT = 544;
 #else
-static constexpr int HOST_WINDOW_WIDTH = FB_WIDTH;
-static constexpr int HOST_WINDOW_HEIGHT = DEFAULT_DISPLAY_HEIGHT;
+// MKSM: a 4:3 window, the TV picture at 1.5 times 640x480 (it was 640x448, square pixels); it can be resized.
+static constexpr int HOST_WINDOW_WIDTH = 960;
+static constexpr int HOST_WINDOW_HEIGHT = 720;
 #endif
 struct ElfHeader
 {
@@ -2458,15 +2460,14 @@ void PS2Runtime::run()
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
         const float screenWidth = static_cast<float>(GetScreenWidth());
         const float screenHeight = static_cast<float>(GetScreenHeight());
-        const float scale = std::min(screenWidth / srcWidth, screenHeight / srcHeight);
-        const float dstWidth = srcWidth * scale;
-        const float dstHeight = srcHeight * scale;
+        // MKSM: PS2 frames do not have square pixels: the picture is shown at the display aspect (4:3 unless
+        // setDisplayAspect chose another; 0 fills the window), letterboxed or pillarboxed in the window.
+        const Ps2HostPictureRect picture =
+            ps2HostPictureRect(screenWidth, screenHeight, m_displayAspect.load(std::memory_order_relaxed));
+        m_shownDisplayAspect.store(picture.height > 0.0f ? picture.width / picture.height : 4.0f / 3.0f,
+                                   std::memory_order_relaxed);
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
-        const Rectangle dstRect{
-            (screenWidth - dstWidth) * 0.5f,
-            (screenHeight - dstHeight) * 0.5f,
-            dstWidth,
-            dstHeight};
+        const Rectangle dstRect{picture.x, picture.y, picture.width, picture.height};
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
