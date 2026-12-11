@@ -559,6 +559,14 @@ namespace ps2_syscalls
 
         if (runtime)
         {
+            // MKSM: with a private guest heap the runtime's allocator stays where it is: the game's heap is recorded
+            // (EndOfHeap reports its end) and its base given back.
+            if (runtime->hasPrivateGuestHeap())
+            {
+                runtime->recordGameHeap(heapBase, heapLimit);
+                setReturnU32(ctx, heapBase);
+                return;
+            }
             runtime->configureGuestHeap(heapBase, heapLimit);
 
             PS2_IF_AGRESSIVE_LOGS({
@@ -586,7 +594,7 @@ namespace ps2_syscalls
         static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
 
         const uint32_t ret = runtime
-                                 ? runtime->guestHeapLimit()
+                                 ? runtime->gameHeapLimit() // MKSM: the game's heap, also with a private guest heap
                                  : kDefaultGuestHeapEnd;
 
         setReturnU32(ctx, ret);

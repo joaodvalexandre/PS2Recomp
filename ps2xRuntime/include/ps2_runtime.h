@@ -376,6 +376,14 @@ public:
     void handleTLBP(uint8_t *rdram, R5900Context *ctx);
     void clearLLBit(R5900Context *ctx);
     void configureGuestHeap(uint32_t guestBase, uint32_t guestLimit = PS2_RAM_SIZE);
+    // MKSM: setPrivateGuestHeap puts the runtime's own guest allocations (guestMalloc: SIF command packets, GS
+    // upload packets...) in [guestBase, guestLimit) for good; SetupHeap then only records the game's heap, whose end
+    // EndOfHeap reports (gameHeapLimit). Sharing the heap SetupHeap names overwrote the data of a game whose own malloc
+    // manages it.
+    void setPrivateGuestHeap(uint32_t guestBase, uint32_t guestLimit);
+    bool hasPrivateGuestHeap() const;
+    void recordGameHeap(uint32_t base, uint32_t limit);
+    uint32_t gameHeapLimit() const;
     uint32_t guestMalloc(uint32_t size, uint32_t alignment = 16u);
     uint32_t guestCalloc(uint32_t count, uint32_t size, uint32_t alignment = 16u);
     uint32_t guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t alignment = 16u);
@@ -517,6 +525,8 @@ private:
     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
     bool m_guestHeapConfigured = false;
+    bool m_guestHeapPrivate = false;       // MKSM: see setPrivateGuestHeap
+    uint32_t m_gameHeapLimit = 0x01F00000u; // MKSM: the game's heap end while the runtime's heap is private
     uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
     uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
 

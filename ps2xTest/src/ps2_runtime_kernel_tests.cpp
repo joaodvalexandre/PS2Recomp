@@ -941,6 +941,27 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(ee.semaphore(gSchedulerSemaphoreId)->count, 0, "direct handoff must not increment count");
         });
 
+        // MKSM: a private guest heap keeps the runtime's own allocations out of the heap SetupHeap names, which the game's
+        // own malloc may manage (Shaolin Monks: SIF command and GS upload packets landed on its data).
+        tc.Run("a private guest heap is left alone by SetupHeap", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.setPrivateGuestHeap(0x000A0000u, 0x00100000u);
+            t.IsTrue(env.runtime.hasPrivateGuestHeap(), "the guest heap should be private");
+
+            setRegU32(env.ctx, 4, 0x00780B98u);
+            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+            t.IsTrue(callSyscall(0x3Du, env.rdram.data(), &env.ctx, &env.runtime), "SetupHeap syscall should dispatch");
+            t.Equals(static_cast<uint32_t>(getRegS32(env.ctx, 2)), 0x00780BA0u, "SetupHeap should give the game its heap's base");
+            t.IsTrue(callSyscall(0x3Eu, env.rdram.data(), &env.ctx, &env.runtime), "EndOfHeap syscall should dispatch");
+            t.Equals(static_cast<uint32_t>(getRegS32(env.ctx, 2)), 0x01F00000u, "EndOfHeap should report the game's heap end");
+
+            const uint32_t block = env.runtime.guestMalloc(0x400u, 16u);
+            t.IsTrue(block >= 0x000A0000u && block + 0x400u <= 0x00100000u,
+                     "the runtime's allocations should stay in its private heap");
+            env.runtime.guestFree(block);
+        });
+
         tc.Run("setup heap and allocator primitives track end-of-heap", [](TestCase &t)
         {
             TestEnv env;
