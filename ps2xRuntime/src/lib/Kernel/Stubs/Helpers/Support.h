@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cctype>
 
+#include "runtime/ps2_dma_address.h"
+
 namespace
 {
     constexpr uint32_t kCdSectorSize = 2048;
@@ -1237,16 +1239,19 @@ namespace
         return std::find(kDmaChannelBases.begin(), kDmaChannelBases.end(), value) != kDmaChannelBases.end();
     }
 
+    // MKSM: libdma hands the DMAC its address through CheckAddress, which turns a scratchpad address (0x7xxxxxxx) into
+    // 0x80000000 | offset, and the DMAC reads any address with bit 31 (SPR) set from the scratchpad; games also pass
+    // (offset | 0x80000000) themselves for packets they build there. Both now come back as 0x70000000 + offset (the
+    // first came back as 0x1xxxxxxx, the second as main memory at the offset).
     uint32_t toDmaPhys(uint32_t addr)
     {
-        if ((addr & 0x80000000u) != 0)
+        if ((addr >> 28u) == 7u)
         {
-            uint32_t lower = addr & 0x7FFFFFFFu;
-            if (lower >= PS2_SCRATCHPAD_BASE &&
-                lower < PS2_SCRATCHPAD_BASE + PS2_SCRATCHPAD_SIZE)
-            {
-                return lower;
-            }
+            addr = (addr & 0x0FFFFFFFu) | 0x80000000u;
+        }
+        if ((addr & 0x80000000u) != 0u)
+        {
+            return ps2DmaAddress(addr);
         }
         return addr & 0x1FFFFFFFu;
     }
