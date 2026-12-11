@@ -275,6 +275,10 @@ inline void ps2TraceGuestRangeWrite(uint8_t *rdram,
     // TODO we dont need this anymore so on next release it will be deleted
 }
 
+// MKSM: the base of the runtime's guest pools (RPC packets and servers, TLS blocks, boot mode data); see
+// PS2Runtime::setRuntimeGuestArea
+inline std::atomic<uint32_t> g_runtimeGuestPoolBase{0x01F00000u};
+
 class PS2Runtime
 {
 public:
@@ -403,6 +407,18 @@ public:
     bool hasPrivateGuestHeap() const;
     void recordGameHeap(uint32_t base, uint32_t limit);
     uint32_t gameHeapLimit() const;
+    // MKSM: the runtime's own guest area (the RPC, TLS and boot mode pools from poolBase, 0x31000 bytes, and the stacks
+    // of guest invocations in [stackFloor, stackTop)) sits at 0x1F00000-0x1FE0000 unless moved; there a game that
+    // asks SetupHeap for the rest of RAM gets a heap that ends at 0x1F00000. Moved out of the way, that heap ends at
+    // the main thread's stack (SetupThread), as with the real kernel. Call before the game runs.
+    // Returns false (and changes nothing) when the area is not valid: the pools must start at or above
+    // kRuntimeGuestAreaMinBase (the EE kernel's own words live below it: the syscall table mirror at 0x11F80 and the
+    // probe words at 0x2F0), the stacks must lie above the pools (0x31000 bytes) and below RAM's end.
+    static constexpr uint32_t kRuntimeGuestAreaMinBase = 0x00020000u;
+    static constexpr uint32_t kRuntimeGuestPoolBytes = 0x00031000u;
+    bool setRuntimeGuestArea(uint32_t poolBase, uint32_t stackFloor, uint32_t stackTop);
+    void recordMainStack(uint32_t stackBase);
+    uint32_t defaultGameHeapEnd() const;
     uint32_t guestMalloc(uint32_t size, uint32_t alignment = 16u);
     uint32_t guestCalloc(uint32_t count, uint32_t size, uint32_t alignment = 16u);
     uint32_t guestRealloc(uint32_t guestAddr, uint32_t newSize, uint32_t alignment = 16u);
@@ -501,6 +517,7 @@ private:
     static uint32_t alignGuestHeapValue(uint32_t value, uint32_t alignment);
     static bool isGuestHeapAlignmentValid(uint32_t alignment);
     static uint32_t normalizeGuestHeapAlignment(uint32_t alignment);
+    uint32_t guestHeapHardLimit() const; // MKSM: 0x1F00000, or the end of RAM once the runtime's guest area has moved
     uint32_t clampGuestHeapBase(uint32_t guestBase) const;
     uint32_t clampGuestHeapLimit(uint32_t guestLimit) const;
     void resetGuestHeapLocked(uint32_t guestBase, uint32_t guestLimit);
@@ -581,6 +598,8 @@ private:
     bool m_guestHeapConfigured = false;
     bool m_guestHeapPrivate = false;       // MKSM: see setPrivateGuestHeap
     uint32_t m_gameHeapLimit = 0x01F00000u; // MKSM: the game's heap end while the runtime's heap is private
+    std::atomic<bool> m_runtimeGuestAreaMoved{false}; // MKSM: see setRuntimeGuestArea (read by several threads)
+    uint32_t m_mainStackBase = 0u;          // MKSM: the main thread's stack (SetupThread), 0 until known
     uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
     uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
 

@@ -539,6 +539,7 @@ namespace ps2_syscalls
         }
 
         scheduler.setupCurrentThread(initialStack, stackSize, getRegU32(ctx, 28));
+        runtime->recordMainStack(initialStack); // MKSM: the end of a heap that takes the rest of RAM
         setReturnU32(ctx, sp);
     }
 
@@ -551,7 +552,8 @@ namespace ps2_syscalls
         const uint32_t heapBase = (heapBaseRaw + 0xFu) & ~0xFu;
 
         // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
-        static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
+        // MKSM: the rest of RAM ends at the main thread's stack, or below the runtime's guest area where that sits
+        const uint32_t kDefaultGuestHeapEnd = runtime ? runtime->defaultGameHeapEnd() : 0x01F00000u;
         uint32_t heapLimit = kDefaultGuestHeapEnd;
 
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)

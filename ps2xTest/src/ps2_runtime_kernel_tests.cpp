@@ -988,6 +988,51 @@ void register_ps2_runtime_kernel_tests()
             env.runtime.guestFree(block);
         });
 
+        // MKSM: with the runtime's guest area moved below the game, a heap that takes the rest of RAM ends at the main
+        // thread's stack as with the real kernel (Shaolin Monks: 0x1FF0000, not 0x1F00000; a cutscene's 434 KB
+        // stream buffer did not fit in the smaller heap and the room stayed black).
+        tc.Run("a moved runtime guest area gives the game its heap up to the main stack", [](TestCase &t)
+        {
+            {
+                TestEnv env;
+                setRegU32(env.ctx, 4, 0x005CA2F0u);
+                setRegU32(env.ctx, 5, 0x01FF0000u);
+                setRegU32(env.ctx, 6, 0x00010000u);
+                t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime), "SetupThread syscall should dispatch");
+                setRegU32(env.ctx, 4, 0x00780B98u);
+                setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+                t.IsTrue(callSyscall(0x3Du, env.rdram.data(), &env.ctx, &env.runtime), "SetupHeap syscall should dispatch");
+                t.IsTrue(callSyscall(0x3Eu, env.rdram.data(), &env.ctx, &env.runtime), "EndOfHeap syscall should dispatch");
+                t.Equals(static_cast<uint32_t>(getRegS32(env.ctx, 2)), 0x01F00000u,
+                         "with the guest area in place the heap should stop below it");
+            }
+            {
+                TestEnv env;
+                env.runtime.setPrivateGuestHeap(0x000A0000u, 0x00100000u);
+                t.IsFalse(env.runtime.setRuntimeGuestArea(0x00010000u, 0x00050000u, 0x000A0000u), "pools over the kernel's syscall table mirror are refused");
+                t.IsFalse(env.runtime.setRuntimeGuestArea(0x00020000u, 0x00030000u, 0x000A0000u), "stacks inside the pools are refused");
+                t.IsTrue(env.runtime.setRuntimeGuestArea(0x00020000u, 0x00054000u, 0x000A0000u), "a valid area is accepted");
+                setRegU32(env.ctx, 4, 0x005CA2F0u);
+                setRegU32(env.ctx, 5, 0x01FF0000u);
+                setRegU32(env.ctx, 6, 0x00010000u);
+                t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime), "SetupThread syscall should dispatch");
+                setRegU32(env.ctx, 4, 0x00780B98u);
+                setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+                t.IsTrue(callSyscall(0x3Du, env.rdram.data(), &env.ctx, &env.runtime), "SetupHeap syscall should dispatch");
+                t.IsTrue(callSyscall(0x3Eu, env.rdram.data(), &env.ctx, &env.runtime), "EndOfHeap syscall should dispatch");
+                t.Equals(static_cast<uint32_t>(getRegS32(env.ctx, 2)), 0x01FF0000u,
+                         "with the guest area moved the heap should end at the main thread's stack");
+                const uint32_t stackTop = env.runtime.reserveAsyncCallbackStack(0x4000u, 16u);
+                t.IsTrue(stackTop > 0x00054000u && stackTop <= 0x000A0000u,
+                         "invocation stacks should come from the moved guest area");
+                t.Equals(g_runtimeGuestPoolBase.load(), 0x00020000u, "the guest pools should start at the moved base");
+            }
+            {
+                TestEnv env; // a new runtime does not inherit the moved pool base of the one before
+                t.Equals(g_runtimeGuestPoolBase.load(), 0x01F00000u, "a new runtime starts with the default guest pools");
+            }
+        });
+
         tc.Run("setup heap and allocator primitives track end-of-heap", [](TestCase &t)
         {
             TestEnv env;

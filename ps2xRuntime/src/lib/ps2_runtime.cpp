@@ -611,6 +611,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
 
 PS2Runtime::PS2Runtime()
 {
+    g_runtimeGuestPoolBase.store(0x01F00000u, std::memory_order_relaxed); // MKSM: no area moved by an earlier runtime
     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
     m_iopSubsystem->setSoundSink(&m_spu2Output); // MKSM: the SPU2 mixes into the output ring, at the output's pace
@@ -1321,13 +1322,14 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         std::lock_guard<std::mutex> lock(m_guestHeapMutex);
         if (!m_guestHeapConfigured)
         {
-            const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+            const uint32_t hardLimit = guestHeapHardLimit();
             m_guestHeapSuggestedBase = std::min(suggestedHeapBase, hardLimit);
             m_guestHeapBase = m_guestHeapSuggestedBase;
             m_guestHeapEnd = m_guestHeapSuggestedBase;
             m_guestHeapLimit = hardLimit;
         }
     }
+    if (!m_runtimeGuestAreaMoved.load(std::memory_order_relaxed)) // MKSM: a moved guest area (setRuntimeGuestArea) keeps its stacks
     {
         std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
         const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
@@ -1997,6 +1999,12 @@ uint32_t PS2Runtime::normalizeGuestHeapAlignment(uint32_t alignment)
     return std::max(alignment, kGuestHeapDefaultAlignment);
 }
 
+uint32_t PS2Runtime::guestHeapHardLimit() const
+{
+    // MKSM: the runtime's own allocator may reach the end of RAM only when nothing of the runtime sits up there
+    return m_runtimeGuestAreaMoved.load(std::memory_order_relaxed) ? PS2_RAM_SIZE : std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+}
+
 uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
 {
     uint32_t normalized = guestBase;
@@ -2004,13 +2012,13 @@ uint32_t PS2Runtime::clampGuestHeapBase(uint32_t guestBase) const
     {
         normalized &= PS2_RAM_MASK;
     }
-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    const uint32_t hardLimit = guestHeapHardLimit();
     return std::min(normalized, hardLimit);
 }
 
 uint32_t PS2Runtime::clampGuestHeapLimit(uint32_t guestLimit) const
 {
-    const uint32_t hardLimit = std::min(kGuestHeapHardLimit, PS2_RAM_SIZE);
+    const uint32_t hardLimit = guestHeapHardLimit();
     if (guestLimit == 0u || guestLimit > hardLimit)
     {
         return hardLimit;
@@ -2216,6 +2224,38 @@ void PS2Runtime::recordGameHeap(uint32_t base, uint32_t limit)
     (void)base;
     std::lock_guard<std::mutex> lock(m_guestHeapMutex);
     m_gameHeapLimit = limit;
+}
+
+bool PS2Runtime::setRuntimeGuestArea(uint32_t poolBase, uint32_t stackFloor, uint32_t stackTop)
+{
+    // MKSM: the EE kernel's words (syscall table mirror at 0x11F80, probe words at 0x2F0) live below the minimum base;
+    // a pool there would be zeroed over them or overwrite them.
+    if (poolBase < kRuntimeGuestAreaMinBase || (poolBase & 0xFu) != 0u ||
+        stackFloor < poolBase + kRuntimeGuestPoolBytes || stackFloor >= stackTop || stackTop > PS2_RAM_SIZE)
+    {
+        return false;
+    }
+    g_runtimeGuestPoolBase.store(poolBase, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(m_asyncCallbackStackMutex);
+        m_asyncCallbackStackFloor = stackFloor;
+        m_asyncCallbackStackTop = stackTop;
+    }
+    m_runtimeGuestAreaMoved.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+void PS2Runtime::recordMainStack(uint32_t stackBase)
+{
+    std::lock_guard<std::mutex> lock(m_guestHeapMutex);
+    m_mainStackBase = stackBase;
+}
+
+uint32_t PS2Runtime::defaultGameHeapEnd() const
+{
+    std::lock_guard<std::mutex> lock(m_guestHeapMutex);
+    const uint32_t ceiling = m_runtimeGuestAreaMoved.load(std::memory_order_relaxed) ? PS2_RAM_SIZE : kGuestHeapHardLimit;
+    return (m_mainStackBase != 0u && m_mainStackBase < ceiling) ? m_mainStackBase : ceiling;
 }
 
 uint32_t PS2Runtime::gameHeapLimit() const
