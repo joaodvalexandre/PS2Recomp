@@ -4116,6 +4116,148 @@ void register_ps2_gs_tests()
                       "TRXDIR payload must encode dir=0 (host-to-local)");
         });
 
+        // MKSM: sceGsPutDrawEnv takes the GIF tag in front of a drawing environment and sends the tag with its NLOOP
+        // register pairs (both contexts), not 8 pairs read from the tag itself.
+        tc.Run("sceGsPutDrawEnv sends the GIF tag with all of its register pairs", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+
+            constexpr uint32_t kTagAddr = 0x4000u;
+            const uint64_t packet[] = {
+                10ull | (1ull << 15) | (1ull << 60), 0xEull, // PACKED A+D tag, EOP, NLOOP 10
+                (10ull << 16), GS_REG_FRAME_1,               // FBP 0, FBW 10
+                0ull, GS_REG_ZBUF_1,
+                (0x6C00ull | (0x7800ull << 32)), GS_REG_XYOFFSET_1,
+                ((639ull << 16) | (255ull << 48)), GS_REG_SCISSOR_1,
+                1ull, GS_REG_PRMODECONT,
+                1ull, GS_REG_COLCLAMP,
+                0ull, GS_REG_DTHE,
+                0x3000Bull, GS_REG_TEST_1,                   // ATE, ATST GEQUAL, ZTE, ZTST ALWAYS
+                (0x50ull | (10ull << 16)), GS_REG_FRAME_2,   // FBP 0x50, FBW 10
+                0x30000ull, GS_REG_TEST_2,
+            };
+            std::memcpy(rdram + kTagAddr, packet, sizeof(packet));
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kTagAddr);
+            ps2_stubs::sceGsPutDrawEnv(rdram, &ctx, &runtime);
+            t.Equals(static_cast<int32_t>(getRegU32Test(ctx, 2)), 0, "sceGsPutDrawEnv should succeed");
+
+            const GSDebugSnapshot snap = runtime.gs().getDebugSnapshot();
+            t.Equals(snap.ctx[0].frame.fbw, 10u, "FRAME_1 should come from the first pair after the tag");
+            t.Equals(snap.ctx[0].test, 0x3000Bull, "TEST_1, the eighth pair, should reach the GS");
+            t.Equals(snap.ctx[1].frame.fbp, 0x50u, "FRAME_2 should reach the GS (context 2 of the environment)");
+            t.Equals(snap.ctx[1].test, 0x30000ull, "TEST_2, the last pair (NLOOP 10), should reach the GS");
+        });
+
+        // MKSM: sceGsSetDefClear fills libgraph's clear: six A+D pairs, b, a and z from the stack (EE ABI).
+        tc.Run("sceGsSetDefClear writes libgraph's six clear pairs and returns 6", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+
+            constexpr uint32_t kClearAddr = 0x6000u;
+            constexpr uint32_t kStackAddr = 0xA00u;
+            const uint64_t stackArgs[3] = {0x30u, 0x80u, 0x1234u}; // b, a, z in 8-byte slots
+            std::memcpy(rdram + kStackAddr, stackArgs, sizeof(stackArgs));
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kClearAddr);
+            setRegU32(ctx, 5, 1u);     // ztest: ALWAYS
+            setRegU32(ctx, 6, 0x6C0u); // x
+            setRegU32(ctx, 7, 0x780u); // y
+            setRegU32(ctx, 8, 640u);   // w
+            setRegU32(ctx, 9, 256u);   // h
+            setRegU32(ctx, 10, 0x10u); // r
+            setRegU32(ctx, 11, 0x20u); // g
+            setRegU32(ctx, 29, kStackAddr);
+            ps2_stubs::sceGsSetDefClear(rdram, &ctx, &runtime);
+            t.Equals(static_cast<int32_t>(getRegU32Test(ctx, 2)), 6, "sceGsSetDefClear should return its 6 quadwords");
+
+            uint64_t q[12] = {};
+            std::memcpy(q, rdram + kClearAddr, sizeof(q));
+            t.Equals(q[0], 0x30000ull, "the clear should first let every pixel through the Z test");
+            t.Equals(q[1], static_cast<uint64_t>(GS_REG_TEST_1), "the first pair should be TEST_1");
+            t.Equals(q[2], 6ull, "the clear should be a sprite");
+            t.Equals(q[3], static_cast<uint64_t>(GS_REG_PRIM), "the second pair should be PRIM");
+            t.Equals(q[4], 0x80302010ull | (0x3F800000ull << 32), "RGBAQ should hold r, g, b, a and Q 1.0");
+            t.Equals(q[5], static_cast<uint64_t>(GS_REG_RGBAQ), "the third pair should be RGBAQ");
+            t.Equals(q[6], (0x6C0ull << 4) | ((0x780ull << 4) << 16) | (0x1234ull << 32),
+                     "the first corner should be (x, y) at depth z");
+            t.Equals(q[8], ((0x6C0ull + 640ull) << 4) | (((0x780ull + 256ull) << 4) << 16) | (0x1234ull << 32),
+                     "the second corner should be (x + w, y + h) at depth z");
+            t.Equals(q[9], static_cast<uint64_t>(GS_REG_XYZ2), "the corners should be XYZ2");
+            t.Equals(q[10], (1ull << 17) | 0x10000ull, "TEST_1 should then come from ztest");
+            t.Equals(q[11], static_cast<uint64_t>(GS_REG_TEST_1), "the last pair should be TEST_1");
+        });
+
+        // MKSM: sceGsSetDefDBuff takes ztest, zpsm and clear from $t0-$t2, counts and fills the clears, puts the
+        // second buffer after the first, and sceGsSwapDBuff sends the drawing environment with its clear.
+        tc.Run("sceGsSetDefDBuff takes its last arguments from t0-t2 and sceGsSwapDBuff runs the clear", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+
+            R5900Context resetCtx{};
+            setRegU32(resetCtx, 4, 0u); // reset
+            setRegU32(resetCtx, 5, 1u); // interlaced
+            setRegU32(resetCtx, 6, 3u); // PAL
+            setRegU32(resetCtx, 7, 1u); // frame mode
+            ps2_stubs::sceGsResetGraph(rdram, &resetCtx, &runtime);
+
+            constexpr uint32_t kEnvAddr = 0x5000u;
+            constexpr uint32_t kStackAddr = 0x900u;
+            std::memset(rdram + kStackAddr, 0xCD, 0x40u); // the caller's frame, not arguments
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kEnvAddr);
+            setRegU32(ctx, 5, 0u);    // PSMCT32
+            setRegU32(ctx, 6, 640u);
+            setRegU32(ctx, 7, 256u);
+            setRegU32(ctx, 8, 2u);    // ztest: GEQUAL
+            setRegU32(ctx, 9, 0x31u); // zpsm: PSMZ24
+            setRegU32(ctx, 10, 1u);   // clear
+            setRegU32(ctx, 29, kStackAddr);
+            ps2_stubs::sceGsSetDefDBuff(rdram, &ctx, &runtime);
+
+            const auto at = [&](uint32_t offset)
+            {
+                uint64_t value = 0u;
+                std::memcpy(&value, rdram + kEnvAddr + offset, sizeof(value));
+                return value;
+            };
+            // 640x256 PSMCT32 is 10 x 8 pages; two buffers, so the Z buffer is at page 160 and buffer 1 at page 80.
+            t.Equals(at(0x50u) & 0x7FFFu, 14ull, "giftag0 should count the 8 drawing pairs and the 6 of the clear");
+            t.Equals(at(0x140u) & 0x7FFFu, 14ull, "giftag1 should count the 8 drawing pairs and the 6 of the clear");
+            t.Equals(at(0x38u) & 0x1FFu, 80ull, "disp[1] should show the second buffer");
+            t.Equals(at(0x60u) & 0x1FFu, 80ull, "draw0 should draw into the second buffer");
+            t.Equals(at(0x150u) & 0x1FFu, 0ull, "draw1 should draw into the first buffer");
+            t.Equals(at(0x70u), 160ull | (1ull << 24), "ZBUF_1 should hold the Z buffer page and PSMZ24, unmasked");
+            t.Equals(at(0xD0u), (2ull << 17) | 0x10000ull, "TEST_1 should come from ztest in t0");
+            t.Equals(at(0xE0u + 0x28u), static_cast<uint64_t>(GS_REG_RGBAQ), "clear0 should be filled");
+            t.Equals(at(0x1D0u + 0x28u), static_cast<uint64_t>(GS_REG_RGBAQ), "clear1 should be filled");
+
+            // The game sets the clear colour in clear0's RGBAQ; swapping to buffer 0 then clears draw0's frame.
+            const uint64_t rgbaq = 0x80402010ull | (0x3F800000ull << 32);
+            std::memcpy(rdram + kEnvAddr + 0xE0u + 0x20u, &rgbaq, sizeof(rgbaq));
+            uint8_t *vram = runtime.memory().getGSVRAM();
+            std::memset(vram + 80u * 8192u, 0xAB, 16u);
+            R5900Context swapCtx{};
+            setRegU32(swapCtx, 4, kEnvAddr);
+            setRegU32(swapCtx, 5, 0u);
+            ps2_stubs::sceGsSwapDBuff(rdram, &swapCtx, &runtime);
+
+            uint32_t pixel = 0u;
+            std::memcpy(&pixel, vram + 80u * 8192u, sizeof(pixel));
+            t.Equals(pixel, 0x80402010u, "sceGsSwapDBuff should run buffer 0's clear in the frame draw0 draws into");
+            const GSDebugSnapshot snap = runtime.gs().getDebugSnapshot();
+            t.Equals(snap.ctx[0].frame.fbp, 80u, "FRAME_1 should be draw0's");
+            t.Equals(snap.ctx[0].test, (2ull << 17) | 0x10000ull, "the clear should restore draw0's TEST_1");
+        });
+
         // MKSM: sceGsSetDefDispEnv fills PMODE and SMODE2 like libgraph, so that sceGsPutDispEnv of a fresh
         // structure enables a display circuit.
         tc.Run("sceGsSetDefDispEnv enables read circuit 2 and sets SMODE2 from the video mode", [](TestCase &t)

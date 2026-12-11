@@ -122,6 +122,49 @@ namespace ps2_stubs
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.testb.reg & 0xFFu), clear.testb.value);
         }
 
+        // MKSM: a normal-mode GIF transfer of qwc quadwords from addr (D2_MADR, D2_QWC, then D2_CHCR = 0x101), as
+        // libgraph's sceGsPutDrawEnv starts it.
+        void sendGifNormal(PS2Runtime *runtime, uint32_t addr, uint32_t qwc)
+        {
+            constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
+            auto &mem = runtime->memory();
+            mem.writeIORegister(GIF_CHANNEL + 0x10u, toDmaPhys(addr));
+            mem.writeIORegister(GIF_CHANNEL + 0x20u, qwc & 0xFFFFu);
+            mem.writeIORegister(GIF_CHANNEL + 0x00u, 0x101u);
+            mem.processPendingTransfers();
+        }
+
+        // MKSM: the clear libgraph's sceGsSetDefClear writes: TEST_1 with the Z test always passing, a sprite of colour
+        // rgba (Q 1.0) from (x, y) to (x + w, y + h) at depth z, then TEST_1 from ztest.
+        void seedLibgraphClear(GsClearMem &clear, uint32_t ztest, int32_t x, int32_t y, int32_t w, int32_t h,
+                               uint32_t rgba, uint32_t z)
+        {
+            const auto xyz = [z](int32_t px, int32_t py)
+            {
+                return static_cast<uint64_t>(static_cast<uint16_t>(static_cast<uint32_t>(px) << 4u)) |
+                       (static_cast<uint64_t>(static_cast<uint16_t>(static_cast<uint32_t>(py) << 4u)) << 16u) |
+                       (static_cast<uint64_t>(z) << 32u);
+            };
+            clear.testa = {0x30000ull, GS_REG_TEST_1};
+            clear.prim = {static_cast<uint64_t>(GS_PRIM_SPRITE), GS_REG_PRIM};
+            clear.rgbaq = {static_cast<uint64_t>(rgba) | (0x3F800000ull << 32u), GS_REG_RGBAQ};
+            clear.xyz2a = {xyz(x, y), GS_REG_XYZ2};
+            clear.xyz2b = {xyz(x + w, y + h), GS_REG_XYZ2};
+            clear.testb = {makeTest(ztest), GS_REG_TEST_1};
+        }
+
+        // MKSM: libgraph's sceGszbufaddr(psm, w, h): the page after the frame buffers, w in 64-pixel units and h in
+        // 32-line units (64 for the 16-bit formats), twice that unless the display is interlaced in field mode.
+        int32_t gsZbufAddr(uint32_t psm, int32_t w, int32_t h)
+        {
+            const int32_t widthBlocks = (w + 63 < 0 ? w + 126 : w + 63) >> 6;
+            const int32_t heightBlocks = (psm & 2u) != 0u ? (h + 63 < 0 ? h + 126 : h + 63) >> 6
+                                                          : (h + 31 < 0 ? h + 62 : h + 31) >> 5;
+            const int32_t pages = widthBlocks * heightBlocks;
+            const bool interlacedField = g_gparam.interlace == 1u && g_gparam.ffmode == 0u;
+            return static_cast<int16_t>(interlacedField ? pages : pages * 2);
+        }
+
         void refreshPacketBuilderPendingCount(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr);
         void writePacketBuilderCurrent(uint8_t *rdram, PS2Runtime *runtime, uint32_t stateAddr, uint32_t currentAddr);
 
@@ -772,14 +815,20 @@ namespace ps2_stubs
 
     void sceGsPutDrawEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        uint32_t envAddr = getRegU32(ctx, 4);
-        GsRegPairMem pairs[8]{};
-        if (!readGsRegPairs(rdram, envAddr, pairs, 8u))
+        // MKSM: like libgraph, the argument is the GIF tag in front of a drawing environment (sceGsDBuff's giftag0,
+        // ...), and the tag goes to the GS with its NLOOP quadwords: both contexts' registers and, when the tag counts
+        // them, the clear sprite. Reading 8 register pairs from the tag itself applied the tag as a register and
+        // dropped TEST_1, context 2 and the clear.
+        const uint32_t tagAddr = getRegU32(ctx, 4);
+        const uint8_t *tag = getConstMemPtr(rdram, tagAddr);
+        if (!tag || !runtime || !runtime->syncCoreSubsystems())
         {
             setReturnS32(ctx, -1);
             return;
         }
-        applyGsRegPairs(runtime, pairs, 8u);
+        uint64_t tagLo = 0u;
+        std::memcpy(&tagLo, tag, sizeof(tagLo));
+        sendGifNormal(runtime, tagAddr, static_cast<uint32_t>(tagLo & 0x7FFFu) + 1u);
         setReturnS32(ctx, 0);
     }
 
@@ -860,10 +909,26 @@ namespace ps2_stubs
 
     void sceGsSetDefClear(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
-        (void)ctx;
+        // MKSM: libgraph's sceGsSetDefClear(cp, ztest, x, y, w, h, r, g, b, a, z) fills cp with the six A+D pairs of a
+        // clear and returns 6, their quadword count. The first eight arguments are in $a0-$t3, b, a and z on the
+        // stack in 8-byte slots (EE ABI). It wrote nothing, so a clear the game sent drew nothing.
         (void)runtime;
-        setReturnS32(ctx, 0);
+        uint8_t *cp = getMemPtr(rdram, getRegU32(ctx, 4));
+        if (cp)
+        {
+            const uint32_t ztest = getRegU32(ctx, 5) & 0xFFFFu;
+            const int32_t x = static_cast<int16_t>(getRegU32(ctx, 6));
+            const int32_t y = static_cast<int16_t>(getRegU32(ctx, 7));
+            const int32_t w = static_cast<int16_t>(getRegU32(ctx, 8));
+            const int32_t h = static_cast<int16_t>(getRegU32(ctx, 9));
+            const uint32_t rgba = (getRegU32(ctx, 10) & 0xFFu) | ((getRegU32(ctx, 11) & 0xFFu) << 8u) |
+                                  ((readStackU32(rdram, ctx, 0u) & 0xFFu) << 16u) |
+                                  ((readStackU32(rdram, ctx, 8u) & 0xFFu) << 24u);
+            GsClearMem clear{};
+            seedLibgraphClear(clear, ztest, x, y, w, h, rgba, readStackU32(rdram, ctx, 16u));
+            std::memcpy(cp, &clear, sizeof(clear));
+        }
+        setReturnS32(ctx, 6);
     }
 
     void sceGsSetDefDBuffDc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -896,12 +961,9 @@ namespace ps2_stubs
         const int32_t drawWidth = static_cast<int32_t>(w);
         const int32_t drawHeight = static_cast<int32_t>(h);
 
-        uint32_t zbufAddr = 0u;
-        {
-            R5900Context temp = *ctx;
-            sceGszbufaddr(rdram, &temp, runtime);
-            zbufAddr = getRegU32(&temp, 2);
-        }
+        // MKSM: sceGszbufaddr(psm, w, h), with the raw width and height as before.
+        const uint32_t zbufAddr = static_cast<uint32_t>(
+            gsZbufAddr(psm, static_cast<int16_t>(getRegU32(ctx, 6)), static_cast<int16_t>(getRegU32(ctx, 7))));
 
         const uint32_t fbp1 = zbufAddr;
         const uint64_t dispfb0 = makeDispFb(fbp1, fbw, psm, 0u, 0u);
@@ -943,10 +1005,13 @@ namespace ps2_stubs
         uint32_t psm = getRegU32(ctx, 5);
         uint32_t w = getRegU32(ctx, 6);
         uint32_t h = getRegU32(ctx, 7);
-        const uint32_t ztest = readStackU32(rdram, ctx, 16);
-        const uint32_t zpsm = readStackU32(rdram, ctx, 20);
-        const uint32_t clear = readStackU32(rdram, ctx, 24);
-        (void)clear;
+        // MKSM: ztest, zpsm and clear are the fifth to seventh arguments, in $t0-$t2: the EE ABI passes eight arguments
+        // in registers. Read from the stack, they were whatever the caller's frame held there.
+        const int32_t rawW = static_cast<int16_t>(w);
+        const int32_t rawH = static_cast<int16_t>(h);
+        const uint32_t ztest = getRegU32(ctx, 8) & 0xFFFFu;
+        const uint32_t zpsm = getRegU32(ctx, 9) & 0xFFFFu;
+        const uint32_t clear = getRegU32(ctx, 10) & 0xFFFFu;
 
         if (w == 0u)
         {
@@ -968,12 +1033,10 @@ namespace ps2_stubs
         const int32_t drawWidth = static_cast<int32_t>(w);
         const int32_t drawHeight = static_cast<int32_t>(h);
 
-        uint32_t zbufAddr = 0u;
-        {
-            R5900Context temp = *ctx;
-            sceGszbufaddr(rdram, &temp, runtime);
-            zbufAddr = getRegU32(&temp, 2);
-        }
+        const uint32_t zbufAddr = static_cast<uint32_t>(gsZbufAddr(psm, rawW, rawH));
+        // MKSM: like libgraph, the second buffer follows the first (FBP = sceGszbufaddr / 2) unless the display is
+        // interlaced in field mode: disp[1] shows it, and draw0 draws into it while disp[0] shows FBP 0.
+        const uint32_t fbp1 = (g_gparam.interlace == 0u || g_gparam.ffmode == 1u) ? ((zbufAddr >> 1) & 0x1FFu) : 0u;
 
         GsDBuffMem db{};
         db.disp[0].pmode = pmode;
@@ -982,11 +1045,21 @@ namespace ps2_stubs
         db.disp[0].display = display;
         db.disp[0].bgcolor = 0u;
         db.disp[1] = db.disp[0];
+        db.disp[1].dispfb = makeDispFb(fbp1, fbw, psm, 0u, 0u);
 
-        db.giftag0 = {makeGiftagAplusD(14u), 0x0E0E0E0E0E0E0E0EULL};
-        seedGsDrawEnv1(db.draw0, drawWidth, drawHeight, 0u, fbw, psm, zbufAddr, zpsm, ztest, false);
+        // MKSM: NLOOP counts the drawing environment's 8 pairs and, with clear, the 6 of the clear after it, which
+        // libgraph fills as sceGsSetDefClear does (Z test always, colour and depth 0, the whole buffer).
+        db.giftag0 = {makeGiftagAplusD(clear != 0u ? 14u : 8u), 0xEull};
+        seedGsDrawEnv1(db.draw0, drawWidth, drawHeight, fbp1, fbw, psm, zbufAddr, zpsm, ztest, false);
         db.giftag1 = db.giftag0;
         seedGsDrawEnv1(db.draw1, drawWidth, drawHeight, 0u, fbw, psm, zbufAddr, zpsm, ztest, false);
+        if (clear != 0u)
+        {
+            const int32_t x = 0x800 - (drawWidth >> 1);
+            const int32_t y = 0x800 - (drawHeight >> 1);
+            seedLibgraphClear(db.clear0, ztest, x, y, drawWidth, drawHeight, 0u, 0u);
+            seedLibgraphClear(db.clear1, ztest, x, y, drawWidth, drawHeight, 0u, 0u);
+        }
 
         if (!writeGsDBuff(rdram, envAddr, db))
         {
@@ -1050,8 +1123,8 @@ namespace ps2_stubs
 
         uint32_t psm = param_2 & 0xFU;
         uint32_t fbw = ((static_cast<uint32_t>(w) + 63u) >> 6) & 0x3FU;
-        sceGszbufaddr(rdram, ctx, runtime);
-        int32_t zbuf = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 2) & 0xFFFF));
+        // MKSM: sceGszbufaddr(psm, w, h) (it took the format from this handler's $a0, the environment's address).
+        int32_t zbuf = gsZbufAddr(psm, static_cast<int16_t>(getRegU32(ctx, 6)), static_cast<int16_t>(getRegU32(ctx, 7)));
 
         GsDrawEnv1Mem env{};
         seedGsDrawEnv1(env,
@@ -1093,8 +1166,8 @@ namespace ps2_stubs
 
         uint32_t psm = param_2 & 0xFU;
         uint32_t fbw = ((static_cast<uint32_t>(w) + 63u) >> 6) & 0x3FU;
-        sceGszbufaddr(rdram, ctx, runtime);
-        int32_t zbuf = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 2) & 0xFFFF));
+        // MKSM: sceGszbufaddr(psm, w, h) (it took the format from this handler's $a0, the environment's address).
+        int32_t zbuf = gsZbufAddr(psm, static_cast<int16_t>(getRegU32(ctx, 6)), static_cast<int16_t>(getRegU32(ctx, 7)));
 
         GsDrawEnv2Mem env{};
         seedGsDrawEnv2(env,
@@ -1213,13 +1286,18 @@ namespace ps2_stubs
         }
 
         applyGsDispEnv(runtime, db.disp[which]);
-        if (which == 0u)
+        // MKSM: libgraph puts the drawing environment with sceGsPutDrawEnv: the GIF tag in front of draw0 or draw1 goes
+        // to the GS with its NLOOP quadwords, the clear included when there is one (applying the 8 drawing pairs alone
+        // never cleared).
+        if (runtime->syncCoreSubsystems())
         {
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw0), 8u);
-        }
-        else
-        {
-            applyGsRegPairs(runtime, reinterpret_cast<const GsRegPairMem *>(&db.draw1), 8u);
+            constexpr uint32_t kGiftag0Offset = 2u * sizeof(GsDispEnvMem);
+            constexpr uint32_t kGiftag1Offset = kGiftag0Offset + sizeof(GsGiftagMem) + sizeof(GsDrawEnv1Mem) +
+                                                sizeof(GsClearMem);
+            static_assert(kGiftag0Offset == 0x50u && kGiftag1Offset == 0x140u, "sceGsDBuff layout");
+            const GsGiftagMem &tag = which == 0u ? db.giftag0 : db.giftag1;
+            sendGifNormal(runtime, envAddr + (which == 0u ? kGiftag0Offset : kGiftag1Offset),
+                          static_cast<uint32_t>(tag.lo & 0x7FFFu) + 1u);
         }
 
         setReturnS32(ctx, static_cast<int32_t>(which ^ 1u));
@@ -1332,48 +1410,13 @@ namespace ps2_stubs
 
     void sceGszbufaddr(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // MKSM: sceGszbufaddr(psm, w, h) takes its arguments in $a0-$a2 (w and h were read from $a2 and $a3, as the
+        // other handlers called it with their own registers) and the video mode is the runtime's (it was read back
+        // from scratchpad offset 0x100, which the game also uses, with libgraph's layout instead of GsGParam's).
         (void)rdram;
-        uint32_t param_1 = getRegU32(ctx, 4);
-        int32_t w = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFF));
-        int32_t h = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 7) & 0xFFFF));
-
-        int32_t width_blocks = (w + 63) >> 6;
-        if (w + 63 < 0)
-            width_blocks = (w + 126) >> 6;
-
-        int32_t height_blocks;
-        if ((param_1 & 2) != 0)
-        {
-            int32_t v = (h + 63) >> 6;
-            if (h + 63 < 0)
-                v = (h + 126) >> 6;
-            height_blocks = v;
-        }
-        else
-        {
-            int32_t v = (h + 31) >> 5;
-            if (h + 31 < 0)
-                v = (h + 62) >> 5;
-            height_blocks = v;
-        }
-
-        int32_t product = width_blocks * height_blocks;
-
-        uint64_t gparam_val = 0;
-        if (runtime)
-        {
-            uint8_t *scratch = runtime->memory().getScratchpad();
-            if (scratch)
-            {
-                std::memcpy(&gparam_val, scratch + 0x100, sizeof(gparam_val));
-            }
-        }
-        if ((gparam_val & 0xFFFF0000FFFFULL) == 1ULL)
-            product = (product * 0x10000) >> 16;
-        else
-            product = (product * 0x20000) >> 16;
-
-        setReturnS32(ctx, product);
+        (void)runtime;
+        setReturnS32(ctx, gsZbufAddr(getRegU32(ctx, 4), static_cast<int16_t>(getRegU32(ctx, 5)),
+                                     static_cast<int16_t>(getRegU32(ctx, 6))));
     }
 
     void Ps2SwapDBuff(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
