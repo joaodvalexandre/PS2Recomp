@@ -445,6 +445,9 @@ public:
     std::vector<PendingTransfer> m_pendingGifTransfers;
     std::vector<PendingTransfer> m_pendingVif0Transfers;
     std::vector<PendingTransfer> m_pendingVif1Transfers;
+    // MKSM: the largest chain buffer of the transfers already run, reused by the next DMA chain
+    std::vector<uint8_t> m_spareChainBuffer;
+    void recycleChainBuffers(std::vector<PendingTransfer> &transfers);
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
 

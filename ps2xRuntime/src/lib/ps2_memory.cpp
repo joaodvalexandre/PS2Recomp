@@ -1348,7 +1348,11 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
                     const int kMaxChainTags = 4096;
+                    // MKSM: start from the buffer of an earlier chain; a new vector for every chain allocated
+                    // and freed megabytes a frame (fresh pages from the system, copies on every growth)
                     std::vector<uint8_t> chainBuf;
+                    chainBuf.swap(m_spareChainBuffer);
+                    chainBuf.clear();
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
@@ -1664,6 +1668,16 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
     queueCompletedDmacCause(cause);
 }
 
+// MKSM: keeps the largest chain buffer of the transfers that have run, for the next DMA chain
+void PS2Memory::recycleChainBuffers(std::vector<PendingTransfer> &transfers)
+{
+    for (PendingTransfer &transfer : transfers)
+    {
+        if (transfer.chainData.capacity() > m_spareChainBuffer.capacity())
+            m_spareChainBuffer.swap(transfer.chainData);
+    }
+}
+
 void PS2Memory::processPendingTransfers()
 {
     const bool hadGif = !m_pendingGifTransfers.empty();
@@ -1745,6 +1759,7 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
+    recycleChainBuffers(m_pendingGifTransfers);
     m_pendingGifTransfers.clear();
 
     const bool hadVif0 = !m_pendingVif0Transfers.empty();
@@ -1803,6 +1818,7 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
+    recycleChainBuffers(m_pendingVif0Transfers);
     m_pendingVif0Transfers.clear();
 
     const bool hadVif1 = !m_pendingVif1Transfers.empty();
@@ -1861,6 +1877,7 @@ void PS2Memory::processPendingTransfers()
             }
         }
     }
+    recycleChainBuffers(m_pendingVif1Transfers);
     m_pendingVif1Transfers.clear();
 
     if (m_gifArbiter)

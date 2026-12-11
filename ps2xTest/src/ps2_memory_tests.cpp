@@ -1184,6 +1184,48 @@ void register_ps2_memory_tests()
             t.IsTrue(contentOk, "scratchpad GIF DMA packet bytes should match scratchpad source");
         });
 
+        tc.Run("a shorter GIF DMA chain after a longer one sends only its own data", [](TestCase &t)
+        {
+            // MKSM: the chain buffer is reused (patch 0051); nothing of the earlier chain may leak
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            uint8_t *rdram = mem.getRDRAM();
+            const uint64_t longTag = makeDmaTag(3u, 7u, 0u, false);  // END, three qwords after the tag
+            const uint64_t shortTag = makeDmaTag(1u, 7u, 0u, false); // END, one qword
+            std::memset(rdram + 0x1000u, 0, 64u);
+            std::memcpy(rdram + 0x1000u, &longTag, sizeof(longTag));
+            std::memset(rdram + 0x1010u, 0x55, 48u);
+            std::memset(rdram + 0x2000u, 0, 32u);
+            std::memcpy(rdram + 0x2000u, &shortTag, sizeof(shortTag));
+            std::memset(rdram + 0x2010u, 0x66, 16u);
+
+            std::vector<std::vector<uint8_t>> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                captured.emplace_back(data, data + sizeBytes);
+            });
+
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x30u, 0x1000u), "write TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x104u), "write CHCR STR|CHAIN should succeed");
+            mem.processPendingTransfers();
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x30u, 0x2000u), "write TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x104u), "write CHCR STR|CHAIN should succeed");
+            mem.processPendingTransfers();
+
+            t.Equals(captured.size(), static_cast<size_t>(2u), "each chain should emit one packet");
+            if (captured.size() == 2u)
+            {
+                t.Equals(captured[0].size(), static_cast<size_t>(48u), "the first chain carries three qwords");
+                t.Equals(captured[1].size(), static_cast<size_t>(16u), "the second chain carries one qword");
+                bool own = captured[1].size() == 16u;
+                for (size_t i = 0; own && i < 16u; ++i)
+                    own = captured[1][i] == 0x66u;
+                t.IsTrue(own, "the second packet should hold only the second chain's data");
+            }
+        });
+
         tc.Run("GIF DMA chain can source tags and payload from 0xF000 scratchpad alias", [](TestCase &t)
         {
             PS2Memory mem;
