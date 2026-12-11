@@ -4463,6 +4463,16 @@ void register_ps2_gs_tests()
                      "aspect 0 fills the window");
         });
 
+        // MKSM: with no frame to present the window keeps the last picture for a moment, then shows black; upstream filled
+        // it with magenta, which flashed through the game's screen changes.
+        tc.Run("the host keeps the last picture for a moment when there is no frame, then shows black", [](TestCase &t)
+        {
+            t.IsTrue(ps2HostKeepsLastPicture(true, 1u), "a missing frame right after a picture keeps the picture");
+            t.IsTrue(ps2HostKeepsLastPicture(true, kPs2HoldMissingFrames), "up to the hold limit");
+            t.IsTrue(!ps2HostKeepsLastPicture(true, kPs2HoldMissingFrames + 1u), "then black");
+            t.IsTrue(!ps2HostKeepsLastPicture(false, 1u), "with no picture yet, black");
+        });
+
         // MKSM: sceGsSetDefDispEnv fills PMODE and SMODE2 like libgraph, so that sceGsPutDispEnv of a fresh
         // structure enables a display circuit.
         tc.Run("sceGsSetDefDispEnv enables read circuit 2 and sets SMODE2 from the video mode", [](TestCase &t)

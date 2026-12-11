@@ -47,3 +47,13 @@ inline void ps2SetHostSmoothScaling(bool smooth)
 {
     ps2HostSmoothScalingSetting().store(smooth, std::memory_order_relaxed);
 }
+
+// MKSM: what the window shows while the GS has no frame to present (no read circuit enabled, an empty display, a display
+// being set up between two screens): the last picture for up to kPs2HoldMissingFrames presentations in a row, then
+// black, as a TV would. Upstream filled the window with magenta, which flashed through the game's screen changes.
+constexpr unsigned kPs2HoldMissingFrames = 50; // a second at 50 fields a second
+
+inline bool ps2HostKeepsLastPicture(bool hasPicture, unsigned missedFrames)
+{
+    return hasPicture && missedFrames <= kPs2HoldMissingFrames;
+}
