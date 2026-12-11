@@ -17,6 +17,8 @@
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
 #include "ps2_frame_counter.h"
+#include "ps2_picture_shots.h" // MKSM
+#include <thread>
 #include "ps2_host_aspect.h"
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -576,6 +578,27 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     }
 
     UpdateTexture(tex, s_uploadBuffer.data());
+    // MKSM: PS2X_SHOT_DIR, the picture as a PNG now and then (ps2_picture_shots.h)
+    {
+        static const ps2_picture_shots::Settings shots = ps2_picture_shots::fromEnvironment();
+        static double nextShot = 0.0;
+        const size_t bytes = static_cast<size_t>(width) * height * 4u;
+        if (!shots.folder.empty() && width != 0u && height != 0u && s_scratch.size() >= bytes &&
+            ps2_picture_shots::due(GetTime(), nextShot, shots.every))
+        {
+            const std::string path = shots.folder + "/" +
+                                     ps2_picture_shots::fileName(GetTime(), ps2_frame_counter::displayedFrames());
+            std::thread([pixels = std::vector<uint8_t>(s_scratch.begin(), s_scratch.begin() + bytes), width, height,
+                         path]() mutable
+            {
+                for (size_t i = 3; i < pixels.size(); i += 4)
+                    pixels[i] = 0xFFu; // the GS alpha is not transparency
+                Image image{pixels.data(), static_cast<int>(width), static_cast<int>(height), 1,
+                            PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+                ExportImage(image, path.c_str());
+            }).detach();
+        }
+    }
     outWidth = width;
     outHeight = height;
     s_hasUploadedFrame = true;

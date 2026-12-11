@@ -1,6 +1,7 @@
 #include "MiniTest.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_frame_counter.h"
+#include "ps2_picture_shots.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "ps2_runtime.h"
@@ -178,6 +179,19 @@ void register_ps2_memory_tests()
 
             mem.write32(0x30103000u, 0x2468ACE0u);
             t.Equals(mem.read32(0x00103000u), 0x2468ACE0u, "writes through 0x3010 alias should land in base RDRAM");
+        });
+
+        // MKSM: PS2X_SHOT_DIR's pictures: one per interval, on the interval's grid, named by time and frame.
+        tc.Run("picture shots fall on the interval and are named by time and frame", [](TestCase &t)
+        {
+            double next = 0.0;
+            t.IsTrue(ps2_picture_shots::due(0.5, next, 4.0), "the first picture is taken at once");
+            t.IsTrue(!ps2_picture_shots::due(3.9, next, 4.0), "no picture before the next multiple of the interval");
+            t.IsTrue(ps2_picture_shots::due(4.3, next, 4.0), "a picture at the next multiple");
+            t.IsTrue(ps2_picture_shots::due(13.0, next, 4.0), "a late frame takes the picture once");
+            t.IsTrue(!ps2_picture_shots::due(15.9, next, 4.0), "and the grid stays: the next is at 16");
+            t.Equals(ps2_picture_shots::fileName(88.04, 4245u), std::string("t0088.0_f004245.png"),
+                     "the name holds the seconds and the displayed frames");
         });
 
         // MKSM: the window title starts with the game's name once an override has set it.
