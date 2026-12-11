@@ -326,11 +326,35 @@ namespace
                expect(executor.lastGp == 0x89AB0u, "timer callback lost the registering module GP") &&
                expect(timrman.nextEventCycle(1000u) == 300u, "timer callback return did not rearm compare");
     }
+
+    // MKSM: the RAM accesses are inline (patch 0055): mirrors, ownership, unaligned halfwords and the last word of
+    // RAM behave as before, and the scratchpad still goes to the out-of-line path
+    bool testMemoryAccessPaths()
+    {
+        IopMemory memory;
+        memory.write32(0x80001000u, 0x11223344u);
+        memory.write16(0xA0001005u, 0xBEEFu);
+        memory.write8(0x00001007u, 0x5Au);
+        memory.write32(IopMemory::RamSize - 4u, 0xCAFEF00Du);
+        memory.write32(IopMemory::ScratchBase + 8u, 0x01020304u);
+        memory.write32(0x00002001u, 0xA1B2C3D4u);
+        return expect(memory.read32(0x00001000u) == 0x11223344u, "a KSEG0 word store did not reach RAM") &&
+               expect(memory.read32(0xA0001004u) == 0x5ABEEF00u, "unaligned halfword or byte stores went wrong") &&
+               expect(memory.read16(0x80001005u) == 0xBEEFu, "an unaligned halfword load went wrong") &&
+               expect(memory.read8(0x80001003u) == 0x11u, "a byte load went wrong") &&
+               expect(memory.ownsRamRange(0x1000u, 4u) && memory.ownsRamRange(0x1005u, 3u),
+                      "stores did not mark RAM as written") &&
+               expect(!memory.ownsRamRange(0x1004u, 1u), "RAM no store touched is marked as written") &&
+               expect(memory.read32(IopMemory::RamSize - 4u) == 0xCAFEF00Du, "the last RAM word went wrong") &&
+               expect(memory.read32(IopMemory::ScratchBase + 8u) == 0x01020304u, "the scratchpad went wrong") &&
+               expect(memory.read32(0x00002000u) == 0xB2C3D400u && memory.read8(0x00002004u) == 0xA1u,
+                      "an unaligned word store went wrong");
+    }
 }
 
 int main()
 {
-    if (!testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
+    if (!testMemoryAccessPaths() || !testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
         !testTimrmanPeriodicCallback())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";
