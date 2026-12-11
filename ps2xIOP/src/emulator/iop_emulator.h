@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2x/iop/iop_host.h"
+#include "ps2x/iop/iop_sound_sink.h"
 #include "ps2x/iop/iop_types.h"
 
 #include <cstdint>
@@ -43,6 +44,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t rpcServerCount() const noexcept;
         // MKSM: the sound counters (the 'spu2' debug row)
         void appendSoundMetrics(std::vector<DebugMetric> &metrics) const;
+        // MKSM: the output the SPU2 is paced by (ps2x/iop/iop_sound_sink.h); null: clocked by IOP cycles
+        void setSoundSink(IopSoundSink *sink) noexcept;
 
     private:
         class Impl;

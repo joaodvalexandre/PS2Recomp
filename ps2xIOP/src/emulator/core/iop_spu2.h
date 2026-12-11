@@ -93,6 +93,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint64_t nextEventCycle() const noexcept;
         // the cycle up to which frames have been made
         [[nodiscard]] uint64_t frameCycle() const noexcept { return m_lastCycle; }
+        // a new time base, with no frame made: the clock the owner counts the SPU2's cycles on has changed
+        void rebase(uint64_t cycle) noexcept { m_lastCycle = cycle; }
 
         // ---- output: interleaved signed 16-bit stereo at 48 kHz, taken by the owner
         [[nodiscard]] const std::vector<int16_t> &output() const noexcept { return m_output; }

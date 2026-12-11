@@ -587,6 +587,7 @@ namespace ps2x::iop::detail
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {
+                        libsd.onIopIdle(); // MKSM: the driver has answered its transfer interrupt: the SPU2 goes on
                         uint64_t nextWake = kernel.nextWakeCycle(target);
                         for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
                             nextWake = std::min(nextWake, completionCycle);
@@ -928,6 +929,11 @@ namespace ps2x::iop::detail
     uint32_t IopEmulator::rpcServerCount() const noexcept
     {
         return static_cast<uint32_t>(m_impl->rpc.serverCount());
+    }
+
+    void IopEmulator::setSoundSink(IopSoundSink *sink) noexcept
+    {
+        m_impl->libsd.setSink(sink, m_impl->totalCycles);
     }
 
     void IopEmulator::appendSoundMetrics(std::vector<DebugMetric> &metrics) const

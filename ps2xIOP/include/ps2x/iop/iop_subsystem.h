@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2x/iop/iop_host.h"
+#include "ps2x/iop/iop_sound_sink.h"
 #include "ps2x/iop/iop_types.h"
 
 #include <memory>
@@ -42,6 +43,10 @@ namespace ps2x::iop
         [[nodiscard]] bool isMemoryRange(uint32_t address, size_t size) const;
 
         [[nodiscard]] DebugSnapshot debugSnapshot() const;
+
+        // MKSM: the audio output the SPU2 feeds and is paced by (see iop_sound_sink.h). Not owned: it must outlive
+        // the subsystem or be taken away with nullptr first. Without one the SPU2 is clocked by IOP cycles.
+        void setSoundSink(IopSoundSink *sink) noexcept;
 
     private:
         class Impl;

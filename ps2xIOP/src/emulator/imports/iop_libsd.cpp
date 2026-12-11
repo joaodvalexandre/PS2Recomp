@@ -5,6 +5,7 @@
 #include "../core/iop_spu2.h"
 #include "../services/iop_rpc.h"
 #include "ps2x/iop/iop_host.h"
+#include "ps2x/iop/iop_sound_sink.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -25,6 +26,11 @@ namespace ps2x::iop::detail
         constexpr uint32_t kMaxEventsPerService = 1024u;
         constexpr uint64_t kMaxInterruptsPerChannel = 4u;    // late interrupts beyond these are dropped
         constexpr uint32_t kHandlerBudget = 100000u;
+        // paced by a sink: the sink is asked again after this many IOP cycles (56 us of IOP time), and a hold after
+        // a transfer interrupt ends after this many (3 ms: a refill takes a few thousand instructions, and a ring
+        // with one block in each half still gets 256 frames per hold, more than a device plays in that time)
+        constexpr uint64_t kPacedPollCycles = 2048u;
+        constexpr uint64_t kHoldCycles = 110592u;
         constexpr uint32_t kAllVoices = 0xFFFFFFu;
         constexpr uint32_t kSilentLoopAddress = 0x5000u;     // sound RAM right after the two cores' input areas
         // the reverb work area of each effect mode, in units of 8 bytes (LIBSD.IRX 0x4A98)
@@ -84,6 +90,11 @@ namespace ps2x::iop::detail
         m_completions.clear();
         m_effectMode = {};
         m_servicing = false;
+        m_hold = false; // the sink stays: it belongs to the host
+        m_holdCycle = 0u;
+        m_pollCycle = 0u;
+        m_holds = 0u;
+        m_holdTimeouts = 0u;
         m_interruptsDelivered = 0u;
         m_completionsDelivered = 0u;
         m_voiceTransfers = 0u;
@@ -104,7 +115,15 @@ namespace ps2x::iop::detail
         const uint32_t arguments[5] = {cpu.gpr[4], cpu.gpr[5], cpu.gpr[6], cpu.gpr[7],
                                        m_trace ? m_memory.read32(cpu.gpr[29] + 16u) : 0u};
         // every call first brings the SPU2 to its cycle, so that a key-on, a status or an ENVX read lands on its frame
-        m_spu2.advanceTo(cycle);
+        if (!m_sink)
+        {
+            m_spu2.advanceTo(cycle);
+        }
+        else if (!m_servicing && cycle >= m_pollCycle) // paced: to what the output wants now
+        {
+            mixPaced();
+            m_pollCycle = cycle + kPacedPollCycles;
+        }
         const bool handled = dispatch(ordinal, cpu, cycle);
         if (!handled)
             noteFallback(ordinal);
@@ -407,7 +426,12 @@ namespace ps2x::iop::detail
             }
         } guard{*this};
 
-        deliver(cycle, executor);
+        if (m_sink)
+        {
+            servicePaced(cycle, executor);
+            return;
+        }
+        (void)deliver(cycle, executor);
         // each transfer interrupt at its own cycle: advance to the earliest event, deliver, repeat
         for (uint32_t events = 0; events < kMaxEventsPerService; ++events)
         {
@@ -415,17 +439,84 @@ namespace ps2x::iop::detail
             if (next > cycle)
                 break;
             m_spu2.advanceTo(next);
-            deliver(next, executor);
+            (void)deliver(next, executor);
         }
         if (cycle >= m_spu2.frameCycle() + kBatchFrames * IopSpu2::CyclesPerFrame)
             m_spu2.advanceTo(cycle);
     }
 
+    // Paced by the output: the interrupts a libsd call left pending, then the frames the sink is short of, then the
+    // interrupts those raised. A block transfer handler that was called starts a hold (see iop_libsd.h): nothing
+    // more is mixed until the IOP has run what the handler woke, so the SPU2 never reads a half before its refill.
+    void IopLibsd::servicePaced(uint64_t cycle, IopGuestExecutor &executor)
+    {
+        if (m_hold && cycle - m_holdCycle >= kHoldCycles)
+        {
+            m_hold = false; // the IOP has not gone idle for 3 ms of its time: the SPU2 goes on
+            ++m_holdTimeouts;
+        }
+        for (uint32_t pass = 0; pass < 2u; ++pass)
+        {
+            if (deliver(cycle, executor))
+            {
+                m_hold = true;
+                m_holdCycle = cycle;
+                ++m_holds;
+            }
+            if (pass == 1u)
+                break;
+            mixPaced();
+            if (!interruptPending())
+                break;
+        }
+        m_pollCycle = cycle + kPacedPollCycles;
+    }
+
+    // The frames the sink wants, up to the first block fetch that completes a half: its interrupt is delivered
+    // before anything else is mixed. Each stretch ends at a block fetch, where the SPU2 can raise one.
+    void IopLibsd::mixPaced()
+    {
+        if (m_hold || interruptPending())
+            return;
+        for (uint64_t wanted = m_sink->framesWanted(); wanted != 0u;)
+        {
+            const uint64_t fetch = m_spu2.nextEventCycle();
+            const uint64_t toFetch = fetch == UINT64_MAX ? wanted : (fetch - m_spu2.frameCycle()) / IopSpu2::CyclesPerFrame;
+            const uint64_t frames = std::min(wanted, std::max<uint64_t>(toFetch, 1u));
+            m_spu2.advanceTo(m_spu2.frameCycle() + frames * IopSpu2::CyclesPerFrame);
+            m_sink->writeFrames(m_spu2.output().data(), m_spu2.pendingFrames());
+            m_spu2.clearOutput();
+            wanted -= frames;
+            if (interruptPending())
+                break;
+        }
+    }
+
+    void IopLibsd::setSink(IopSoundSink *sink, uint64_t cycle) noexcept
+    {
+        m_sink = sink;
+        m_hold = false;
+        m_pollCycle = 0u;
+        m_spu2.clearOutput();
+        m_spu2.rebase(cycle); // the frames the other clock made or did not make are not caught up with
+        refreshDue();
+    }
+
+    void IopLibsd::onIopIdle() noexcept
+    {
+        if (!m_hold)
+            return;
+        m_hold = false;
+        m_pollCycle = 0u; // the frames the hold kept back are mixed at the next service
+        refreshDue();
+    }
+
     // One call of the channel's handler per block transfer interrupt the SPU2 raised (a half in loop mode, the
     // buffer in a one-shot transfer) and per voice transfer whose completion is due. They are taken one at a time:
-    // a handler that stops the channel drops the ones still pending.
-    void IopLibsd::deliver(uint64_t cycle, IopGuestExecutor &executor)
+    // a handler that stops the channel drops the ones still pending. True: a block transfer handler was called.
+    bool IopLibsd::deliver(uint64_t cycle, IopGuestExecutor &executor)
     {
+        bool blockHandlerCalled = false;
         for (uint32_t channel = 0; channel < 2u; ++channel)
         {
             for (uint64_t calls = 0; m_delivered[channel] != m_spu2.inputInterrupts(channel); ++calls)
@@ -436,7 +527,11 @@ namespace ps2x::iop::detail
                     break;
                 }
                 ++m_delivered[channel];
-                m_interruptsDelivered += callTransferHandler(channel, cycle, executor) ? 1u : 0u;
+                if (callTransferHandler(channel, cycle, executor))
+                {
+                    ++m_interruptsDelivered;
+                    blockHandlerCalled = true;
+                }
             }
             for (;;)
             {
@@ -448,6 +543,7 @@ namespace ps2x::iop::detail
                 m_completionsDelivered += callTransferHandler(channel, cycle, executor) ? 1u : 0u;
             }
         }
+        return blockHandlerCalled;
     }
 
     // LIBSD's DMA interrupt (0x27E8) calls the handler registered at that moment with (channel, argument). With no
@@ -484,11 +580,14 @@ namespace ps2x::iop::detail
 
     void IopLibsd::refreshDue() noexcept
     {
-        m_eventCycle = std::min(m_spu2.nextEventCycle(), nextCompletionCycle());
+        // paced by a sink, the SPU2's block fetches are not events of the IOP clock: the sink is polled instead
+        m_eventCycle = m_sink ? nextCompletionCycle() : std::min(m_spu2.nextEventCycle(), nextCompletionCycle());
         if (m_servicing)
             m_dueCycle = UINT64_MAX;
         else if (interruptPending())
             m_dueCycle = 0u;
+        else if (m_sink)
+            m_dueCycle = std::min(m_eventCycle, m_pollCycle);
         else
             m_dueCycle = std::min(m_eventCycle, m_spu2.frameCycle() + kBatchFrames * IopSpu2::CyclesPerFrame);
     }
@@ -564,5 +663,8 @@ namespace ps2x::iop::detail
         metrics.push_back({"voice_transfers", m_voiceTransfers, false});
         metrics.push_back({"block_transfers", m_blockTransfers, false});
         metrics.push_back({"libsd_fallbacks", m_fallbackOrdinals, false});
+        metrics.push_back({"paced", m_sink ? 1u : 0u, false});
+        metrics.push_back({"holds", m_holds, false});
+        metrics.push_back({"hold_timeouts", m_holdTimeouts, false});
     }
 }

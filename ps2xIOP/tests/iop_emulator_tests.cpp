@@ -1,6 +1,7 @@
 #include "ps2x/iop/iop_subsystem.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -1443,6 +1444,310 @@ namespace
         return expect(soundMetric(iop, "libsd_fallbacks") == 1u,
                       "the spu2 debug row should count the ordinals that fell back");
     }
+
+    // ---- MKSM: the SPU2 paced by a sound sink (ps2x/iop/iop_sound_sink.h) ----------------------------------------
+    // With a sink the SPU2 makes the frames the sink asks for instead of one every 768 IOP cycles. The tests use a
+    // sink that wants what they tell it to and keeps what it is given.
+
+    struct TestSoundSink final : IopSoundSink
+    {
+        size_t framesWanted() noexcept override { return wanted; }
+        void writeFrames(const int16_t *stereo, size_t frames) noexcept override
+        {
+            samples.insert(samples.end(), stereo, stereo + frames * 2u);
+            wanted -= std::min(wanted, frames);
+        }
+        [[nodiscard]] size_t frames() const noexcept { return samples.size() / 2u; }
+
+        size_t wanted = 0u;
+        std::vector<int16_t> samples; // interleaved left, right
+    };
+
+    // Takes the sink away when a test ends: the subsystem does not own it.
+    struct SoundSinkScope
+    {
+        SoundSinkScope(IopSubsystem &subsystem, IopSoundSink &sink) : iop(subsystem) { iop.setSoundSink(&sink); }
+        ~SoundSinkScope() { iop.setSoundSink(nullptr); }
+        IopSubsystem &iop;
+    };
+
+    constexpr uint32_t kT2 = 10u, kT3 = 11u, kT4 = 12u, kT5 = 13u, kT6 = 14u;
+    constexpr uint32_t mipsSh(uint32_t rt, uint32_t offset, uint32_t base)
+    {
+        return 0xA4000000u | (base << 21u) | (rt << 16u) | (offset & 0xFFFFu);
+    }
+    constexpr uint32_t mipsXori(uint32_t rt, uint32_t rs, uint32_t value)
+    {
+        return 0x38000000u | (rs << 21u) | (rt << 16u) | (value & 0xFFFFu);
+    }
+    constexpr uint32_t mipsSll(uint32_t rd, uint32_t rt, uint32_t shift) { return (rt << 16u) | (rd << 11u) | (shift << 6u); }
+    constexpr uint32_t mipsSrl(uint32_t rd, uint32_t rt, uint32_t shift) { return mipsSll(rd, rt, shift) | 2u; }
+    constexpr uint32_t mipsAddu(uint32_t rd, uint32_t rs, uint32_t rt)
+    {
+        return (rs << 21u) | (rt << 16u) | (rd << 11u) | 0x21u;
+    }
+    constexpr uint32_t mipsBne(uint32_t rs, uint32_t rt, int32_t instructions) // relative to the delay slot
+    {
+        return 0x14000000u | (rs << 21u) | (rt << 16u) | (static_cast<uint32_t>(instructions) & 0xFFFFu);
+    }
+    constexpr uint32_t mipsJ(uint32_t target) { return 0x08000000u | ((target >> 2u) & 0x03FFFFFFu); }
+
+    // A streamed sound refilled the way CRI's ADX driver does it: the transfer handler only signals a semaphore
+    // (handed to it through its argument), and a thread waiting on it writes the half the DMA has just finished,
+    // which it learns from sceSdBlockTransStatus. The 4 KB ring (two halves of two 256-frame blocks) starts out
+    // holding the samples 0..1023 on both sides, and every refill goes on counting: whatever plays a block twice or
+    // skips one shows in the output. With 'spinner' a second thread of lower priority never waits, so the IOP is
+    // never idle. State at kSoundState: +0 handler calls, +0xC the semaphore, +0x10 the next sample, +0x14 the
+    // thread, +0x18 refills, +0x1C what sceSdBlockTrans returned.
+    void writeRefillStreamDriverIrx(TestHost &host, uint32_t address, bool spinner)
+    {
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t handlerEntry = loadAddress + 0x140u;
+        constexpr uint32_t threadEntry = loadAddress + 0x380u;
+        constexpr uint32_t spinnerEntry = loadAddress + 0x420u;
+        constexpr uint32_t threadDescriptor = loadAddress + 0x240u;
+        constexpr uint32_t spinnerDescriptor = loadAddress + 0x260u;
+        constexpr uint32_t semaphoreDescriptor = loadAddress + 0x280u;
+        constexpr uint32_t libsdTable = 0x2A0u;
+        constexpr uint32_t thbaseTable = 0x2E0u;
+        constexpr uint32_t thsemapTable = 0x320u;
+        constexpr uint32_t setHandlerStub = loadAddress + libsdTable + 20u;
+        constexpr uint32_t blockTransStub = setHandlerStub + 8u;
+        constexpr uint32_t blockStatusStub = setHandlerStub + 16u;
+        constexpr uint32_t createThreadStub = loadAddress + thbaseTable + 20u;
+        constexpr uint32_t startThreadStub = createThreadStub + 8u;
+        constexpr uint32_t createSemaStub = loadAddress + thsemapTable + 20u;
+        constexpr uint32_t signalSemaStub = createSemaStub + 8u;
+        constexpr uint32_t waitSemaStub = createSemaStub + 16u;
+        const auto stateInto = [](uint32_t reg) { return std::array<uint32_t, 2>{mipsLui(reg, kSoundState >> 16u), mipsOri(reg, reg, kSoundState)}; };
+
+        // t1 = the first byte of 'blocks' blocks, t2 = the first sample: each block is 256 left then 256 right samples
+        const auto fillBlocks = [](std::vector<uint32_t> &code, uint32_t blocks)
+        {
+            const std::initializer_list<uint32_t> words = {
+                mipsAddiu(kT5, kZero, static_cast<int32_t>(blocks)),
+                mipsAddiu(kT3, kZero, 256),                               // a block
+                mipsSh(kT2, 0u, kT1), mipsSh(kT2, 0x200u, kT1),           // a sample, left and right
+                mipsAddiu(kT2, kT2, 1), mipsAddiu(kT3, kT3, -1),
+                mipsBne(kT3, kZero, -5), mipsAddiu(kT1, kT1, 2),
+                mipsAddiu(kT5, kT5, -1),
+                mipsBne(kT5, kZero, -9), mipsAddiu(kT1, kT1, 0x200),      // over the right samples to the next block
+            };
+            code.insert(code.end(), words);
+        };
+        const auto append = [](std::vector<uint32_t> &code, std::initializer_list<uint32_t> words)
+        {
+            code.insert(code.end(), words);
+        };
+
+        std::vector<uint32_t> start;
+        append(start, {mipsAddiu(kSp, kSp, -0x20), mipsSw(kRa, 0x1Cu, kSp),
+                       mipsLui(kT1, kSoundRing >> 16u), mipsOri(kT2, kZero, 0u)});
+        fillBlocks(start, 4u);                                            // the ring holds 0..1023
+        append(start, {stateInto(kT0)[0], stateInto(kT0)[1], mipsSw(kT2, 0x10u, kT0),
+                       mipsLui(kA0, semaphoreDescriptor >> 16u), mipsOri(kA0, kA0, semaphoreDescriptor),
+                       mipsJal(createSemaStub), kNop,
+                       stateInto(kT0)[0], stateInto(kT0)[1], mipsSw(kV0, 0x0Cu, kT0),
+                       mipsLui(kA0, threadDescriptor >> 16u), mipsOri(kA0, kA0, threadDescriptor),
+                       mipsJal(createThreadStub), kNop,
+                       stateInto(kT0)[0], stateInto(kT0)[1], mipsSw(kV0, 0x14u, kT0),
+                       mipsAddu(kA0, kV0, kZero), mipsOri(kA1, kZero, 0u),
+                       mipsJal(startThreadStub), kNop});
+        if (spinner)
+        {
+            append(start, {mipsLui(kA0, spinnerDescriptor >> 16u), mipsOri(kA0, kA0, spinnerDescriptor),
+                           mipsJal(createThreadStub), kNop,
+                           mipsAddu(kA0, kV0, kZero), mipsOri(kA1, kZero, 0u),
+                           mipsJal(startThreadStub), kNop});
+        }
+        append(start, {mipsOri(kA0, kZero, 0u),                                              // channel 0
+                       mipsLui(kA1, handlerEntry >> 16u), mipsOri(kA1, kA1, handlerEntry),
+                       mipsLui(kA2, (kSoundState + 0x0Cu) >> 16u), mipsOri(kA2, kA2, kSoundState + 0x0Cu),
+                       mipsJal(setHandlerStub), kNop,                                        // sceSdSetTransIntrHandler
+                       mipsOri(kA0, kZero, 0u), mipsOri(kA1, kZero, 0x10u),                  // channel 0, write | loop
+                       mipsLui(kA2, kSoundRing >> 16u), mipsOri(kA3, kZero, 0x1000u),
+                       mipsSw(kZero, 0x10u, kSp),
+                       mipsJal(blockTransStub), kNop,                                        // sceSdBlockTrans
+                       stateInto(kT0)[0], stateInto(kT0)[1], mipsSw(kV0, 0x1Cu, kT0),
+                       mipsLw(kRa, 0x1Cu, kSp), mipsOri(kV0, kZero, 0u),
+                       kJrRa, mipsAddiu(kSp, kSp, 0x20)});
+
+        // the handler: one more call, and the semaphore its argument points at is signalled
+        const std::vector<uint32_t> handler = {
+            stateInto(kT0)[0], stateInto(kT0)[1],
+            mipsLw(kT1, 0u, kT0), kNop, mipsAddiu(kT1, kT1, 1), mipsSw(kT1, 0u, kT0),
+            mipsAddiu(kSp, kSp, -0x18), mipsSw(kRa, 0x10u, kSp),
+            mipsLw(kA0, 0u, kA1), kNop,
+            mipsJal(signalSemaStub), kNop,                                // iSignalSema
+            mipsLw(kRa, 0x10u, kSp), kNop,
+            kJrRa, mipsAddiu(kSp, kSp, 0x18),
+        };
+
+        // the thread: waits for the handler, then refills the half the DMA has left
+        std::vector<uint32_t> thread;
+        append(thread, {stateInto(kT0)[0], stateInto(kT0)[1],
+                        mipsLw(kA0, 0x0Cu, kT0), kNop,
+                        mipsJal(waitSemaStub), kNop,                      // WaitSema
+                        mipsOri(kA0, kZero, 0u), mipsOri(kA1, kZero, 0u),
+                        mipsJal(blockStatusStub), kNop,                   // sceSdBlockTransStatus
+                        mipsSrl(kT0, kV0, 24u),                           // the half the DMA is on
+                        mipsXori(kT0, kT0, 1u),                           // the half it has finished
+                        mipsSll(kT0, kT0, 11u),                           // 0x800 bytes a half
+                        mipsLui(kT1, kSoundRing >> 16u), mipsAddu(kT1, kT1, kT0),
+                        stateInto(kT4)[0], stateInto(kT4)[1],
+                        mipsLw(kT2, 0x10u, kT4), kNop});
+        fillBlocks(thread, 2u);
+        append(thread, {mipsSw(kT2, 0x10u, kT4),
+                        mipsLw(kT6, 0x18u, kT4), kNop, mipsAddiu(kT6, kT6, 1), mipsSw(kT6, 0x18u, kT4),
+                        mipsJ(threadEntry), kNop});
+
+        // 0x000 start, 0x140 handler, 0x200 state, 0x240.. descriptors and import tables, 0x380 thread, 0x420 spinner
+        std::vector<uint8_t> segment(0x480u, 0u);
+        const auto place = [&](uint32_t offset, const std::vector<uint32_t> &words)
+        {
+            std::memcpy(segment.data() + offset, words.data(), words.size() * sizeof(uint32_t));
+        };
+        (void)expect(start.size() * 4u <= handlerEntry - loadAddress && handler.size() * 4u <= 0xC0u &&
+                         thread.size() * 4u <= spinnerEntry - threadEntry,
+                     "the refilling stream driver does not fit its layout");
+        place(0u, start);
+        place(handlerEntry - loadAddress, handler);
+        place(threadEntry - loadAddress, thread);
+        putWords(segment, spinnerEntry - loadAddress, {mipsJ(spinnerEntry), kNop});
+        putWords(segment, threadDescriptor - loadAddress, {0x02000000u, 0u, threadEntry, 0x400u, 0x20u});
+        putWords(segment, spinnerDescriptor - loadAddress, {0x02000000u, 0u, spinnerEntry, 0x400u, 0x60u});
+        putWords(segment, semaphoreDescriptor - loadAddress, {0u, 0u, 0u, 1u});
+        putLibsdImports(segment, libsdTable, {26u, 18u, 20u});
+        putWords(segment, thbaseTable, {0x41E00000u, 0u, 0x00000101u, 0x61626874u, 0x00006573u, // "thbase"
+                                        kJrRa, 0x24000004u, kJrRa, 0x24000006u});
+        putWords(segment, thsemapTable, {0x41E00000u, 0u, 0x00000101u, 0x65736874u, 0x0070616Du, // "thsemap"
+                                         kJrRa, 0x24000004u, kJrRa, 0x24000007u, kJrRa, 0x24000008u});
+        writeSoundIrx(host, address, loadAddress, segment);
+    }
+
+    // The ring's samples reach the output at close to full scale: the sound input of core 0 at full volume, and both
+    // master volumes.
+    void routeSoundInputToOutput(TestHost &host, IopSubsystem &iop)
+    {
+        (void)callLibsd(host, iop, 5u, 0x0800u, 0x00C0u); // MMIX of core 0: the input, left and right
+        (void)callLibsd(host, iop, 5u, 0x0F80u, 0x7FFFu); // BVOLL
+        (void)callLibsd(host, iop, 5u, 0x1080u, 0x7FFFu); // BVOLR
+        for (const uint32_t entry : {0x0980u, 0x0A80u, 0x0981u, 0x0A81u}) // MVOLL and MVOLR of both cores
+            (void)callLibsd(host, iop, 5u, entry, 0x3FFFu);
+    }
+
+    // The counting stream comes out in order: both sides equal, never a step back, and no step larger than the
+    // rounding of the three volumes allows.
+    bool streamIsContinuous(const TestSoundSink &sink)
+    {
+        for (size_t frame = 0; frame < sink.frames(); ++frame)
+        {
+            const int left = sink.samples[frame * 2u], right = sink.samples[frame * 2u + 1u];
+            if (left != right)
+                return false;
+            if (frame != 0u && (left < sink.samples[(frame - 1u) * 2u] || left > sink.samples[(frame - 1u) * 2u] + 2))
+                return false;
+        }
+        return true;
+    }
+
+    // Runs the IOP in small steps until the sink has the frames or the IOP has run 'limit' cycles.
+    void runIopForFrames(IopSubsystem &iop, const TestSoundSink &sink, size_t frames, uint64_t limit)
+    {
+        const uint64_t end = iopCycles(iop) + limit;
+        while (sink.frames() < frames && iopCycles(iop) < end)
+            runIopUntil(iop, iopCycles(iop) + 255u);
+    }
+
+    bool pacedSpu2FollowsSink(TestHost &host, IopSubsystem &iop)
+    {
+        TestSoundSink sink;
+        const SoundSinkScope scope(iop, sink);
+        if (!expect(soundMetric(iop, "paced") == 1u, "the spu2 debug row should say the SPU2 is paced")) return false;
+
+        // 20 ms of the IOP's clock while the output wants nothing: the sound unit stands still
+        runIopUntil(iop, iopCycles(iop) + 20u * 36864u);
+        if (!expect(soundMetric(iop, "frames") == 0u && sink.frames() == 0u,
+                    "a paced SPU2 should make no frame the output did not ask for")) return false;
+
+        // the output is 480 frames short: it gets exactly those, at once
+        sink.wanted = 480u;
+        runIopUntil(iop, iopCycles(iop) + 4096u);
+        if (!expect(sink.frames() == 480u && sink.wanted == 0u && soundMetric(iop, "frames") == 480u,
+                    "a paced SPU2 should make the frames the output is short of")) return false;
+        if (!expect(std::all_of(sink.samples.begin(), sink.samples.end(), [](int16_t sample) { return sample == 0; }),
+                    "an idle sound unit should give silence")) return false;
+
+        // a voice keyed on now is in the very next frames the output asks for
+        const uint8_t block[16] = {0x00, 0x07, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11};
+        if (!expect(iop.writeMemory(kSoundSource, block, sizeof(block)), "could not fill IOP RAM")) return false;
+        (void)callLibsd(host, iop, 17u, 0u, 8u, kSoundSource, 0x00020000u, sizeof(block)); // upload
+        (void)callLibsd(host, iop, 9u, 0x2000u, 0x00020000u); // SSA of voice 0 on core 0
+        (void)callLibsd(host, iop, 5u, 0x0000u, 0x3FFFu);     // VOLL
+        (void)callLibsd(host, iop, 5u, 0x0100u, 0x3FFFu);     // VOLR
+        (void)callLibsd(host, iop, 5u, 0x0200u, 0x1000u);     // PITCH: 48 kHz
+        (void)callLibsd(host, iop, 5u, 0x0300u, 0x000Fu);     // ADSR1: fastest attack
+        (void)callLibsd(host, iop, 7u, 0x1800u, 1u);          // VMIXL
+        (void)callLibsd(host, iop, 7u, 0x1A00u, 1u);          // VMIXR
+        for (const uint32_t entry : {0x0980u, 0x0A80u, 0x0981u, 0x0A81u})
+            (void)callLibsd(host, iop, 5u, entry, 0x3FFFu);   // the master volumes
+        sink.samples.clear();
+        (void)callLibsd(host, iop, 7u, 0x1500u, 1u);          // KON
+        sink.wanted = 256u;
+        runIopUntil(iop, iopCycles(iop) + 4096u);
+        if (!expect(sink.frames() == 256u, "the output should get the frames it asked for after the key-on")) return false;
+        return expect(sink.samples[2u * 255u] > 3000 && sink.samples[2u * 255u + 1u] > 3000,
+                      "the keyed-on voice should be heard in the frames the output asked for");
+    }
+
+    bool pacedSpu2WaitsForRefill(TestHost &host, IopSubsystem &iop)
+    {
+        TestSoundSink sink;
+        const SoundSinkScope scope(iop, sink);
+        routeSoundInputToOutput(host, iop);
+        writeRefillStreamDriverIrx(host, 0x100u, false);
+        const ModuleLoadResult driver = iop.loadModuleBuffer(0x100u);
+        if (!expect(driver.handled && driver.startResult == 0 && iopWord(iop, kSoundState + 0x1Cu) == 0x800u,
+                    "the refilling stream driver did not start")) return false;
+        if (!expect(iopWord(iop, kSoundState) == 1u,
+                    "the first half should call the handler when the transfer starts")) return false;
+
+        // The output is short of twelve times what the ring holds. Each half is refilled by a thread after its
+        // interrupt, and the SPU2 must not read on before that thread has run: the stream comes out in order.
+        constexpr size_t frames = 12000u;
+        sink.wanted = frames;
+        runIopForFrames(iop, sink, frames, 4'000'000u);
+        if (!expect(sink.frames() == frames, "the output should get all the frames it asked for")) return false;
+        if (!expect(streamIsContinuous(sink), "no block should be played twice or skipped")) return false;
+        if (!expect(sink.samples[2u * (frames - 1u)] > 11900 && sink.samples[2u * (frames - 1u)] < 12000,
+                    "the last frame should be the stream's twelve-thousandth sample")) return false;
+        if (!expect(soundMetric(iop, "repeated_blocks") == 0u, "no block should be fetched twice unchanged")) return false;
+        const uint32_t interrupts = iopWord(iop, kSoundState), refills = iopWord(iop, kSoundState + 0x18u);
+        if (!expect(interrupts >= frames / 512u && (refills == interrupts || refills + 1u == interrupts),
+                    "every half should have been refilled once, after its interrupt")) return false;
+        return expect(soundMetric(iop, "holds") == interrupts && soundMetric(iop, "hold_timeouts") == 0u,
+                      "every transfer interrupt should hold the SPU2 until the IOP is idle again");
+    }
+
+    bool pacedHoldIsBounded(TestHost &host, IopSubsystem &iop)
+    {
+        TestSoundSink sink;
+        const SoundSinkScope scope(iop, sink);
+        routeSoundInputToOutput(host, iop);
+        writeRefillStreamDriverIrx(host, 0x100u, true); // with a thread that never waits: the IOP is never idle
+        const ModuleLoadResult driver = iop.loadModuleBuffer(0x100u);
+        if (!expect(driver.handled && driver.startResult == 0, "the refilling stream driver did not start")) return false;
+
+        // the hold after the first interrupt lasts 3 ms of IOP time (110,592 cycles), not for ever
+        sink.wanted = 2048u;
+        runIopUntil(iop, iopCycles(iop) + 100'000u);
+        if (!expect(sink.frames() == 0u, "the SPU2 should hold while the driver may still be refilling")) return false;
+        runIopForFrames(iop, sink, 2048u, 2'000'000u);
+        if (!expect(sink.frames() == 2048u, "a busy IOP should not stop the sound for ever")) return false;
+        if (!expect(soundMetric(iop, "hold_timeouts") >= 3u, "the holds should have ended on their bound")) return false;
+        return expect(streamIsContinuous(sink) && soundMetric(iop, "repeated_blocks") == 0u,
+                      "the refill thread outranks the busy one: the stream should still come out in order");
+    }
 }
 
 int main()
@@ -1727,6 +2032,9 @@ int main()
         {"a keyed-on voice raises ENVX", keyedOnVoiceRaisesEnvx},
         {"sceSdInit leaves the sound unit as LIBSD's own init does", initLeavesLibsdState},
         {"a libsd ordinal with no native form runs the loaded module's export", fallbackRunsModuleExport},
+        {"with a sound sink the SPU2 makes the frames the output asks for", pacedSpu2FollowsSink},
+        {"a paced SPU2 waits for the driver's refill after a transfer interrupt", pacedSpu2WaitsForRefill},
+        {"the wait for a refill ends when the IOP never goes idle", pacedHoldIsBounded},
     };
     for (const SoundTest &test : soundTests)
     {

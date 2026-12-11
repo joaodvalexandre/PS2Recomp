@@ -10,6 +10,7 @@
 namespace ps2x::iop
 {
     class IopHost;
+    class IopSoundSink;
 }
 
 namespace ps2x::iop::detail
@@ -28,6 +29,12 @@ namespace ps2x::iop::detail
     // DMA interrupt does, at the IOP cycle the transfer completes: a block transfer when the last block of a half
     // (loop mode) or of the buffer (one-shot) has been fetched, a voice transfer 512 cycles after the call or when
     // the driver waits for it.
+    // The SPU2's clock: IOP cycles (768 a frame) on its own; with a sound sink (ps2x/iop/iop_sound_sink.h) the
+    // frames the sink asks for. The emulated IOP gets its cycles in bursts and loses some when it is busy, so its
+    // clock cannot feed an audio device; the sink is the device's buffer, and the SPU2 follows it. A block transfer
+    // interrupt is still raised at its frame, and after one the SPU2 holds until the IOP has run what the handler
+    // woke (no thread is ready any more, or kHoldCycles have run): the driver's refill of the half that was
+    // transferred lands before the SPU2 reads on, however many frames the sink is waiting for.
     class IopLibsd
     {
     public:
@@ -43,6 +50,10 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint64_t nextEventCycle(uint64_t fallback) const noexcept;
         // the cycle from which serviceDue has work: cheap enough to test after every instruction
         [[nodiscard]] uint64_t dueCycle() const noexcept { return m_dueCycle; }
+        // the output the SPU2 is paced by; null: the SPU2 is clocked by IOP cycles, from 'cycle' on. Not owned.
+        void setSink(IopSoundSink *sink, uint64_t cycle) noexcept;
+        // no IOP thread is ready: whatever the last transfer interrupt woke has run
+        void onIopIdle() noexcept;
 
         void appendDebugMetrics(std::vector<DebugMetric> &metrics) const;
 
@@ -71,7 +82,9 @@ namespace ps2x::iop::detail
         uint32_t setEffectAttr(uint32_t core, uint32_t attributes);
         uint32_t clearEffectWorkArea(uint32_t core, uint32_t mode);
         [[nodiscard]] uint32_t effectEnd(uint32_t core) const;
-        void deliver(uint64_t cycle, IopGuestExecutor &executor);
+        bool deliver(uint64_t cycle, IopGuestExecutor &executor);
+        void servicePaced(uint64_t cycle, IopGuestExecutor &executor);
+        void mixPaced();
         bool callTransferHandler(uint32_t channel, uint64_t cycle, IopGuestExecutor &executor);
         [[nodiscard]] uint64_t nextCompletionCycle() const noexcept;
         [[nodiscard]] bool interruptPending() const noexcept;
@@ -92,6 +105,12 @@ namespace ps2x::iop::detail
         uint64_t m_dueCycle = UINT64_MAX;
         uint64_t m_eventCycle = UINT64_MAX;
         bool m_servicing = false;
+        IopSoundSink *m_sink = nullptr; // paced by the output when set
+        bool m_hold = false;            // paced: a transfer handler was called; the SPU2 waits for the driver
+        uint64_t m_holdCycle = 0u;      // the IOP cycle the hold began at
+        uint64_t m_pollCycle = 0u;      // paced: the IOP cycle from which the sink is asked again
+        uint64_t m_holds = 0u;
+        uint64_t m_holdTimeouts = 0u;
 
         uint64_t m_interruptsDelivered = 0u;
         uint64_t m_completionsDelivered = 0u;
