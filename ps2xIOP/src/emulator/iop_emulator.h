@@ -41,6 +41,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t loadedModuleCount() const noexcept;
         [[nodiscard]] uint32_t threadCount() const noexcept;
         [[nodiscard]] uint32_t rpcServerCount() const noexcept;
+        // MKSM: the sound counters (the 'spu2' debug row)
+        void appendSoundMetrics(std::vector<DebugMetric> &metrics) const;
 
     private:
         class Impl;

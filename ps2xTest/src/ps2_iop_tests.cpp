@@ -71,5 +71,29 @@ void register_ps2_iop_tests()
 
         });
 
+        // MKSM: the sound drivers (CRI ADX, SNDF, SDRDRV) run from the disc and call LIBSD.IRX through its exports.
+        // "libsd" imports reach the native SPU2 by ordinal: a voice pitch set with sceSdSetParam (#5) reads back with
+        // sceSdGetParam (#6), with no LIBSD module loaded at all.
+        tc.Run("libsd imports drive the sound engine by ordinal", [](TestCase &t)
+        {
+            iop_test::Host host;
+            ps2x::iop::IopSubsystem subsystem(host);
+            iop_test::Irx image;
+            image.words(0u, {
+                0x27BDFFE0u, 0xAFBF001Cu,               // save ra
+                0x34040200u, 0x34051234u,               // a0 = PITCH of voice 0 on core 0, a1 = 0x1234
+                0x0C00401Du, 0u,                        // jal 0x10074: sceSdSetParam
+                0x34040200u,                            // a0 = PITCH of voice 0 on core 0
+                0x0C00401Fu, 0u,                        // jal 0x1007C: sceSdGetParam
+                0x8FBF001Cu, 0x03E00008u, 0x27BD0020u, // return what it read
+            });
+            image.words(0x60u, {0x41E00000u, 0u, 0x0101u, 0x7362696Cu, 0x00000064u, // imports of "libsd"
+                                0x03E00008u, 0x24000005u, 0x03E00008u, 0x24000006u, 0u, 0u});
+            image.install(host);
+            const ps2x::iop::ModuleLoadResult loaded = subsystem.loadModuleBuffer(0x1000u);
+            t.IsTrue(loaded.handled, "the synthetic driver should load");
+            t.Equals(loaded.startResult, 0x1234, "sceSdGetParam should return what sceSdSetParam stored");
+        });
+
     });
 }

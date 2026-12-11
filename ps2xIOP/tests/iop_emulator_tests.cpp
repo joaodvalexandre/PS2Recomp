@@ -947,6 +947,502 @@ namespace
             std::cerr << "FAIL: " << message << '\n';
         return value;
     }
+
+    // ---- MKSM: the native libsd (src/emulator/imports/iop_libsd.cpp) ---------------------------------------------
+    // The sound tests drive libsd the way the IRX sound drivers do: synthetic modules call its imports by ordinal,
+    // with no LIBSD.IRX loaded. The expected results are the ones of LIBSD.IRX's own functions.
+
+    constexpr uint64_t kSoundFrame = 768u;           // IOP cycles per 48 kHz frame
+    constexpr uint32_t kSoundRing = 0x00040000u;     // the stream driver's 4 KB ring: 4 blocks of 256 stereo samples
+    constexpr uint32_t kSoundHandler = 0x000100C0u;  // the stream driver's transfer handler
+    constexpr uint32_t kSoundState = 0x00010200u;    // +0 handler calls, +4 its a0, +8 its a1, +0xC.. start results
+    constexpr uint32_t kSoundSource = 0x00030000u;   // IOP RAM the tests fill
+    constexpr uint32_t kSoundCopy = 0x00030400u;     // IOP RAM a transfer reads sound RAM back into
+    constexpr uint32_t kSoundError = static_cast<uint32_t>(-100);
+    constexpr uint32_t kSoundBusy = static_cast<uint32_t>(-210);
+
+    // MIPS I encodings
+    constexpr uint32_t kZero = 0u, kV0 = 2u, kA0 = 4u, kA1 = 5u, kA2 = 6u, kA3 = 7u, kT0 = 8u, kT1 = 9u, kSp = 29u, kRa = 31u;
+    constexpr uint32_t kNop = 0u;
+    constexpr uint32_t kJrRa = 0x03E00008u;
+    constexpr uint32_t mipsLui(uint32_t rt, uint32_t value) { return 0x3C000000u | (rt << 16u) | (value & 0xFFFFu); }
+    constexpr uint32_t mipsOri(uint32_t rt, uint32_t rs, uint32_t value)
+    {
+        return 0x34000000u | (rs << 21u) | (rt << 16u) | (value & 0xFFFFu);
+    }
+    constexpr uint32_t mipsAddiu(uint32_t rt, uint32_t rs, int32_t value)
+    {
+        return 0x24000000u | (rs << 21u) | (rt << 16u) | (static_cast<uint32_t>(value) & 0xFFFFu);
+    }
+    constexpr uint32_t mipsSw(uint32_t rt, uint32_t offset, uint32_t base)
+    {
+        return 0xAC000000u | (base << 21u) | (rt << 16u) | (offset & 0xFFFFu);
+    }
+    constexpr uint32_t mipsLw(uint32_t rt, uint32_t offset, uint32_t base)
+    {
+        return 0x8C000000u | (base << 21u) | (rt << 16u) | (offset & 0xFFFFu);
+    }
+    constexpr uint32_t mipsJal(uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); }
+
+    void putWords(std::vector<uint8_t> &segment, uint32_t offset, std::initializer_list<uint32_t> words)
+    {
+        for (const uint32_t word : words)
+        {
+            std::memcpy(segment.data() + offset, &word, sizeof(word));
+            offset += sizeof(word);
+        }
+    }
+
+    // The import table of "libsd" 1.05, as the drivers link it: one stub per ordinal, the first at +20.
+    void putLibsdImports(std::vector<uint8_t> &segment, uint32_t offset, std::initializer_list<uint32_t> ordinals)
+    {
+        putWords(segment, offset, {0x41E00000u, 0u, 0x00000105u, 0x7362696Cu, 0x00000064u});
+        offset += 20u;
+        for (const uint32_t ordinal : ordinals)
+        {
+            putWords(segment, offset, {kJrRa, 0x24000000u | ordinal});
+            offset += 8u;
+        }
+    }
+
+    // A one-segment module that loads at its link address.
+    void writeSoundIrx(TestHost &host, uint32_t address, uint32_t loadAddress, const std::vector<uint8_t> &segment)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = static_cast<uint32_t>(segment.size()); program.memsz = program.filesz;
+        program.flags = 7u; program.align = 4u;
+
+        std::memset(host.guest.data() + address, 0, codeOffset + segment.size());
+        std::memcpy(host.guest.data() + address, &header, sizeof(header));
+        std::memcpy(host.guest.data() + address + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+    }
+
+    // Loads a module whose start function makes one libsd call and returns what the call returned: a second module
+    // calling into the sound state another one set up.
+    uint32_t callLibsd(TestHost &host, IopSubsystem &iop, uint32_t ordinal, uint32_t a0 = 0u, uint32_t a1 = 0u,
+                       uint32_t a2 = 0u, uint32_t a3 = 0u, uint32_t fifth = 0u)
+    {
+        constexpr uint32_t imageAddress = 0x1000u;
+        constexpr uint32_t loadAddress = 0x00011000u;
+        constexpr uint32_t importTable = 0x80u;
+
+        std::vector<uint8_t> segment(0x100u, 0u);
+        putWords(segment, 0u, {
+            mipsAddiu(kSp, kSp, -0x20), mipsSw(kRa, 0x1Cu, kSp),
+            mipsLui(kT0, fifth >> 16u), mipsOri(kT0, kT0, fifth), mipsSw(kT0, 0x10u, kSp), // the fifth argument
+            mipsLui(kA0, a0 >> 16u), mipsOri(kA0, kA0, a0),
+            mipsLui(kA1, a1 >> 16u), mipsOri(kA1, kA1, a1),
+            mipsLui(kA2, a2 >> 16u), mipsOri(kA2, kA2, a2),
+            mipsLui(kA3, a3 >> 16u), mipsOri(kA3, kA3, a3),
+            mipsJal(loadAddress + importTable + 20u), kNop,
+            mipsLw(kRa, 0x1Cu, kSp), kNop,
+            kJrRa, mipsAddiu(kSp, kSp, 0x20), // returns the call's v0
+        });
+        putLibsdImports(segment, importTable, {ordinal});
+        writeSoundIrx(host, imageAddress, loadAddress, segment);
+        const ModuleLoadResult loaded = iop.loadModuleBuffer(imageAddress);
+        (void)expect(loaded.handled && loaded.moduleId > 0, "a synthetic libsd caller did not load");
+        return static_cast<uint32_t>(loaded.startResult);
+    }
+
+    // The driver side of a streamed sound, as CRI ADX does it: the module sets its transfer handler on channel 0 with
+    // the argument 0x1234 (#26) and starts a looping block transfer of its ring (#18), then tries to start a second
+    // one. The handler counts its calls and keeps its two arguments.
+    void writeStreamDriverIrx(TestHost &host, uint32_t address)
+    {
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t importTable = 0x100u;
+        constexpr uint32_t setHandlerStub = loadAddress + importTable + 20u;
+        constexpr uint32_t blockTransStub = setHandlerStub + 8u;
+
+        std::vector<uint8_t> segment(0x300u, 0u);
+        putWords(segment, 0u, {
+            mipsAddiu(kSp, kSp, -0x20), mipsSw(kRa, 0x1Cu, kSp),
+            mipsOri(kA0, kZero, 0u),                                              // channel 0
+            mipsLui(kA1, kSoundHandler >> 16u), mipsOri(kA1, kA1, kSoundHandler), // handler
+            mipsOri(kA2, kZero, 0x1234u),                                         // its argument
+            mipsJal(setHandlerStub), kNop,                                        // sceSdSetTransIntrHandler
+            mipsLui(kT0, kSoundState >> 16u), mipsOri(kT0, kT0, kSoundState),
+            mipsSw(kV0, 0x0Cu, kT0),
+            mipsOri(kA0, kZero, 0u), mipsOri(kA1, kZero, 0x10u),                  // channel 0, write | loop
+            mipsLui(kA2, kSoundRing >> 16u), mipsOri(kA3, kZero, 0x1000u),        // the ring and its size
+            mipsSw(kZero, 0x10u, kSp),
+            mipsJal(blockTransStub), kNop,                                        // sceSdBlockTrans
+            mipsLui(kT0, kSoundState >> 16u), mipsOri(kT0, kT0, kSoundState),
+            mipsSw(kV0, 0x10u, kT0),
+            mipsOri(kA0, kZero, 0u), mipsOri(kA1, kZero, 0x10u),
+            mipsLui(kA2, kSoundRing >> 16u), mipsOri(kA3, kZero, 0x1000u),
+            mipsJal(blockTransStub), kNop,                                        // again, while the first runs
+            mipsLui(kT0, kSoundState >> 16u), mipsOri(kT0, kT0, kSoundState),
+            mipsSw(kV0, 0x14u, kT0),
+            mipsLw(kRa, 0x1Cu, kSp), mipsOri(kV0, kZero, 0u),
+            kJrRa, mipsAddiu(kSp, kSp, 0x20),
+        });
+        putWords(segment, kSoundHandler - loadAddress, {
+            mipsLui(kT0, kSoundState >> 16u), mipsOri(kT0, kT0, kSoundState),
+            mipsLw(kT1, 0u, kT0), kNop,
+            mipsAddiu(kT1, kT1, 1), mipsSw(kT1, 0u, kT0),                         // one more call
+            mipsSw(kA0, 4u, kT0), mipsSw(kA1, 8u, kT0),                           // (channel, argument)
+            kJrRa, kNop,
+        });
+        putLibsdImports(segment, importTable, {26u, 18u});
+        writeSoundIrx(host, address, loadAddress, segment);
+    }
+
+    // A module standing for LIBSD.IRX: it registers a "libsd" export table whose functions return a marker each.
+    void writeLibsdExportsIrx(TestHost &host, uint32_t address)
+    {
+        constexpr uint32_t loadAddress = 0x00012000u;
+        constexpr uint32_t exportTable = 0x100u;
+        constexpr uint32_t importTable = 0x200u;
+        constexpr uint32_t otherExport = loadAddress + 0x50u;
+        constexpr uint32_t ownGetParam = loadAddress + 0x60u;
+        constexpr uint32_t ownNote2Pitch = loadAddress + 0x70u;
+
+        std::vector<uint8_t> segment(0x300u, 0u);
+        putWords(segment, 0u, {
+            mipsAddiu(kSp, kSp, -0x20), mipsSw(kRa, 0x1Cu, kSp),
+            mipsLui(kA0, (loadAddress + exportTable) >> 16u), mipsOri(kA0, kA0, loadAddress + exportTable),
+            mipsJal(loadAddress + importTable + 20u), kNop,                       // RegisterLibraryEntries
+            mipsLw(kRa, 0x1Cu, kSp), mipsOri(kV0, kZero, 0u),
+            kJrRa, mipsAddiu(kSp, kSp, 0x20),
+        });
+        putWords(segment, otherExport - loadAddress, {kJrRa, mipsOri(kV0, kZero, 0x11u)});
+        putWords(segment, ownGetParam - loadAddress, {kJrRa, mipsOri(kV0, kZero, 0x99u)});
+        putWords(segment, ownNote2Pitch - loadAddress, {kJrRa, mipsOri(kV0, kZero, 0x42u)});
+        putWords(segment, exportTable, {0x41C00000u, 0u, 0x00000105u, 0x7362696Cu, 0x00000064u});
+        for (uint32_t ordinal = 0; ordinal <= 13u; ++ordinal)
+        {
+            const uint32_t function = ordinal == 6u ? ownGetParam : ordinal == 13u ? ownNote2Pitch : otherExport;
+            putWords(segment, exportTable + 20u + ordinal * 4u, {function});
+        }
+        putWords(segment, importTable, {0x41E00000u, 0u, 0x00000101u, 0x64616F6Cu, 0x65726F63u, // "loadcore"
+                                        kJrRa, 0x24000006u});
+        writeSoundIrx(host, address, loadAddress, segment);
+    }
+
+    uint32_t iopWord(const IopSubsystem &iop, uint32_t address)
+    {
+        uint32_t value = 0xDEADBEEFu;
+        (void)iop.readMemory(address, &value, sizeof(value));
+        return value;
+    }
+
+    // A counter of the 'spu2' debug row.
+    uint64_t soundMetric(const IopSubsystem &iop, std::string_view name)
+    {
+        for (const DebugService &service : iop.debugSnapshot().services)
+        {
+            if (service.name != "spu2")
+                continue;
+            for (const DebugMetric &metric : service.metrics)
+            {
+                if (metric.name == name)
+                    return metric.value;
+            }
+        }
+        return UINT64_MAX;
+    }
+
+    uint64_t iopCycles(const IopSubsystem &iop)
+    {
+        return iop.debugSnapshot().emulatorCycles;
+    }
+
+    // Runs the IOP up to a cycle of its clock, in steps small enough to bypass the emulation budget.
+    void runIopUntil(IopSubsystem &iop, uint64_t cycle)
+    {
+        for (uint64_t now = iopCycles(iop); now < cycle; now = iopCycles(iop))
+            iop.runEeCycles(std::min<uint64_t>(cycle - now, 255u) * 8u);
+    }
+
+    size_t countLogs(const TestHost &host, std::string_view text)
+    {
+        return static_cast<size_t>(std::count_if(host.logs.begin(), host.logs.end(), [&](const std::string &message)
+                                                 { return message.find(text) != std::string::npos; }));
+    }
+
+    bool loopingBlockTransferCallsHandler(TestHost &host, IopSubsystem &iop)
+    {
+        writeStreamDriverIrx(host, 0x100u);
+        const ModuleLoadResult driver = iop.loadModuleBuffer(0x100u);
+        if (!expect(driver.handled && driver.startResult == 0, "the stream driver did not start")) return false;
+        if (!expect(iopWord(iop, kSoundState + 0x0Cu) == 0u,
+                    "sceSdSetTransIntrHandler should return no previous handler the first time")) return false;
+        if (!expect(iopWord(iop, kSoundState + 0x10u) == 0x800u,
+                    "sceSdBlockTrans in loop mode should return the size of one half")) return false;
+        if (!expect(iopWord(iop, kSoundState + 0x14u) == kSoundBusy,
+                    "a block transfer on a channel that is transferring should be refused with -210")) return false;
+
+        // the DMA fills the SPU2's two-block input at once, which completes the first half of the 4-block ring
+        if (!expect(iopWord(iop, kSoundState) == 1u,
+                    "the handler should be called once the first half has been fetched")) return false;
+        if (!expect(iopWord(iop, kSoundState + 4u) == 0u && iopWord(iop, kSoundState + 8u) == 0x1234u,
+                    "the transfer handler should be called with (channel, argument)")) return false;
+        if (!expect(callLibsd(host, iop, 20u) == (0x01000000u | (kSoundRing + 0x800u)),
+                    "sceSdBlockTransStatus should be (half 1 << 24) | DMA address")) return false;
+        if (!expect(callLibsd(host, iop, 28u) == 0x1234u,
+                    "sceSdGetTransIntrHandlerArgument should return the handler's argument")) return false;
+
+        // the second half is complete when its last block is fetched: when two blocks have played
+        runIopUntil(iop, 512u * kSoundFrame - 1u);
+        if (!expect(iopWord(iop, kSoundState) == 1u,
+                    "no interrupt should come before the last block of the second half is fetched")) return false;
+        runIopUntil(iop, 512u * kSoundFrame);
+        if (!expect(iopWord(iop, kSoundState) == 2u,
+                    "the handler should be called at the cycle the second half is complete")) return false;
+        if (!expect(soundMetric(iop, "frames") == 512u && soundMetric(iop, "blocks_fetched") == 4u &&
+                        soundMetric(iop, "input_interrupts") == 2u,
+                    "the spu2 debug row should count the frames, the block fetches and the interrupts")) return false;
+        if (!expect(callLibsd(host, iop, 20u) == kSoundRing,
+                    "the status should be half 0 and the start of the ring when the DMA starts over")) return false;
+        runIopUntil(iop, 1024u * kSoundFrame);
+        if (!expect(iopWord(iop, kSoundState) == 3u, "the first half should complete again one ring later")) return false;
+        if (!expect(soundMetric(iop, "outside_run_cycles") != 0u && soundMetric(iop, "outside_run_cycles") < 4096u,
+                    "only the module starts should count as IOP time outside the EE's cycle grants")) return false;
+
+        // stopping returns the status of the interrupted transfer; then the address reads 0 and the half stays
+        if (!expect(callLibsd(host, iop, 18u, 0u, 2u) == (0x01000000u | (kSoundRing + 0x800u)),
+                    "stopping a block transfer should return its status")) return false;
+        if (!expect(callLibsd(host, iop, 20u) == 0x01000000u,
+                    "a stopped transfer should read address 0 and keep LIBSD's half")) return false;
+        runIopUntil(iop, 2048u * kSoundFrame);
+        if (!expect(iopWord(iop, kSoundState) == 3u, "a stopped transfer should raise no interrupt")) return false;
+        if (!expect(callLibsd(host, iop, 26u, 0u, 0u, 0u) == kSoundHandler,
+                    "sceSdSetTransIntrHandler should return the previous handler")) return false;
+
+        // the channel is free again; "write from" (mode 3) starts at the block holding the fifth argument
+        if (!expect(callLibsd(host, iop, 18u, 0u, 0x13u, kSoundRing, 0x1000u, kSoundRing + 0xC10u) == 0x800u,
+                    "a stopped channel should accept a new transfer")) return false;
+        if (!expect(callLibsd(host, iop, 20u) == kSoundRing + 0x400u,
+                    "a transfer from the last block should wrap to the first half at once")) return false;
+        if (!expect(iopWord(iop, kSoundState) == 3u, "no handler should be called once it is removed")) return false;
+        if (!expect(callLibsd(host, iop, 30u) == kSoundRing + 0x400u,
+                    "sceSdStopTrans should return the status of the transfer it stopped")) return false;
+        if (!expect(callLibsd(host, iop, 18u, 0u, 0x13u, kSoundRing, 0x1000u, kSoundRing + 0x1000u) == kSoundError,
+                    "a start address outside the buffer should be refused with -100")) return false;
+        if (!expect(callLibsd(host, iop, 18u, 0u, 0x10u, 0x001FFC00u, 0x1000u) == kSoundError,
+                    "a buffer outside IOP RAM should be refused with -100")) return false;
+        if (!expect(callLibsd(host, iop, 18u, 0u, 0x10u, kSoundRing, 0u) == kSoundError,
+                    "an empty buffer should be refused with -100")) return false;
+        if (!expect(callLibsd(host, iop, 18u, 0u, 1u, kSoundRing, 0x1000u) == kSoundError &&
+                        countLogs(host, "sceSdBlockTrans read mode is not supported") == 1u,
+                    "a block transfer in read mode should be refused with a warning")) return false;
+        return expect(countLogs(host, "unhandled import") == 0u, "the libsd imports should be handled natively");
+    }
+
+    bool voiceTransCopies(TestHost &host, IopSubsystem &iop)
+    {
+        constexpr uint32_t sound = 0x00020000u;
+        uint8_t pattern[0x70];
+        for (size_t i = 0; i < sizeof(pattern); ++i)
+            pattern[i] = static_cast<uint8_t>(0x41u + i * 3u);
+        if (!expect(iop.writeMemory(kSoundSource, pattern, sizeof(pattern)), "could not fill IOP RAM")) return false;
+
+        // a write by DMA, then a read back into another buffer
+        if (!expect(callLibsd(host, iop, 17u, 0u, 0u, kSoundSource, sound, sizeof(pattern)) == 0x80u,
+                    "sceSdVoiceTrans should return the size rounded up to 64 bytes")) return false;
+        if (!expect(callLibsd(host, iop, 17u, 0u, 1u, kSoundCopy, sound, sizeof(pattern)) == 0x80u,
+                    "sceSdVoiceTrans should read sound RAM back")) return false;
+        uint8_t copy[sizeof(pattern)]{};
+        if (!expect(iop.readMemory(kSoundCopy, copy, sizeof(copy)) && std::memcmp(copy, pattern, sizeof(pattern)) == 0,
+                    "the bytes read from sound RAM should be the bytes written to it")) return false;
+        if (!expect(callLibsd(host, iop, 19u, 0u, 0u) == 1u,
+                    "sceSdVoiceTransStatus should report the transfer complete")) return false;
+
+        // by I/O (mode bit 3) on the other channel; LIBSD's transfer address drops the low 4 bits of the sound address
+        if (!expect(callLibsd(host, iop, 17u, 1u, 8u, kSoundSource, sound + 0x1008u, 0x40u) == 0x40u,
+                    "sceSdVoiceTrans by I/O should return the size")) return false;
+        if (!expect(callLibsd(host, iop, 17u, 1u, 1u, kSoundCopy + 0x100u, sound + 0x1000u, 0x40u) == 0x40u,
+                    "sceSdVoiceTrans should read on channel 1")) return false;
+        if (!expect(iop.readMemory(kSoundCopy + 0x100u, copy, 0x40u) && std::memcmp(copy, pattern, 0x40u) == 0,
+                    "a transfer should start at the sound address rounded down to 16 bytes")) return false;
+
+        if (!expect(callLibsd(host, iop, 17u, 0u, 0u, kSoundSource, sound, 0u) == kSoundError,
+                    "an empty voice transfer should be refused with -100")) return false;
+        if (!expect(callLibsd(host, iop, 17u, 0u, 2u, kSoundSource, sound, 0x40u) == kSoundError,
+                    "a voice transfer mode other than write or read should be refused with -100")) return false;
+        if (!expect(callLibsd(host, iop, 17u, 0u, 0u, 0x001FFFF0u, sound, 0x40u) == kSoundError,
+                    "a voice transfer from outside IOP RAM should be refused with -100")) return false;
+        if (!expect(soundMetric(iop, "voice_transfers") == 4u, "the spu2 debug row should count the transfers")) return false;
+        return expect(countLogs(host, "unhandled import") == 0u, "the libsd imports should be handled natively");
+    }
+
+    bool voiceTransInterrupt(TestHost &host, IopSubsystem &iop)
+    {
+        constexpr uint32_t sound = 0x00020000u;
+        writeStreamDriverIrx(host, 0x100u);
+        const ModuleLoadResult driver = iop.loadModuleBuffer(0x100u);
+        if (!expect(driver.handled && driver.startResult == 0, "the stream driver did not start")) return false;
+        (void)callLibsd(host, iop, 18u, 0u, 2u); // stop its stream: the handler stays on channel 0
+        if (!expect(iopWord(iop, kSoundState) == 1u, "the stream's first half should have called the handler")) return false;
+
+        // by DMA: the transfer interrupt comes 512 cycles after the call
+        if (!expect(callLibsd(host, iop, 17u, 0u, 0u, kSoundSource, sound, 0x40u) == 0x40u,
+                    "the voice transfer should be accepted")) return false;
+        const uint64_t called = iopCycles(iop);
+        runIopUntil(iop, called + 400u);
+        if (!expect(iopWord(iop, kSoundState) == 1u, "the interrupt should not come with the call")) return false;
+        runIopUntil(iop, called + 512u);
+        if (!expect(iopWord(iop, kSoundState) == 2u, "the handler should be called when the transfer is complete")) return false;
+        if (!expect(iopWord(iop, kSoundState + 4u) == 0u && iopWord(iop, kSoundState + 8u) == 0x1234u,
+                    "the transfer handler should be called with (channel, argument)")) return false;
+
+        // by I/O there is no interrupt, and channel 1 has no handler
+        (void)callLibsd(host, iop, 17u, 0u, 8u, kSoundSource, sound, 0x40u);
+        (void)callLibsd(host, iop, 17u, 1u, 0u, kSoundSource, sound, 0x40u);
+        runIopUntil(iop, iopCycles(iop) + 2048u);
+        if (!expect(iopWord(iop, kSoundState) == 2u,
+                    "a transfer by I/O or on a channel without a handler should call nothing")) return false;
+
+        // sceSdVoiceTransStatus with flag 1 waits for the transfer: its interrupt comes before the call returns
+        (void)callLibsd(host, iop, 17u, 0u, 0u, kSoundSource, sound, 0x40u);
+        if (!expect(callLibsd(host, iop, 19u, 0u, 1u) == 1u, "the waited transfer should be complete")) return false;
+        if (!expect(iopWord(iop, kSoundState) == 3u,
+                    "waiting for a transfer should deliver its interrupt at once")) return false;
+
+        // stopping the channel drops a completion that is still to come
+        (void)callLibsd(host, iop, 17u, 0u, 0u, kSoundSource, sound, 0x40u);
+        if (!expect(callLibsd(host, iop, 30u) == 0u, "sceSdStopTrans with no block transfer should return 0")) return false;
+        runIopUntil(iop, iopCycles(iop) + 2048u);
+        if (!expect(iopWord(iop, kSoundState) == 3u, "a stopped transfer should raise no interrupt")) return false;
+        return expect(soundMetric(iop, "voice_completions") == 2u,
+                      "the spu2 debug row should count the completions delivered to a handler");
+    }
+
+    bool keyedOnVoiceRaisesEnvx(TestHost &host, IopSubsystem &iop)
+    {
+        constexpr uint32_t sound = 0x00020000u;
+        // one ADPCM block that loops on itself: shift 12, filter 0; loop start + loop end + repeat
+        const uint8_t block[16] = {0x0C, 0x07, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11};
+        if (!expect(iop.writeMemory(kSoundSource, block, sizeof(block)), "could not fill IOP RAM")) return false;
+        (void)callLibsd(host, iop, 17u, 0u, 8u, kSoundSource, sound, sizeof(block)); // upload
+        (void)callLibsd(host, iop, 9u, 0x2000u, sound);   // SSA of voice 0 on core 0
+        (void)callLibsd(host, iop, 5u, 0x0300u, 0x000Fu); // ADSR1: fastest attack
+        (void)callLibsd(host, iop, 5u, 0x0400u, 0x0000u); // ADSR2: fastest release
+        (void)callLibsd(host, iop, 5u, 0x0200u, 0x1000u); // PITCH: 48 kHz
+        (void)callLibsd(host, iop, 7u, 0x1500u, 1u);      // KON
+        if (!expect(callLibsd(host, iop, 6u, 0x0500u) == 0u, "ENVX should read 0 until a frame has been made")) return false;
+
+        // 100 frames later: fewer than the batch the idle SPU2 is advanced in, so the read itself must advance it
+        runIopUntil(iop, iopCycles(iop) + 100u * kSoundFrame);
+        if (!expect(callLibsd(host, iop, 6u, 0x0500u) > 0u, "a keyed-on voice should raise ENVX")) return false;
+        if (!expect(soundMetric(iop, "frames") >= 100u, "a libsd call should bring the SPU2 to its cycle")) return false;
+        if (!expect(callLibsd(host, iop, 6u, 0x0502u) == 0u, "a voice that is not keyed on should read ENVX 0")) return false;
+        if (!expect(soundMetric(iop, "active_voices") == 1u, "one voice should be playing")) return false;
+
+        (void)callLibsd(host, iop, 7u, 0x1600u, 1u);      // KOFF
+        runIopUntil(iop, iopCycles(iop) + 100u * kSoundFrame);
+        if (!expect(callLibsd(host, iop, 6u, 0x0500u) == 0u, "a released voice should fall back to ENVX 0")) return false;
+        return expect(soundMetric(iop, "active_voices") == 0u, "no voice should be playing after the release");
+    }
+
+    bool initLeavesLibsdState(TestHost &host, IopSubsystem &iop)
+    {
+        // a master volume and a running stream with its handler, then a hot init
+        (void)callLibsd(host, iop, 5u, 0x0980u, 0x3FFFu); // MVOLL of core 0
+        writeStreamDriverIrx(host, 0x100u);
+        const ModuleLoadResult driver = iop.loadModuleBuffer(0x100u);
+        if (!expect(driver.handled && iopWord(iop, kSoundState) == 1u, "the stream driver did not start")) return false;
+        if (!expect(callLibsd(host, iop, 4u, 1u) == 0u, "sceSdInit should return 0")) return false;
+        if (!expect((callLibsd(host, iop, 20u) & 0x00FFFFFFu) == 0u, "sceSdInit should end the block transfers")) return false;
+        if (!expect(callLibsd(host, iop, 26u, 0u, 0u, 0u) == 0u, "sceSdInit should forget the transfer handlers")) return false;
+        if (!expect(callLibsd(host, iop, 6u, 0x0980u) == 0x3FFFu, "a hot init should keep the master volume")) return false;
+        if (!expect(callLibsd(host, iop, 12u, 2u) == 1u, "a hot init should leave the effects enabled")) return false;
+        if (!expect(callLibsd(host, iop, 6u, 0x0800u) == 0x0FF0u && callLibsd(host, iop, 6u, 0x0801u) == 0x0FFCu,
+                    "MMIX should be 0xFF0 on core 0 and 0xFFC on core 1")) return false;
+        if (!expect(callLibsd(host, iop, 6u, 0x0D81u) == 0x7FFFu && callLibsd(host, iop, 6u, 0x0E81u) == 0x7FFFu &&
+                        callLibsd(host, iop, 6u, 0x0D80u) == 0u,
+                    "AVOL should let core 0 through core 1 only")) return false;
+        if (!expect(callLibsd(host, iop, 8u, 0x1800u) == 0x00FFFFFFu && callLibsd(host, iop, 8u, 0x1B01u) == 0x00FFFFFFu,
+                    "VMIX should route every voice")) return false;
+        if (!expect(callLibsd(host, iop, 6u, 0x0200u | (23u << 1u) | 1u) == 0x3FFFu,
+                    "every voice should have PITCH 0x3FFF")) return false;
+        if (!expect(callLibsd(host, iop, 10u, 0x2000u | (23u << 1u) | 1u) == 0x5000u,
+                    "every voice should start at the silent loop")) return false;
+        const uint8_t silentLoop[16] = {0x00, 0x07};
+        uint8_t copy[16];
+        std::memset(copy, 0xEE, sizeof(copy));
+        (void)callLibsd(host, iop, 17u, 0u, 1u, kSoundCopy, 0x5000u, sizeof(copy));
+        if (!expect(iop.readMemory(kSoundCopy, copy, sizeof(copy)) && std::memcmp(copy, silentLoop, sizeof(copy)) == 0,
+                    "sound RAM 0x5000 should hold LIBSD's silent looping block")) return false;
+
+        // a cold init resets the sound unit
+        if (!expect(callLibsd(host, iop, 4u, 0u) == 0u, "sceSdInit should return 0")) return false;
+        if (!expect(callLibsd(host, iop, 6u, 0x0980u) == 0u, "a cold init should clear the master volume")) return false;
+        if (!expect(callLibsd(host, iop, 12u, 2u) == 0u, "a cold init should leave the effects disabled")) return false;
+        if (!expect(callLibsd(host, iop, 10u, 0x1D00u) == 0x001DFFFFu && callLibsd(host, iop, 10u, 0x1D01u) == 0x001FFFFFu,
+                    "a cold init should end the effect areas at 0x1DFFFF and 0x1FFFFF")) return false;
+        if (!expect(callLibsd(host, iop, 10u, 0x1C00u) == 0x001DFFF0u && callLibsd(host, iop, 10u, 0x1C01u) == 0x001FFFF0u,
+                    "a cold init should leave the effect areas of the type 'off'")) return false;
+        runIopUntil(iop, iopCycles(iop) + 2u * kSoundFrame);
+        (void)callLibsd(host, iop, 6u, 0x0500u);
+        if (!expect(soundMetric(iop, "active_voices") == 0u, "sceSdInit should leave no voice playing")) return false;
+
+        // sceSdSetEffectAttr: the type places the work area below EEA, the depths are EVOL
+        const struct
+        {
+            uint32_t core, mode;
+            uint16_t depthLeft, depthRight;
+            uint32_t delay, feedback;
+        } attributes = {1u, 0x0105u, 0x1111u, 0x2222u, 0u, 0u};
+        if (!expect(iop.writeMemory(kSoundSource, &attributes, sizeof(attributes)), "could not fill IOP RAM")) return false;
+        if (!expect(callLibsd(host, iop, 23u, 1u, kSoundSource) == 0u, "sceSdSetEffectAttr should return 0")) return false;
+        if (!expect(callLibsd(host, iop, 6u, 0x0B81u) == 0x1111u && callLibsd(host, iop, 6u, 0x0C81u) == 0x2222u,
+                    "the effect depths should be read as 16-bit values at +8 and +0xA")) return false;
+        if (!expect(callLibsd(host, iop, 10u, 0x1C01u) == 0x001FFFFFu - 0x15BCu * 8u + 1u,
+                    "the effect type should place the work area below EEA")) return false;
+        const uint32_t badMode = 10u;
+        if (!expect(iop.writeMemory(kSoundSource + 4u, &badMode, sizeof(badMode)) &&
+                        callLibsd(host, iop, 23u, 1u, kSoundSource) == kSoundError,
+                    "an unknown effect type should be refused with -100")) return false;
+
+        // sceSdCleanEffectWorkArea clears the work area of a type and nothing below it
+        constexpr uint32_t areaStart = 0x001DFFFFu - 0x4D8u * 8u + 1u; // type 1 on core 0
+        uint8_t area[0x20];
+        std::memset(area, 0x5A, sizeof(area));
+        if (!expect(iop.writeMemory(kSoundSource, area, sizeof(area)), "could not fill IOP RAM")) return false;
+        (void)callLibsd(host, iop, 17u, 0u, 8u, kSoundSource, areaStart - 0x10u, sizeof(area));
+        if (!expect(callLibsd(host, iop, 31u, 0u, 0u, 1u) == 0u, "sceSdCleanEffectWorkArea should return 0")) return false;
+        (void)callLibsd(host, iop, 17u, 0u, 1u, kSoundCopy, areaStart - 0x10u, sizeof(area));
+        if (!expect(iop.readMemory(kSoundCopy, area, sizeof(area)) &&
+                        std::all_of(area, area + 0x10u, [](uint8_t value) { return value == 0x5Au; }) &&
+                        std::all_of(area + 0x10u, area + 0x20u, [](uint8_t value) { return value == 0u; }),
+                    "the work area should be cleared from its first byte on, and nothing below it")) return false;
+        return expect(callLibsd(host, iop, 25u, 0u, 0u, 10u) == kSoundError,
+                      "sceSdClearEffectWorkArea should refuse an unknown effect type with -100");
+    }
+
+    bool fallbackRunsModuleExport(TestHost &host, IopSubsystem &iop)
+    {
+        // with no LIBSD module an ordinal without a native form is an unhandled import
+        if (!expect(callLibsd(host, iop, 13u) == 0u && countLogs(host, "unhandled import libsd:13") == 1u,
+                    "an ordinal with no native form and no LIBSD module should be an unhandled import")) return false;
+
+        writeLibsdExportsIrx(host, 0x100u);
+        const ModuleLoadResult module = iop.loadModuleBuffer(0x100u);
+        if (!expect(module.handled && module.startResult == 0, "the libsd export module did not start")) return false;
+        if (!expect(callLibsd(host, iop, 13u) == 0x42u && callLibsd(host, iop, 13u) == 0x42u,
+                    "an ordinal with no native form should run the module's own export")) return false;
+        if (!expect(countLogs(host, "libsd #13 (sceSdNote2Pitch) has no native form") == 1u,
+                    "each ordinal that falls back should be logged once")) return false;
+        (void)callLibsd(host, iop, 5u, 0x0200u, 0x1234u);
+        if (!expect(callLibsd(host, iop, 6u, 0x0200u) == 0x1234u,
+                    "an ordinal with a native form should not reach the module's export")) return false;
+        return expect(soundMetric(iop, "libsd_fallbacks") == 1u,
+                      "the spu2 debug row should count the ordinals that fell back");
+    }
 }
 
 int main()
@@ -1216,6 +1712,33 @@ int main()
         { return message.find("unhandled import cdvdman:7") != std::string::npos; });
     if (!expect(!emittedUnhandledSeek,
                 "sceCdSeek still emitted an unhandled IOP import")) return 1;
+
+    // MKSM: the sound drivers' libsd calls land in the native SPU2 by export ordinal.
+    struct SoundTest
+    {
+        const char *name;
+        bool (*run)(TestHost &, IopSubsystem &);
+    };
+    const SoundTest soundTests[] = {
+        {"a looping block transfer calls its handler with (channel, argument) when each half has been fetched",
+         loopingBlockTransferCallsHandler},
+        {"sceSdVoiceTrans copies IOP RAM into sound RAM and back", voiceTransCopies},
+        {"a voice transfer by DMA ends with the transfer interrupt", voiceTransInterrupt},
+        {"a keyed-on voice raises ENVX", keyedOnVoiceRaisesEnvx},
+        {"sceSdInit leaves the sound unit as LIBSD's own init does", initLeavesLibsdState},
+        {"a libsd ordinal with no native form runs the loaded module's export", fallbackRunsModuleExport},
+    };
+    for (const SoundTest &test : soundTests)
+    {
+        iop.reset();
+        host.logs.clear();
+        if (!test.run(host, iop))
+        {
+            std::cerr << "FAIL: " << test.name << '\n';
+            return 1;
+        }
+        std::cout << "PASS " << test.name << '\n';
+    }
 
     std::cout << "ps2xIOP emulator smoke tests passed\n";
     return 0;

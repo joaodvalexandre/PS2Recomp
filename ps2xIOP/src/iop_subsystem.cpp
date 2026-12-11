@@ -272,6 +272,12 @@ namespace ps2x::iop
             service->appendDebugMetrics(row.metrics);
             snapshot.services.push_back(std::move(row));
         }
+
+        // MKSM: the native SPU2 and libsd counters
+        DebugService sound;
+        sound.name = "spu2";
+        m_impl->emulator.appendSoundMetrics(sound.metrics);
+        snapshot.services.push_back(std::move(sound));
         return snapshot;
     }
 }

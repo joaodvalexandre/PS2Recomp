@@ -6,8 +6,10 @@
 #include "imports/iop_intrman.h"
 #include "imports/iop_ioman.h"
 #include "core/iop_kernel.h"
+#include "imports/iop_libsd.h"
 #include "imports/iop_loadcore.h"
 #include "core/iop_memory.h"
+#include "core/iop_spu2.h"
 #include "services/iop_module_loader.h"
 #include "services/iop_rpc.h"
 #include "imports/iop_stdio.h"
@@ -106,6 +108,8 @@ namespace ps2x::iop::detail
               heaplib(memory),
               intrman(memory),
               timrman(),
+              spu2(memory),
+              libsd(host, memory, spu2),
               ioman(memory),
               cpuCore(memory),
               imports(memory),
@@ -124,6 +128,8 @@ namespace ps2x::iop::detail
             cdvd.reset();
             intrman.reset();
             timrman.reset();
+            spu2.reset();
+            libsd.reset();
             ioman.reset();
             pendingDmaInterrupts.clear();
             pendingGuestCallbacks.clear();
@@ -134,6 +140,8 @@ namespace ps2x::iop::detail
             eeCycleCarry = 0;
             iopCycleDebt = 0;
             budgetSpentNs = 0;
+            outsideRunCycles = 0;
+            lastRunCyclesExit = 0;
             activeCpu = nullptr;
             lastError.clear();
             servicingDmaInterrupts = false;
@@ -344,6 +352,10 @@ namespace ps2x::iop::detail
             }
             if (iequals(call.library, "heaplib") && heaplib.dispatchImport(call.ordinal, cpu))
                 return ImportDisposition::Handled;
+            // MKSM: Sony's libsd drives the native SPU2 by export ordinal; the ordinals without a native form run
+            // the module's own export below.
+            if (iequals(call.library, "libsd") && libsd.dispatchImport(call.ordinal, cpu, totalCycles))
+                return ImportDisposition::Handled;
 
             const uint32_t target = imports.resolve(call.library, call.ordinal, call.version);
             if (target != 0u)
@@ -413,6 +425,9 @@ namespace ps2x::iop::detail
                     servicePendingDmaInterrupts();
                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
                     servicePendingGuestCallbacks();
+                // MKSM: a sound transfer interrupt at its exact cycle, also inside a slice or a synchronous call
+                if (totalCycles >= libsd.dueCycle())
+                    libsd.serviceDue(totalCycles, *this);
             }
             activeCpu = previous;
             return static_cast<uint32_t>(totalInstructions - start);
@@ -560,12 +575,15 @@ namespace ps2x::iop::detail
         {
             try
             {
+                // MKSM: IOP time spent outside the EE's cycle grants (synchronous RPC servers, module starts)
+                outsideRunCycles += totalCycles - lastRunCyclesExit;
                 const uint64_t target = totalCycles + cycles;
                 while (totalCycles < target)
                 {
                     servicePendingDmaInterrupts();
                     servicePendingGuestCallbacks();
                     timrman.serviceDue(totalCycles, *this);
+                    libsd.serviceDue(totalCycles, *this); // MKSM: the SPU2 is clocked by totalCycles
                     IopThread *next = kernel.beginNextReady(totalCycles);
                     if (!next)
                     {
@@ -575,6 +593,8 @@ namespace ps2x::iop::detail
                         if (!pendingGuestCallbacks.empty())
                             nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
                         nextWake = timrman.nextEventCycle(nextWake);
+                        // MKSM: an idle IOP stops at the next sound block fetch, where a transfer interrupt may come
+                        nextWake = libsd.nextEventCycle(nextWake);
                         totalCycles = std::max(totalCycles + 1u, std::min(target, nextWake));
                         continue;
                     }
@@ -584,11 +604,16 @@ namespace ps2x::iop::detail
                     if (totalCycles == before)
                         ++totalCycles;
                 }
+                libsd.serviceDue(totalCycles, *this);
+                // MKSM: nothing takes the frames yet: once two seconds have piled up, only the last one is kept
+                if (spu2.pendingFrames() >= 2u * 48000u)
+                    spu2.trimOutput(48000u);
             }
             catch (...)
             {
                 // Runtime scheduling must never throw through EeScheduler::accountCycles().
             }
+            lastRunCyclesExit = totalCycles;
         }
 
         ModuleLoadResult loadImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize)
@@ -693,6 +718,8 @@ namespace ps2x::iop::detail
         IopHeaplib heaplib;
         IopIntrman intrman;
         IopTimrman timrman;
+        IopSpu2 spu2;   // MKSM: native SPU2
+        IopLibsd libsd; // MKSM: libsd by export ordinal
         IopIoman ioman;
         IopCpuCore cpuCore;
         IopImportRegistry imports;
@@ -708,6 +735,8 @@ namespace ps2x::iop::detail
         uint64_t iopCycleDebt = 0;                              // MKSM: large cycle steps still owed to the IOP
         std::chrono::steady_clock::time_point budgetWindowStart; // MKSM: host time budget window
         int64_t budgetSpentNs = 0;                              // MKSM: host time spent in the IOP this window
+        uint64_t outsideRunCycles = 0;                          // MKSM: cycles run between runCycles calls
+        uint64_t lastRunCyclesExit = 0;                         // MKSM: totalCycles when runCycles last returned
         CpuState *activeCpu = nullptr;
         std::string lastError;
         bool servicingDmaInterrupts = false;
@@ -865,6 +894,12 @@ namespace ps2x::iop::detail
     uint32_t IopEmulator::rpcServerCount() const noexcept
     {
         return static_cast<uint32_t>(m_impl->rpc.serverCount());
+    }
+
+    void IopEmulator::appendSoundMetrics(std::vector<DebugMetric> &metrics) const
+    {
+        m_impl->libsd.appendDebugMetrics(metrics);
+        metrics.push_back({"outside_run_cycles", m_impl->outsideRunCycles, false});
     }
 
 }
