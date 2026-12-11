@@ -315,7 +315,7 @@ namespace
                                      ((a >= 0x40u) ? 0x8000u : 0u));
     }
 
-    void decodeDisplaySize(uint64_t display64, uint32_t &outWidth, uint32_t &outHeight)
+    void decodeDisplaySize(uint64_t display64, uint64_t smode2, uint32_t &outWidth, uint32_t &outHeight)
     {
         const uint32_t dw = static_cast<uint32_t>((display64 >> 32) & 0x0FFFu);
         const uint32_t dh = static_cast<uint32_t>((display64 >> 44) & 0x07FFu);
@@ -323,6 +323,10 @@ namespace
 
         outWidth = (dw + 1u) / (magh + 1u);
         outHeight = dh + 1u;
+        // MKSM: in interlaced frame mode (SMODE2 INT and FFMD) DH counts the raster lines of both fields, and each
+        // field shows every line of its buffer: half of them.
+        if ((smode2 & 3u) == 3u)
+            outHeight = (outHeight + 1u) / 2u;
         if (outWidth < 64u || outHeight < 64u)
         {
             outWidth = kDefaultDisplayWidth;
@@ -1869,8 +1873,8 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
     const GSDisplayReadOrigin origin1 = decodeDisplayReadOrigin(request.dispfb1);
     const GSDisplayReadOrigin origin2 = decodeDisplayReadOrigin(request.dispfb2);
     uint32_t width1 = 0u, height1 = 0u, width2 = 0u, height2 = 0u;
-    decodeDisplaySize(request.display1, width1, height1);
-    decodeDisplaySize(request.display2, width2, height2);
+    decodeDisplaySize(request.display1, request.smode2, width1, height1);
+    decodeDisplaySize(request.display2, request.smode2, width2, height2);
     const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, displayFrame1);
     const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, displayFrame2);
     if (!valid1 && !valid2)

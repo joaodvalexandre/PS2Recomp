@@ -558,8 +558,10 @@ void register_ps2_gs_tests()
             std::memcpy(&xyoffset10Addr, rdram.data() + kEnvAddr + kXYOffset1AddrOffset, sizeof(xyoffset10Addr));
 
             t.Equals((dispfb0 >> 9) & 0x3Fu, 10ull, "dbuff display env should seed FBW from width");
-            t.Equals((display0 >> 32) & 0x0FFFull, 639ull, "dbuff display env should seed DW from width");
-            t.Equals((display0 >> 44) & 0x07FFull, 447ull, "dbuff display env should seed DH from height");
+            // MKSM: libgraph's DISPLAY (upstream's feature/performance-patch-1 expectations): output clocks and raster lines.
+            t.Equals((display0 >> 23) & 0x0Full, 3ull, "NTSC should use four output clocks per pixel");
+            t.Equals((display0 >> 32) & 0x0FFFull, 2559ull, "DW is measured in output clocks, not framebuffer pixels");
+            t.Equals((display0 >> 44) & 0x07FFull, 895ull, "interlaced frame mode should double the supplied height");
             t.Equals((frame10 >> 16) & 0x3Full, 10ull, "dbuff draw env should seed FRAME FBW from width");
             t.Equals(frame10Addr, 0x4Cull, "dbuff draw env should seed FRAME_1 register id");
             t.Equals(xyoffset10 & 0xFFFFull, 0x6C00ull, "dbuff draw env should seed OFX in 12.4 fixed point");
@@ -580,8 +582,65 @@ void register_ps2_gs_tests()
 
             t.Equals(runtime.memory().gs().dispfb1 & 0x1FFull, 151ull,
                      "sceGsSwapDBuffDc should program GS to the selected display page");
-            t.Equals((runtime.memory().gs().display1 >> 32) & 0x0FFFull, 639ull,
+            t.Equals((runtime.memory().gs().display1 >> 32) & 0x0FFFull, 2559ull,
                      "sceGsSwapDBuffDc should preserve the display width from the seeded env");
+        });
+
+        // MKSM: libgraph's display modes. sceGsResetGraph sets SMODE1 for the video mode (a GS emulation that models the CRTC,
+        // paraLLEl-GS, reads the mode from it) and the display registers directly; sceGsSetDefDBuff fills DISPLAY in output
+        // clocks and raster lines as libgraph does; the CPU backend shows half of DH's lines per field in interlaced frame
+        // mode, so Shaolin Monks' 640x256 PAL fields are still presented at their own height.
+        tc.Run("libgraph's PAL display modes: SMODE1, DISPLAY in clocks and lines, a field's height", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            GSRegisters &regs = runtime.memory().gs();
+
+            R5900Context reset{};
+            setRegU32(reset, 4, 0u); // mode
+            setRegU32(reset, 5, 1u); // interlaced
+            setRegU32(reset, 6, 3u); // PAL
+            setRegU32(reset, 7, 1u); // frame mode (FFMD)
+            ps2_stubs::sceGsResetGraph(rdram.data(), &reset, &runtime);
+            t.Equals((regs.smode1 >> 13) & 3ull, 3ull, "SMODE1.CMOD should be PAL");
+            t.Equals((regs.smode1 >> 3) & 127ull, 32ull, "SMODE1.LC should be the analog line count");
+            t.Equals(regs.smode2, 3ull, "SMODE2 should be interlaced frame mode");
+            t.Equals((regs.display1 >> 44) & 0x07FFull, 511ull, "the reset display should be a full PAL frame");
+
+            constexpr uint32_t kEnvAddr = 0x6000u;
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kEnvAddr);
+            setRegU32(ctx, 5, 0u);   // PSMCT32
+            setRegU32(ctx, 6, 640u);
+            setRegU32(ctx, 7, 256u); // one field
+            ps2_stubs::sceGsSetDefDBuff(rdram.data(), &ctx, &runtime);
+            uint64_t display = 0u;
+            std::memcpy(&display, rdram.data() + kEnvAddr + 24u, sizeof(display)); // disp[0].display
+            t.Equals(display & 0x0FFFull, 656ull, "DX should be where a PAL picture starts");
+            t.Equals((display >> 12) & 0x07FFull, 72ull, "DY should count the lines of both fields");
+            t.Equals((display >> 23) & 0x0Full, 3ull, "640 pixels should span 2560 clocks (MAGH 3)");
+            t.Equals((display >> 32) & 0x0FFFull, 2559ull, "DW should count output clocks");
+            t.Equals((display >> 44) & 0x07FFull, 511ull, "DH should count the lines of both fields");
+
+            // The CPU backend presents one field at its own height.
+            std::vector<uint8_t> vram(4u * 1024u * 1024u, 0u);
+            GSRegisters priv{};
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &priv);
+            for (uint32_t i = 0; i < 640u * 256u; ++i)
+                vram[i * 4u] = 0x40u; // something to show in the 640x256 PSMCT32 buffer at FBP 0
+            priv.pmode = 0x66u; // read circuit 2
+            priv.smode2 = 3u;
+            priv.dispfb2 = makeDispFb(0u, 10u, 0u, 0u, 0u);
+            priv.display2 = display;
+            gs.setFieldBlending(false);
+            gs.latchHostPresentationFrame();
+            std::vector<uint8_t> pixels;
+            uint32_t width = 0u, height = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(pixels, width, height), "the field should be presented");
+            t.Equals(width, 640u, "the field's width is DW in pixels");
+            t.Equals(height, 256u, "a field shows half of DH's lines in interlaced frame mode");
         });
 
         tc.Run("sceGsSetDefDBuffDc seeds a clear packet and swap clears the draw buffer", [](TestCase &t)

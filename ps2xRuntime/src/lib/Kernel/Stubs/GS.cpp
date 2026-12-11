@@ -4,6 +4,7 @@
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/ee_scheduler.h"
+#include "../Syscalls/System.h" // MKSM: configureGsCrt
 
 namespace ps2_stubs
 {
@@ -823,51 +824,20 @@ namespace ps2_stubs
             g_gparam.omode = static_cast<uint8_t>(omode & 0xFF);
             g_gparam.ffmode = static_cast<uint8_t>(ffmode & 0x1);
             writeGsGParamToScratch(runtime);
-            uint64_t pmode = makePmode(1, 0, 0, 0, 0, 0x80);
-            uint64_t smode2 = (interlace & 0x1) | ((ffmode & 0x1) << 1);
-            uint64_t dispfb = makeDispFb(0, 10, 0, 0, 0);
-            uint64_t display = makeDisplay(0, 0, 0, 0, 639, 447);
-            uint64_t bgcolor = 0ULL;
 
+            // MKSM: the display registers are set directly, SMODE1 included, as SetGsCrt does on the console
+            // (upstream's feature/performance-patch-1). They were sent as a GIF packet whose register numbers only the
+            // CPU frontend understood (privileged-register aliases), and SMODE1 was never set.
             if (runtime)
             {
-                uint32_t pktAddr = runtime->guestMalloc(128u, 16u);
-                if (pktAddr != 0u)
-                {
-                    uint8_t *pkt = getMemPtr(rdram, pktAddr);
-                    if (pkt)
-                    {
-                        uint64_t *q = reinterpret_cast<uint64_t *>(pkt);
-                        q[0] = makeGiftagAplusD(7u);
-                        q[1] = 0xEULL;
-                        q[2] = pmode;
-                        q[3] = 0x41ULL;
-                        q[4] = smode2;
-                        q[5] = 0x42ULL;
-                        q[6] = dispfb;
-                        q[7] = 0x59ULL;
-                        q[8] = display;
-                        q[9] = 0x5aULL;
-                        q[10] = dispfb;
-                        q[11] = 0x5bULL;
-                        q[12] = display;
-                        q[13] = 0x5cULL;
-                        q[14] = bgcolor;
-                        q[15] = 0x5fULL;
-                        constexpr uint32_t GIF_CHANNEL = 0x1000A000;
-                        constexpr uint32_t CHCR_STR_MODE0 = 0x101u;
-                        auto &mem = runtime->memory();
-                        mem.writeIORegister(GIF_CHANNEL + 0x10u, pktAddr);
-                        mem.writeIORegister(GIF_CHANNEL + 0x20u, 8u);
-                        mem.writeIORegister(GIF_CHANNEL + 0x00u, CHCR_STR_MODE0);
-                        mem.processPendingTransfers();
-                        runtime->guestFree(pktAddr);
-                    }
-                    else
-                    {
-                        runtime->guestFree(pktAddr);
-                    }
-                }
+                auto &regs = runtime->memory().gs();
+                ps2_syscalls::configureGsCrt(regs, interlace & 1u, omode & 0xFFu, ffmode & 1u);
+                regs.pmode = makePmode(1, 0, 0, 0, 0, 0x80);
+                regs.dispfb1 = regs.dispfb2 = makeDispFb(0, 10, 0, 0, 0);
+                const uint32_t lines = (omode & 0xFFu) == 3u ? 512u : 448u; // a full PAL or NTSC frame
+                regs.display1 = regs.display2 =
+                    makeLibgraphDisplay(640u, (g_gparam.interlace && g_gparam.ffmode) ? lines / 2u : lines);
+                regs.bgcolor = 0;
             }
         }
 
@@ -928,7 +898,7 @@ namespace ps2_stubs
         const uint64_t smode2 =
             (static_cast<uint64_t>(g_gparam.interlace & 0x1u) << 0) |
             (static_cast<uint64_t>(g_gparam.ffmode & 0x1u) << 1);
-        const uint64_t display = makeDisplay(636u, 32u, 0u, 0u, w - 1u, h - 1u);
+        const uint64_t display = makeLibgraphDisplay(w, h); // MKSM: libgraph's DISPLAY (Support.h)
 
         const int32_t drawWidth = static_cast<int32_t>(w);
         const int32_t drawHeight = static_cast<int32_t>(h);
@@ -1000,7 +970,7 @@ namespace ps2_stubs
             (static_cast<uint64_t>(g_gparam.interlace & 0x1u) << 0) |
             (static_cast<uint64_t>(g_gparam.ffmode & 0x1u) << 1);
         const uint64_t dispfb = makeDispFb(0u, fbw, psm, 0u, 0u);
-        const uint64_t display = makeDisplay(636u, 32u, 0u, 0u, w - 1u, h - 1u);
+        const uint64_t display = makeLibgraphDisplay(w, h); // MKSM: libgraph's DISPLAY (Support.h)
 
         const int32_t drawWidth = static_cast<int32_t>(w);
         const int32_t drawHeight = static_cast<int32_t>(h);
@@ -1058,7 +1028,8 @@ namespace ps2_stubs
 
         uint32_t fbw = (w + 63) / 64;
         uint64_t dispfb = makeDispFb(0, fbw, psm, 0, 0);
-        uint64_t display = makeDisplay(dx, dy, 0, 0, w - 1, h - 1);
+        // MKSM: libgraph's DISPLAY (Support.h); dx and dy are signed 16-bit offsets.
+        uint64_t display = makeLibgraphDisplay(w, h, static_cast<int16_t>(dx), static_cast<int16_t>(dy));
         // MKSM: libgraph also fills PMODE and SMODE2: PMODE = 0x66 (read circuit 2; the value the game's own
         // sceGsSetDefDispEnv stores) and SMODE2 from the video mode (non-interlaced 2, interlaced frame mode 3,
         // interlaced field mode 1). Leaving them as found (zero in a fresh structure) made sceGsPutDispEnv switch the
