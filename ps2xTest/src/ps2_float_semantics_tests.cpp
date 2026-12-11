@@ -359,8 +359,11 @@ void register_ps2_float_semantics_tests()
         tc.Run("VU FTOI saturates and CLIP compares with the magnitude of w", [](TestCase &t)
         {
             alignas(16) int32_t out[4];
+            // MKSM: volatile inputs. With constant inputs GCC folds _mm_cvttps_epi32 at compile time and saturates to
+            // 0x7FFFFFFF where the CPU gives 0x80000000, so the XOR in ps2_vu_ftoi gave a wrong value on Linux only.
+            volatile float ftoiIn[4] = {5.75f, 3.0e9f, -3.0e9f, floatOf(0x7FFFFFFFu)};
             _mm_store_si128(reinterpret_cast<__m128i *>(out),
-                            ps2_vu_ftoi(_mm_set_ps(floatOf(0x7FFFFFFFu), -3.0e9f, 3.0e9f, 5.75f)));
+                            ps2_vu_ftoi(_mm_set_ps(ftoiIn[3], ftoiIn[2], ftoiIn[1], ftoiIn[0])));
             t.Equals(out[0], 5, "5.75 truncates to 5");
             t.Equals(static_cast<uint32_t>(out[1]), 0x7FFFFFFFu, "3e9 saturates to the largest integer");
             t.Equals(static_cast<uint32_t>(out[2]), 0x80000000u, "-3e9 saturates to the smallest integer");
