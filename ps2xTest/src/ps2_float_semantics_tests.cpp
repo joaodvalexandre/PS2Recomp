@@ -255,6 +255,37 @@ void register_ps2_float_semantics_tests()
             t.Equals(laneBits(flushed, 3), bitsOf(0.5f), "lane 3: 1 * 0.5 should be 0.5");
         });
 
+        // MKSM: the MAC flags of a VU0 macro arithmetic result, as the hardware has them: zero flags in bits 3..0 and
+        // sign flags in bits 7..4, x in the upper bit of each group, w in the lower; lanes outside the mask clear.
+        tc.Run("VU0 macro MAC and status flags follow the hardware layout", [](TestCase &t)
+        {
+            const __m128 res = _mm_set_ps(-0.0f, 2.0f, 0.0f, -1.0f); // x = -1, y = 0, z = 2, w = -0
+            t.Equals(ps2_vu0_mac_flags(res, 0xFu), 0x95u, "x negative, y zero, w a negative zero");
+            t.Equals(ps2_vu0_mac_flags(res, 0xEu), 0x84u, "w outside the mask");
+            t.Equals(ps2_vu0_mac_flags(res, 0x2u), 0x00u, "z alone: neither zero nor negative");
+            t.Equals(ps2_vu0_mac_flags(res, 0x0u), 0x00u, "no lane");
+
+            // "a <= b" as games test it: (sign | zero) of a - b
+            const __m128 a = _mm_set_ps(4.0f, 3.0f, 2.0f, 1.0f);
+            const __m128 b = _mm_set_ps(4.0f, 2.0f, 3.0f, 5.0f);
+            const uint32_t mac = ps2_vu0_mac_flags(PS2_VSUB(a, b), 0xFu);
+            t.Equals(((mac >> 4) | mac) & 0xFu, 0xDu, "x < x', y < y', z > z', w == w'");
+
+            struct
+            {
+                uint16_t vu0_status;
+                uint32_t vu0_mac_flags;
+            } ctx{0x0C30u | 0x0040u, 0xFFFFu}; // invalid, division by zero and their sticky bits, sticky zero
+            PS2_VU0_FMAC_FLAGS(&ctx, _mm_set_ps(1.0f, 1.0f, 1.0f, -1.0f), 0xFu);
+            t.Equals(ctx.vu0_mac_flags, 0x80u, "the MAC flags are replaced");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x0C30u | 0x0040u | 0x0002u | 0x0080u,
+                     "sign and sticky sign set, zero cleared, the other bits kept");
+            PS2_VU0_FMAC_FLAGS(&ctx, _mm_setzero_ps(), 0x8u);
+            t.Equals(ctx.vu0_mac_flags, 0x08u, "x zero");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x0C30u | 0x0040u | 0x0080u | 0x0001u,
+                     "zero set, sign cleared, the sticky bits kept");
+        });
+
         tc.Run("DIV.S and RSQRT.S translate to the PS2 semantics helpers", [](TestCase &t)
         {
             CodeGenerator gen({}, {});

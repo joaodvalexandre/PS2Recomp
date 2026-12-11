@@ -69,6 +69,9 @@ namespace ps2recomp
         const std::vector<Section>& m_sections;
         BootstrapInfo m_bootstrapInfo;
         bool m_emitInstructionComments = true;
+        // MKSM: set by the function emitter while it translates a VU0 macro arithmetic instruction whose flags cannot
+        // be read (vu0FlagsDeadAfter); the flag update is then left out.
+        bool m_vu0FlagsDead = false;
         RecompilerReporter *m_reporter = nullptr;
         std::string m_currentFunctionName;
 
@@ -77,6 +80,8 @@ namespace ps2recomp
         std::string emitUnhandledInstruction(const Instruction &inst, const std::string &message);
         std::string translateMMIInstruction(const Instruction &inst);
         std::string translateVUInstruction(const Instruction &inst);
+        static bool vu0MacroSetsFlags(const Instruction &inst);                                           // MKSM
+        static bool vu0FlagsDeadAfter(const std::vector<Instruction> &instructions, size_t index); // MKSM
         std::string translateFPUInstruction(const Instruction &inst);
         std::string translateCOP0Instruction(const Instruction &inst);
         std::string translateRegimmInstruction(const Instruction &inst);

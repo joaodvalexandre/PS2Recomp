@@ -1143,6 +1143,124 @@ void register_code_generator_tests()
                      "the previous results must shift up by 6 bits");
         });
 
+        // MKSM: VF0 is hardwired to (0, 0, 0, 1). Games compare vectors with "vsub.xyzw vf0, a, b" and the MAC flags;
+        // the generated write left the difference in VF0 for every later use of the constant.
+        tc.Run("VU0 macro instructions leave VF0 hardwired", [](TestCase &t) {
+            R5900Decoder decoder;
+            CodeGenerator gen({}, {});
+            const std::string restore = "ctx->vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);";
+
+            const std::string vsub = gen.translateInstruction(decoder.decodeInstruction(0x3A48C0u, 0x4BE3082Cu)); // vsub.xyzw $vf0, $vf1, $vf3
+            printGeneratedCode("vsub.xyzw $vf0, $vf1, $vf3", vsub);
+            const size_t write = vsub.find("ctx->vu0_vf[0] = PS2_VBLEND");
+            t.IsTrue(write != std::string::npos, "the translator still computes the result");
+            t.IsTrue(vsub.find(restore, write + 1) != std::string::npos, "VF0 must be the constant again after the instruction");
+
+            const std::string vadd = gen.translateInstruction(decoder.decodeInstruction(0x39FD34u, 0x4BC60868u)); // vadd.xyz $vf1, $vf1, $vf6
+            t.IsTrue(vadd.find("ctx->vu0_vf[0]") == std::string::npos, "another destination must not touch VF0");
+
+            Instruction qmtc2{};
+            qmtc2.opcode = OPCODE_COP2;
+            qmtc2.rs = COP2_QMTC2;
+            qmtc2.rt = 4;
+            qmtc2.rd = 0;
+            const std::string moved = gen.translateInstruction(qmtc2);
+            t.IsTrue(moved.find(restore) != std::string::npos, "QMTC2 into VF0 must leave the constant");
+
+            const std::string lqc2 = gen.translateInstruction(decoder.decodeInstruction(0x1000u, 0xD8800010u)); // lqc2 $vf0, 0x10($a0)
+            t.IsTrue(lqc2.find("ctx->vu0_vf[0] =") == std::string::npos, "LQC2 into VF0 must not write it");
+            const std::string lqc2vf1 = gen.translateInstruction(decoder.decodeInstruction(0x1000u, 0xD8810010u)); // lqc2 $vf1, 0x10($a0)
+            t.IsTrue(lqc2vf1.find("ctx->vu0_vf[1] =") != std::string::npos, "LQC2 into another register still loads");
+        });
+
+        // MKSM: ADD, SUB, MUL, MADD, MSUB (broadcast, Q, I and ACC forms), OPMULA and OPMSUB set the MAC and status
+        // flags; nothing else does. They were never set: CFC2 from vi17 read a constant.
+        tc.Run("VU0 macro arithmetic sets the MAC and status flags", [](TestCase &t) {
+            R5900Decoder decoder;
+            CodeGenerator gen({}, {});
+            const auto setsFlags = [](uint32_t func)
+            {
+                return func <= 0x0Fu || (func >= 0x18u && func <= 0x1Cu) || func == 0x1Eu ||
+                       (func >= 0x20u && func <= 0x2Au) || (func >= 0x2Cu && func <= 0x2Eu);
+            };
+            // COP2 CO, destination mask xyz (0xE), ft = vf7, fs = vf11, fd = vf3
+            const uint32_t base = (0x12u << 26) | (1u << 25) | (0xEu << 21) | (7u << 16) | (11u << 11);
+            uint32_t checked = 0;
+            for (uint32_t func = 0; func < 0x30u; ++func) // Special1: the function field
+            {
+                const Instruction inst = decoder.decodeInstruction(0x1000u, base | (3u << 6) | func);
+                const std::string out = gen.translateInstruction(inst);
+                const bool flags = out.find("PS2_VU0_FMAC_FLAGS(ctx, res, 0xE);") != std::string::npos;
+                t.Equals(CodeGenerator::vu0MacroSetsFlags(inst), setsFlags(func), "Special1 classification of function " + std::to_string(func));
+                t.Equals(flags, setsFlags(func), "Special1 flag update of function " + std::to_string(func) + ": " + out);
+                ++checked;
+            }
+            for (uint32_t func = 0; func < 0x44u; ++func) // Special2: bits 10..6 and 1..0
+            {
+                const Instruction inst = decoder.decodeInstruction(0x1000u, base | ((func >> 2) << 6) | 0x3Cu | (func & 3u));
+                const std::string out = gen.translateInstruction(inst);
+                const bool flags = out.find("PS2_VU0_FMAC_FLAGS(ctx, res, 0xE);") != std::string::npos;
+                t.Equals(CodeGenerator::vu0MacroSetsFlags(inst), setsFlags(func), "Special2 classification of function " + std::to_string(func));
+                t.Equals(flags, setsFlags(func), "Special2 flag update of function " + std::to_string(func) + ": " + out);
+                ++checked;
+            }
+            t.Equals(checked, 0x30u + 0x44u, "every function of both tables is checked");
+
+            // the flags come from the whole result, before VF0 is restored
+            const std::string vsub = gen.translateInstruction(decoder.decodeInstruction(0x3A48C0u, 0x4BE3082Cu)); // vsub.xyzw $vf0, $vf1, $vf3
+            const size_t flagsAt = vsub.find("PS2_VU0_FMAC_FLAGS(ctx, res, 0xF);");
+            t.IsTrue(flagsAt != std::string::npos, "vsub.xyzw sets the flags of the four lanes");
+            t.IsTrue(vsub.find("ctx->vu0_vf[0] = _mm_set_ps", flagsAt) != std::string::npos, "the flags are set before VF0 is restored");
+
+            gen.m_vu0FlagsDead = true;
+            const std::string dead = gen.translateInstruction(decoder.decodeInstruction(0x39FD34u, 0x4BC60868u)); // vadd.xyz $vf1, $vf1, $vf6
+            gen.m_vu0FlagsDead = false;
+            t.IsTrue(dead.find("PS2_VU0_FMAC_FLAGS") == std::string::npos, "no flag update when the flags cannot be read");
+        });
+
+        // MKSM: the flag update is left out only where the next arithmetic instruction overwrites the flags before
+        // anything can read them.
+        tc.Run("VU0 macro flags are kept wherever they can be read", [](TestCase &t) {
+            R5900Decoder decoder;
+            const uint32_t vadd = 0x4BC60868u;  // vadd.xyz $vf1, $vf1, $vf6
+            const uint32_t vsub = 0x4BE3082Cu;  // vsub.xyzw $vf0, $vf1, $vf3
+            const uint32_t vmax = 0x4BC0086Bu;  // vmax.xyz $vf1, $vf1, $vf0
+            const uint32_t vnop = 0x4A0002FFu;
+            const uint32_t cfc2mac = 0x48438800u;    // cfc2 $v1, $vi17
+            const uint32_t cfc2status = 0x48438000u; // cfc2 $v1, $vi16
+            const uint32_t cfc2clip = 0x48439000u;   // cfc2 $v1, $vi18
+            const uint32_t vcallms = 0x4A000038u;    // vcallms 0
+            const uint32_t addiu = 0x24A50058u;      // addiu $a1, $a1, 0x58
+            const uint32_t beq = 0x10000002u;        // b +2
+            const uint32_t jr = 0x03E00008u;         // jr $ra
+            const uint32_t syscall = 0x0000000Cu;
+            const auto dead = [&](std::initializer_list<uint32_t> words)
+            {
+                std::vector<Instruction> instructions;
+                uint32_t address = 0x1000u;
+                for (uint32_t word : words)
+                {
+                    instructions.push_back(decoder.decodeInstruction(address, word));
+                    address += 4u;
+                }
+                return CodeGenerator::vu0FlagsDeadAfter(instructions, 0);
+            };
+            t.IsTrue(dead({vadd, vsub}), "overwritten by the next arithmetic instruction");
+            t.IsTrue(dead({vadd, addiu, vmax, vnop, cfc2clip, vsub, cfc2mac}), "instructions that neither set nor read the flags do not matter");
+            t.IsFalse(dead({vsub, vnop, vnop, vnop, vnop, cfc2mac, vadd}), "read by CFC2 from the MAC register");
+            t.IsFalse(dead({vsub, cfc2status, vadd}), "read by CFC2 from the status register");
+            t.IsFalse(dead({vsub, vcallms, vadd}), "a micro program can read them");
+            t.IsFalse(dead({vsub}), "the end of the function keeps them");
+            t.IsFalse(dead({vsub, jr, vnop, vadd}), "a return keeps them");
+            t.IsFalse(dead({vsub, beq, vnop, vadd}), "a branch keeps them");
+            t.IsFalse(dead({vsub, syscall, vadd}), "a syscall keeps them");
+
+            std::vector<Instruction> gap;
+            gap.push_back(decoder.decodeInstruction(0x1000u, vsub));
+            gap.push_back(decoder.decodeInstruction(0x1010u, vadd));
+            t.IsFalse(CodeGenerator::vu0FlagsDeadAfter(gap, 0), "instructions that do not follow each other keep them");
+        });
+
         tc.Run("VU special control registers use hardware indices", [](TestCase& t)
             {
                 CodeGenerator gen({}, {});

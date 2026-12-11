@@ -203,7 +203,11 @@ namespace ps2recomp
                     ss << "    ctx->pc = 0x" << std::hex << inst.address << "u;\n"
                        << std::dec;
                     const MemoryAccessHint memoryHint = resolveMemoryAccessHint(inst, constantRegisters);
+                    // MKSM: no flag update for a VU0 macro instruction whose flags the next one overwrites unread
+                    cg.m_vu0FlagsDead = CodeGenerator::vu0MacroSetsFlags(inst) &&
+                                        CodeGenerator::vu0FlagsDeadAfter(instructions, i);
                     ss << "    " << cg.translateInstruction(inst, memoryHint);
+                    cg.m_vu0FlagsDead = false;
                     if (inst.isMmio)
                     {
                         ss << " // MMIO: 0x" << std::hex << inst.mmioAddress << std::dec;
