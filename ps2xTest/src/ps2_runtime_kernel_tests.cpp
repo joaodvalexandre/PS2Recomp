@@ -26,6 +26,7 @@ namespace
     constexpr int KE_UNKNOWN_THID = -407;
     constexpr int KE_UNKNOWN_SEMID = -408;
     constexpr int KE_DORMANT = -413;
+    constexpr int KE_NOT_SUSPEND = -415;
     constexpr int KE_SEMA_ZERO = -419;
     constexpr int KE_SEMA_OVF = -420;
     constexpr int KE_WAIT_DELETE = -425;
@@ -718,6 +719,32 @@ void register_ps2_runtime_kernel_tests()
                       "all EE guest functions must execute on the single scheduler host thread");
             t.IsFalse(gGuestExecutingFlagMissing.load(std::memory_order_acquire),
                       "the scheduler must publish guest execution only around the active guest call");
+        });
+
+        // MKSM: the EE kernel's SuspendThread, ResumeThread and WakeupThread return the thread id on success; CRI's
+        // thread manager wakes its decode thread only when ResumeThread(id) == id.
+        tc.Run("SuspendThread, ResumeThread and WakeupThread return the thread id", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+
+            const int id = ee.createThread(EeThreadCreateParams{0u, K_SCHED_HIGH, 0x24000u, 0x800u, 0u, 20, 0u});
+            t.Equals(ee.startThread(id, 0u, env.ctx, false), KE_OK, "the thread starts");
+
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(id));
+            SuspendThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), id, "SuspendThread returns the thread id");
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(id));
+            ResumeThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), id, "ResumeThread returns the thread id");
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(id));
+            ResumeThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), KE_NOT_SUSPEND, "ResumeThread of a thread not suspended is still an error");
+            setRegU32(env.ctx, 4, static_cast<uint32_t>(id));
+            WakeupThread(env.rdram.data(), &env.ctx, &env.runtime);
+            t.Equals(getRegS32(env.ctx, 2), id, "WakeupThread returns the thread id");
         });
 
         tc.Run("thread lifecycle, nested suspend, WAIT-SUSPEND, and wakeup count are centralized", [](TestCase &t)
