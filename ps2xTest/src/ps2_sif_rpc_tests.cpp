@@ -193,7 +193,7 @@ void register_ps2_sif_rpc_tests()
         {
             TestEnv env;
 
-            env.runtime.eeScheduler().accountCycles(80u);
+            env.runtime.eeScheduler().accountCycles(8u * 1024u); // MKSM: a batch of IOP cycles (smaller steps wait)
             const uint64_t cyclesBeforeInit = env.runtime.iopDebugSnapshot().emulatorCycles;
             t.IsTrue(cyclesBeforeInit != 0u, "IOP cycle counter should advance before RPC initialization");
 
@@ -201,6 +201,20 @@ void register_ps2_sif_rpc_tests()
 
             t.Equals(env.runtime.iopDebugSnapshot().emulatorCycles, cyclesBeforeInit,
                      "SifInitRpc must not reboot or reset the IOP");
+        });
+
+        // MKSM: the EE hands its cycles to the IOP in batches of 8192 EE cycles (1024 IOP cycles), losing none.
+        tc.Run("the EE hands its cycles to the IOP in batches", [](TestCase &t)
+        {
+            TestEnv env;
+            const uint64_t before = env.runtime.iopDebugSnapshot().emulatorCycles;
+            for (int i = 0; i < 10; ++i)
+                env.runtime.eeScheduler().accountCycles(800u); // 8000 EE cycles: less than a batch
+            t.Equals(env.runtime.iopDebugSnapshot().emulatorCycles, before,
+                     "small steps of EE cycles should wait until they make a batch");
+            env.runtime.eeScheduler().accountCycles(800u);
+            t.Equals(env.runtime.iopDebugSnapshot().emulatorCycles - before, static_cast<uint64_t>(1100u),
+                     "a batch should hand the IOP every cycle gathered (8800 EE cycles, 1100 IOP cycles)");
         });
 
         tc.Run("SifLoadModule validates ROM modules and activates their HLE service", [](TestCase &t)

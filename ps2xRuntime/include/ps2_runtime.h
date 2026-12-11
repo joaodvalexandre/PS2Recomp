@@ -502,6 +502,7 @@ private:
     [[nodiscard]] ps2x::iop::RpcResult handleIopRpc(uint8_t *rdram, R5900Context *ctx, ps2x::iop::RpcRequest request);
     void notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer);
     void advanceIopEeCycles(uint64_t eeCycles) noexcept;
+    void flushIopEeCycles() noexcept; // MKSM
     void resetIop();
 
     friend class PS2IopTransport;
@@ -514,6 +515,7 @@ private:
     PS2Spu2Output m_spu2Output{PS2Spu2Output::latencyFromEnvironment()}; // MKSM: before the IOP, which mixes into it
     std::unique_ptr<PS2IopHostAdapter> m_iopHost;
     std::unique_ptr<ps2x::iop::IopSubsystem> m_iopSubsystem;
+    uint64_t m_iopPendingEeCycles = 0; // MKSM: EE cycles accounted and not yet handed to the IOP
     PS2AudioBackend m_audioBackend;
     PSPadBackend m_padBackend;
     PS2RomDevice m_romDevice;

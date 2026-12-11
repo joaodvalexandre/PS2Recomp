@@ -705,22 +705,41 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
 {
     auto scope = m_iopHost->enterCall(ctx, rdram);
     request.callToken = scope.token();
+    flushIopEeCycles(); // MKSM: the IOP catches up with the EE before the EE talks to it
     return m_iopSubsystem->handleRpc(request);
 }
 
 void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer)
 {
     auto scope = m_iopHost->enterCall(nullptr, rdram);
+    flushIopEeCycles(); // MKSM
     m_iopSubsystem->onSifTransfer(transfer);
 }
 
+// MKSM: the generated code accounts cycles at every checkpoint, a few hundred EE cycles apart, and each run of the
+// IOP pays for its scheduler, timers and interrupts whatever its length (a third of the game thread in the first
+// level). The cycles are handed to the IOP in batches of 8192 EE cycles (1024 IOP cycles, about 28 us), and before
+// every RPC and SIF transfer, so the IOP trails the EE by at most a batch.
 void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
 {
+    constexpr uint64_t kBatchEeCycles = 8192u;
+    m_iopPendingEeCycles += eeCycles;
+    if (m_iopPendingEeCycles >= kBatchEeCycles)
+        flushIopEeCycles();
+}
+
+void PS2Runtime::flushIopEeCycles() noexcept
+{
+    if (m_iopPendingEeCycles == 0u)
+        return;
+    const uint64_t eeCycles = m_iopPendingEeCycles;
+    m_iopPendingEeCycles = 0u;
     m_iopSubsystem->runEeCycles(eeCycles);
 }
 
 void PS2Runtime::resetIop()
 {
+    m_iopPendingEeCycles = 0u; // MKSM
     m_iopSubsystem->reset();
 }
 
