@@ -620,6 +620,96 @@ namespace
         std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
     }
 
+    // MKSM: thread B (priority 5) sleeps 100 us; thread A (priority 10) suspends interrupts, sets [0x10400] = 1,
+    // spins for about 6000 instructions (longer than B's delay and many slices), sets it to 2 and resumes them.
+    // B then copies [0x10400] to [0x10404]: 2 when B waited for the end of A's section, as on the IOP (the timer
+    // interrupt that ends B's delay is masked), 1 when B ran inside it.
+    void writeCriticalSectionIrx(TestHost &host, uint32_t address)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t threadA = loadAddress + 0x100u;
+        constexpr uint32_t threadB = loadAddress + 0x180u;
+        constexpr uint32_t createThreadStub = loadAddress + 0x214u;
+        constexpr uint32_t startThreadStub = createThreadStub + 8u;
+        constexpr uint32_t sleepThreadStub = createThreadStub + 16u;
+        constexpr uint32_t delayThreadStub = createThreadStub + 24u;
+        constexpr uint32_t suspendIntrStub = loadAddress + 0x254u;
+        constexpr uint32_t resumeIntrStub = suspendIntrStub + 8u;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x500u; program.memsz = 0x500u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const auto jump = [](uint32_t target) { return 0x08000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const uint32_t entry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,
+            0x3C040001u, 0x34840300u, jal(createThreadStub), 0x00000000u, // CreateThread(B)
+            0x00402021u, 0x00002821u, jal(startThreadStub), 0x00000000u,  // StartThread(B, 0)
+            0x3C040001u, 0x34840320u, jal(createThreadStub), 0x00000000u, // CreateThread(A)
+            0x00402021u, 0x00002821u, jal(startThreadStub), 0x00000000u,  // StartThread(A, 0)
+            0x8FBF001Cu, 0x00001021u, 0x03E00008u, 0x27BD0020u,
+        };
+        const uint32_t codeA[] = {
+            0x3C040001u, 0x34840408u, jal(suspendIntrStub), 0x00000000u, // CpuSuspendIntr(&state)
+            0x3C080001u, 0x24090001u, 0xAD090400u,                         // [0x10400] = 1
+            0x240A0800u, 0x254AFFFFu, 0x1540FFFEu, 0x00000000u,            // 2048 turns of a loop
+            0x24090002u, 0xAD090400u,                                      // [0x10400] = 2
+            0x3C040001u, 0x8C840408u, jal(resumeIntrStub), 0x00000000u,   // CpuResumeIntr(state)
+            jump(threadA + 0x44u), 0x00000000u,
+        };
+        const uint32_t codeB[] = {
+            0x24040064u, jal(delayThreadStub), 0x00000000u, // DelayThread(100)
+            0x3C080001u, 0x8D090400u, 0x00000000u, 0xAD090404u, // [0x10404] = [0x10400] (load delay slot)
+            jal(sleepThreadStub), 0x00000000u,
+            jump(threadB + 0x24u), 0x00000000u,
+        };
+        const uint32_t thbaseImports[] = {
+            0x41E00000u, 0u, 0x00000101u,
+            0x61626874u, 0x00006573u, // "thbase"
+            0x03E00008u, 0x24000004u, // CreateThread
+            0x03E00008u, 0x24000006u, // StartThread
+            0x03E00008u, 0x24000018u, // SleepThread
+            0x03E00008u, 0x24000021u, // DelayThread
+            0u, 0u,
+        };
+        const uint32_t intrmanImports[] = {
+            0x41E00000u, 0u, 0x00000101u,
+            0x72746E69u, 0x006E616Du, // "intrman"
+            0x03E00008u, 0x24000011u, // CpuSuspendIntr
+            0x03E00008u, 0x24000012u, // CpuResumeIntr
+            0u, 0u,
+        };
+        const uint32_t descriptorB[] = {0u, 0u, threadB, 0x400u, 5u};
+        const uint32_t descriptorA[] = {0u, 0u, threadA, 0x400u, 10u};
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        const auto put = [&](uint32_t offset, const void *data, size_t size)
+        {
+            std::memcpy(segment.data() + offset, data, size);
+        };
+        put(0u, entry, sizeof(entry));
+        put(0x100u, codeA, sizeof(codeA));
+        put(0x180u, codeB, sizeof(codeB));
+        put(0x200u, thbaseImports, sizeof(thbaseImports));
+        put(0x240u, intrmanImports, sizeof(intrmanImports));
+        put(0x300u, descriptorB, sizeof(descriptorB));
+        put(0x320u, descriptorA, sizeof(descriptorA));
+
+        std::memset(host.guest.data() + address, 0, codeOffset + program.filesz);
+        std::memcpy(host.guest.data() + address, &header, sizeof(header));
+        std::memcpy(host.guest.data() + address + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+    }
+
     void writeSifDmaIrx(TestHost &host, uint32_t address)
     {
         constexpr uint32_t codeOffset = 0x100u;
@@ -1925,6 +2015,24 @@ int main()
                     "a spinning IOP thread stalled the caller for the whole requested time")) return 1;
         if (!expect(iop.debugSnapshot().emulatorCycles - cyclesBefore < 36864ull * 500ull,
                     "the IOP budget should leave part of a large request unrun")) return 1;
+    }
+
+    // MKSM: a thread that suspended interrupts is not preempted before it resumes them
+    iop.reset();
+    writeCriticalSectionIrx(host, 0x100u);
+    const ModuleLoadResult criticalModule = iop.loadModuleBuffer(0x100u);
+    if (!expect(criticalModule.handled && criticalModule.startResult == 0,
+                "Synthetic critical-section IRX did not start")) return 1;
+    runIopUntil(iop, iopCycles(iop) + 40000u);
+    {
+        uint32_t marks[2] = {};
+        if (!expect(iop.readMemory(0x00010400u, marks, sizeof(marks)),
+                    "Could not read the critical-section markers")) return 1;
+        if (marks[0] != 2u || marks[1] != 2u)
+            std::cerr << "critical-section markers: " << marks[0] << ' ' << marks[1] << '\n';
+        if (!expect(marks[0] == 2u, "the thread with interrupts suspended did not finish its section")) return 1;
+        if (!expect(marks[1] == 2u,
+                    "a higher-priority thread ran while another had interrupts suspended")) return 1;
     }
 
     iop.reset();

@@ -421,6 +421,10 @@ namespace ps2x::iop::detail
             {
                 if (!step(cpu))
                     break;
+                // MKSM: code that suspended interrupts (CpuSuspendIntr) is not interrupted: the handlers and
+                // callbacks that came due wait until it resumes them
+                if (memory.interruptControl() == 0u)
+                    continue;
                 if (!servicingDmaInterrupts && !pendingDmaInterrupts.empty())
                     servicePendingDmaInterrupts();
                 if (!servicingGuestCallbacks && !pendingGuestCallbacks.empty())
@@ -601,6 +605,20 @@ namespace ps2x::iop::detail
                     }
                     const uint64_t before = totalCycles;
                     runCpu(next->cpu, static_cast<uint32_t>(std::min<uint64_t>(kDefaultSlice, target - totalCycles)));
+                    // MKSM: a thread that suspended interrupts keeps the CPU until it resumes them: on the IOP no
+                    // interrupt, no other thread and no RPC server comes in between. CRI's sound driver updates the
+                    // rings of its streams so; when its RPC server ran inside such a section, the two channels'
+                    // read positions drifted apart. Bounded, for code that never resumes them.
+                    constexpr uint32_t kCriticalSectionLimit = 16384u;
+                    for (uint32_t extra = 0u; memory.interruptControl() == 0u && extra < kCriticalSectionLimit &&
+                                              next->state == IopThreadState::Running && !next->cpu.stopped &&
+                                              !next->cpu.yielded;)
+                    {
+                        const uint32_t ran = runCpu(next->cpu, 64u);
+                        if (ran == 0u)
+                            break;
+                        extra += ran;
+                    }
                     kernel.endTimeslice(*next, kThreadReturnSentinel);
                     if (totalCycles == before)
                         ++totalCycles;
