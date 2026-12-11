@@ -551,6 +551,16 @@ void GS::latchHostPresentationFrame()
         }
     }
 
+    // MKSM: field rendering is shown as the blend of the last two fields (runtime/gs/gs_field_blend.h).
+    if (frame && m_fieldBlending.load(std::memory_order_relaxed) && GsFieldBlend::applies(request.smode2))
+    {
+        m_fieldBlend.apply(frame.pixels, frame.width, frame.height, frame.displayFbp);
+    }
+    else
+    {
+        m_fieldBlend.reset();
+    }
+
     const bool hasFrame = static_cast<bool>(frame);
     const uint32_t displayFbp = frame.displayFbp;
     const uint32_t sourceFbp = frame.sourceFbp;
