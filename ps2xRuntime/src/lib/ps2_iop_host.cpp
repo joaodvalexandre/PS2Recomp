@@ -4,6 +4,7 @@
 #include "ps2_stubs.h"
 #include "Kernel/Stubs/SIF.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/ps2_guest_trace.h" // MKSM
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
 
@@ -162,6 +163,7 @@ bool PS2IopHostAdapter::writeGuest(uint32_t address, const void *source, size_t 
     {
         uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::writeGuest", nullptr);
+        ps2_guest_trace::ring().record("iop-write", address, static_cast<uint32_t>(size)); // MKSM
         std::memcpy(destination, source, size);
     }
     return true;
@@ -178,6 +180,7 @@ bool PS2IopHostAdapter::zeroGuest(uint32_t address, size_t size)
     {
         uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
         ps2TraceGuestRangeWrite(rdram, address, static_cast<uint32_t>(size), "IopHost::zeroGuest", nullptr);
+        ps2_guest_trace::ring().record("iop-zero", address, static_cast<uint32_t>(size)); // MKSM
         std::memset(destination, 0, size);
     }
     return true;

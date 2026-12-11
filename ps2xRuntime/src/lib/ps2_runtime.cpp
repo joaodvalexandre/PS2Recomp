@@ -10,6 +10,7 @@
 #include "runtime/gs/gs_threaded_backend.h" // MKSM
 #endif
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_guest_trace.h" // MKSM
 #include "runtime/ps2_dma_address.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
@@ -1684,6 +1685,21 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
         {
             std::lock_guard<std::mutex> lock(s_missingFunctionLogMutex);
             std::cerr << oss.str() << std::endl;
+            // MKSM: PS2X_TRACE_GUEST_WRITES=1: which runtime / IOP writes touched the memory the bad branch came from
+            if (ps2_guest_trace::ring().enabled())
+            {
+                std::string report;
+                report += ps2_guest_trace::describeAround("target", targetPc, 0x40u, 0x40u);
+                report += ps2_guest_trace::describeAround("a0", a0, 0x40u, 0x40u);
+                report += ps2_guest_trace::describeAround("s0", s0, 0x40u, 0x40u);
+                report += ps2_guest_trace::describeAround("v0", v0, 0x40u, 0x40u);
+                report += ps2_guest_trace::describeAround("v1", v1, 0x40u, 0x40u);
+                for (const ps2_guest_trace::Entry &e : ps2_guest_trace::ring().last(8))
+                {
+                    report += "[guest-trace] last " + ps2_guest_trace::format(e) + "\n";
+                }
+                std::cerr << report << std::flush;
+            }
         }
     }
 
@@ -2218,7 +2234,9 @@ uint32_t PS2Runtime::guestMalloc(uint32_t size, uint32_t alignment)
 {
     std::lock_guard<std::mutex> lock(m_guestHeapMutex);
     ensureGuestHeapInitializedLocked();
-    return allocateGuestBlockLocked(size, alignment);
+    const uint32_t guestAddr = allocateGuestBlockLocked(size, alignment);
+    ps2_guest_trace::ring().record("malloc", guestAddr, size); // MKSM: address 0 = the heap is full
+    return guestAddr;
 }
 
 uint32_t PS2Runtime::guestCalloc(uint32_t count, uint32_t size, uint32_t alignment)
@@ -2352,6 +2370,7 @@ void PS2Runtime::guestFree(uint32_t guestAddr)
 
     std::lock_guard<std::mutex> lock(m_guestHeapMutex);
     ensureGuestHeapInitializedLocked();
+    ps2_guest_trace::ring().record("free", guestAddr, 0u); // MKSM
     freeGuestBlockLocked(guestAddr);
 }
 
