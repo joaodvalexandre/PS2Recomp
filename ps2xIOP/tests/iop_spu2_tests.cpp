@@ -175,6 +175,39 @@ namespace
         require(spu.voice(0u, 1u).decodedIndex == 10u, "pitch 0x0800 should play one ADPCM sample per two frames");
     }
 
+    // MKSM: one non-zero sample in silence, played at pitch 0x1000 (counter index 0), comes out as the gaussian
+    // table's taps: at most gauss[0x1FF] (0x59B3, 70 %) of it, where a linear interpolation passed it whole; a
+    // constant signal keeps its level (the four taps sum to 0x7F80).
+    void gaussianInterpolation()
+    {
+        IopMemory memory;
+        IopSpu2 spu(memory);
+        std::vector<uint8_t> impulse(28u, 0u);
+        impulse[10] = 7u; // shift 0, filter 0: sample 10 is 0x7000, the others 0
+        writeBlock(spu, 0xA000u, 0u, 0u, 0x01u, impulse);
+        writeBlock(spu, 0xB000u, 0u, 0u, 0x03u, std::vector<uint8_t>(28u, 3u)); // 0x3000 throughout
+        setupVoice(spu, 0u, 0u, 0xA000u, 0x1000u);
+        setupVoice(spu, 0u, 1u, 0xB000u, 0x1000u);
+        spu.setSwitch(voiceEntry(kVmixL, 0u, 0u), 1u);
+        spu.setSwitch(voiceEntry(kVmixR, 0u, 0u), 2u);
+        setMasters(spu, 0x3FFFu, 0x3FFFu);
+        spu.setSwitch(voiceEntry(kKon, 0u, 0u), 3u);
+        spu.advanceTo(24u * kFrame);
+        const std::vector<int16_t> &out = spu.output();
+        int32_t peak = 0;
+        size_t nonZero = 0;
+        for (size_t frame = 0; frame * 2u < out.size(); ++frame)
+        {
+            peak = std::max<int32_t>(peak, out[frame * 2u]);
+            nonZero += out[frame * 2u] != 0 ? 1u : 0u;
+        }
+        require(peak >= 0x7000 * 0x59B3 / 0x8000 - 16 && peak <= 0x7000 * 0x59B3 / 0x8000,
+                "an impulse should peak at the gaussian table's largest tap");
+        require(nonZero >= 3u, "an impulse should spread over the taps of neighbouring frames");
+        const int32_t level = out[out.size() - 1u];
+        require(level >= 0x3000 * 0x7F7F / 0x8000 - 16 && level <= 0x3000, "a constant signal should keep its level");
+    }
+
     void voiceReachesOutput()
     {
         IopMemory memory;
@@ -357,6 +390,7 @@ int main()
         {"loop end flags stop or repeat the voice and set ENDX", loopEndFlags},
         {"ADSR attacks to full level and releases to silence after KOFF", adsrAttackAndRelease},
         {"pitch 0x1000 plays one ADPCM sample per frame, 0x0800 one per two frames", pitchSteps},
+        {"voices are resampled with the hardware's 4-point gaussian interpolation", gaussianInterpolation},
         {"a voice reaches the output through VMIX and MVOL, core 0 through core 1", voiceReachesOutput},
         {"one stereo frame per 768 IOP cycles", oneFramePer768Cycles},
         {"the ADMA input copies a block one block ahead and keeps it", inputReadsAhead},

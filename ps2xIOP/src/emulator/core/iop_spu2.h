@@ -47,7 +47,7 @@ namespace ps2x::iop::detail
             int16_t decoded[28]{};
             uint32_t decodedIndex = 28; // 28 = decode the next block first
             int32_t hist1 = 0, hist2 = 0;
-            int16_t prev[2]{};
+            int16_t prev[4]{}; // the four most recent samples, newest first (gaussian interpolation)
             uint8_t blockFlags = 0;
             enum class Phase : uint8_t { Off, Attack, Decay, Sustain, Release } phase = Phase::Off;
             int32_t envelope = 0;
