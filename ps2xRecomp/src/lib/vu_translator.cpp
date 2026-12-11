@@ -263,17 +263,11 @@ namespace ps2recomp
                 }
                 case VU0_S2_VCLIPw:
                 {
-                    uint8_t field = inst.function & 0x3;
-                    std::string shuffle_pattern = fmt::format("_MM_SHUFFLE({},{},{},{})", field, field, field, field);
-
                     return fmt::format(
-                        "{{ __m128 fs = ctx->vu0_vf[{}]; "
-                        "__m128 ft = _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], {}); "
-                        "__m128 neg_ft = _mm_xor_ps(ft, _mm_castsi128_ps(_mm_set1_epi32(0x80000000))); "
-                        "__m128 gt = _mm_cmpgt_ps(fs, ft); "
-                        "__m128 lt = _mm_cmplt_ps(fs, neg_ft); "
-                        "uint32_t gt_mask = (uint32_t)_mm_movemask_ps(gt); "
-                        "uint32_t lt_mask = (uint32_t)_mm_movemask_ps(lt); "
+                        // MKSM: compared as the VU does, on the bit patterns and with |w| (ps2_vu_clip_masks): a
+                        // negative w set every flag of a vertex in front of it
+                        "{{ uint32_t gt_mask = 0u, lt_mask = 0u; "
+                        "ps2_vu_clip_masks(ctx->vu0_vf[{}], ctx->vu0_vf[{}], gt_mask, lt_mask); "
                         // MKSM: hardware order (VU manual, PCSX2 _vuCLIP): bit 0 = x > +w, bit 1 = x < -w, bit 2 = y > +w,
                         // bit 3 = y < -w, bit 4 = z > +w, bit 5 = z < -w. With the pairs swapped, a sphere-vs-frustum
                         // test that reads the "< -w" bits culls every object that is comfortably inside the frustum.
@@ -281,7 +275,7 @@ namespace ps2recomp
                         "((gt_mask & 0x2) << 1) | ((lt_mask & 0x2) << 2) | "
                         "((gt_mask & 0x4) << 2) | ((lt_mask & 0x4) << 3); "
                         "ctx->vu0_clip_flags = ((ctx->vu0_clip_flags << 6) | (flags & 0x3F)) & 0xFFFFFF; }}",
-                        inst.rd, inst.rt, inst.rt, shuffle_pattern);
+                        inst.rd, inst.rt);
                 }
                 case VU0_S2_VNOP:
                     return fmt::format("// NOP operation, no action needed for VU0");

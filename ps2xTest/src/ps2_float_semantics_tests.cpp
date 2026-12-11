@@ -286,6 +286,99 @@ void register_ps2_float_semantics_tests()
                      "zero set, sign cleared, the sticky bits kept");
         });
 
+        // MKSM: the VU divider in macro mode (PCSX2 _vuDIV, _vuSQRT, _vuRSQRT; the runtime's VU interpreter in micro
+        // mode): the largest number for a zero divisor, the root of the magnitude, the D and I flags.
+        tc.Run("VU0 macro DIV, SQRT and RSQRT follow the VU divider", [](TestCase &t)
+        {
+            R5900Context ctx{};
+            ctx.vu0_status = 0x0001u; // a zero flag that must survive
+
+            ps2_vu0_div(&ctx, 1.0f, 0.0f);
+            t.Equals(bitsOf(ctx.vu0_q), 0x7F7FFFFFu, "1/0 is the largest number");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x0821u, "division by zero and its sticky flag");
+            ps2_vu0_div(&ctx, -1.0f, 0.0f);
+            t.Equals(bitsOf(ctx.vu0_q), 0xFF7FFFFFu, "-1/0 is the largest negative number");
+            ps2_vu0_div(&ctx, 0.0f, 0.0f);
+            t.Equals(bitsOf(ctx.vu0_q), 0x7F7FFFFFu, "0/0 is the largest number too");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x0C11u, "invalid replaces division by zero, both sticky flags stay");
+            ps2_vu0_div(&ctx, 1.0f, floatOf(0x00000001u));
+            t.Equals(bitsOf(ctx.vu0_q), 0x7F7FFFFFu, "a divisor with exponent 0 is zero");
+            ps2_vu0_div(&ctx, 6.0f, 3.0f);
+            t.Equals(bitsOf(ctx.vu0_q), bitsOf(2.0f), "6/3");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x0C01u, "an ordinary division clears the two flags and keeps the sticky ones");
+            ps2_vu0_div(&ctx, floatOf(0x7F000000u), 0.25f);
+            t.Equals(bitsOf(ctx.vu0_q), 0x7F7FFFFFu, "an overflowing quotient saturates");
+
+            ctx.vu0_status = 0u;
+            ps2_vu0_sqrt(&ctx, -4.0f);
+            t.Equals(bitsOf(ctx.vu0_q), bitsOf(2.0f), "the root of the magnitude");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x0410u, "a negative radicand is invalid");
+            ps2_vu0_sqrt(&ctx, 9.0f);
+            t.Equals(bitsOf(ctx.vu0_q), bitsOf(3.0f), "sqrt(9)");
+
+            ctx.vu0_status = 0u;
+            ps2_vu0_rsqrt(&ctx, 2.0f, 0.25f);
+            t.Equals(bitsOf(ctx.vu0_q), bitsOf(4.0f), "2 / sqrt(0.25): the numerator counts");
+            ps2_vu0_rsqrt(&ctx, 1.0f, -4.0f);
+            t.Equals(bitsOf(ctx.vu0_q), bitsOf(0.5f), "1 / sqrt(|-4|)");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x0410u, "a negative radicand is invalid");
+            ps2_vu0_rsqrt(&ctx, -1.0f, 0.0f);
+            t.Equals(bitsOf(ctx.vu0_q), 0xFF7FFFFFu, "-1 / sqrt(0) is the largest negative number");
+            t.Equals(static_cast<uint32_t>(ctx.vu0_status), 0x0C20u, "division by zero, sticky flags kept");
+        });
+
+        // MKSM: MAX and MINI on the bit patterns (PCSX2 fp_max/fp_min; the real comparator, ps2autotests arithmetic:
+        // "max 7fffffff, 00000000: 7fffffff", "max 00000000, 80000000: 00000000", "min 00000000, 80000000: 80000000").
+        tc.Run("VU MAX and MINI compare sign and magnitude", [](TestCase &t)
+        {
+            const __m128 a = _mm_set_ps(-1.0f, 0.0f, floatOf(0x7FC00000u), 1.0f);
+            const __m128 b = _mm_set_ps(-2.0f, floatOf(0x80000000u), 0.0f, floatOf(0xFFFFFFFFu));
+            const __m128 high = ps2_vmax(a, b);
+            t.Equals(laneBits(high, 0), bitsOf(1.0f), "max(1, 0xFFFFFFFF): the negative pattern is the smaller");
+            t.Equals(laneBits(high, 1), 0x7FC00000u, "max(0x7FC00000, 0): an exponent-255 pattern is a large number");
+            t.Equals(laneBits(high, 2), 0x00000000u, "max(+0, -0) is +0");
+            t.Equals(laneBits(high, 3), bitsOf(-1.0f), "max(-1, -2)");
+            const __m128 low = ps2_vmini(a, b);
+            t.Equals(laneBits(low, 0), 0xFFFFFFFFu, "mini(1, 0xFFFFFFFF)");
+            t.Equals(laneBits(low, 1), 0x00000000u, "mini(0x7FC00000, 0)");
+            t.Equals(laneBits(low, 2), 0x80000000u, "mini(+0, -0) is -0");
+            t.Equals(laneBits(low, 3), bitsOf(-2.0f), "mini(-1, -2)");
+        });
+
+        // MKSM: every context has VF0 hardwired, also the ones built for started threads, handlers and callbacks.
+        tc.Run("a new context has VF0 hardwired to (0, 0, 0, 1)", [](TestCase &t)
+        {
+            const R5900Context ctx{};
+            t.Equals(laneBits(ctx.vu0_vf[0], 0), 0x00000000u, "VF0.x");
+            t.Equals(laneBits(ctx.vu0_vf[0], 1), 0x00000000u, "VF0.y");
+            t.Equals(laneBits(ctx.vu0_vf[0], 2), 0x00000000u, "VF0.z");
+            t.Equals(laneBits(ctx.vu0_vf[0], 3), bitsOf(1.0f), "VF0.w");
+        });
+
+        // MKSM: FTOI saturates and CLIP compares the bit patterns with |w|.
+        tc.Run("VU FTOI saturates and CLIP compares with the magnitude of w", [](TestCase &t)
+        {
+            alignas(16) int32_t out[4];
+            _mm_store_si128(reinterpret_cast<__m128i *>(out),
+                            ps2_vu_ftoi(_mm_set_ps(floatOf(0x7FFFFFFFu), -3.0e9f, 3.0e9f, 5.75f)));
+            t.Equals(out[0], 5, "5.75 truncates to 5");
+            t.Equals(static_cast<uint32_t>(out[1]), 0x7FFFFFFFu, "3e9 saturates to the largest integer");
+            t.Equals(static_cast<uint32_t>(out[2]), 0x80000000u, "-3e9 saturates to the smallest integer");
+            t.Equals(static_cast<uint32_t>(out[3]), 0x7FFFFFFFu, "an exponent-255 pattern is a large positive number");
+
+            uint32_t above = 0u, below = 0u;
+            ps2_vu_clip_masks(_mm_set_ps(0.0f, 0.5f, -3.0f, 2.0f), _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f), above, below);
+            t.Equals(above & 7u, 1u, "x = 2 is above +1");
+            t.Equals(below & 7u, 2u, "y = -3 is below -1");
+            ps2_vu_clip_masks(_mm_set_ps(0.0f, 0.0f, 0.0f, 0.5f), _mm_set_ps(-1.0f, 0.0f, 0.0f, 0.0f), above, below);
+            t.Equals(above & 7u, 0u, "w = -1 limits like +1: 0.5 is not above it");
+            t.Equals(below & 7u, 0u, "and not below it");
+            ps2_vu_clip_masks(_mm_set_ps(0.0f, floatOf(0x7FFFFFFFu), floatOf(0x7FFFFFFFu), floatOf(0x7FFFFFFFu)),
+                              _mm_setzero_ps(), above, below);
+            t.Equals(above & 7u, 7u, "exponent-255 patterns are above a zero w");
+            t.Equals(below & 7u, 0u, "and not below it");
+        });
+
         // MKSM: SQRT.S fd, ft: the operand is in the ft field and the fs field is zero (0x460C0044 is
         // "sqrt.s $f1, $f12" in the game). The translator took fs: every square root was the root of $f0.
         tc.Run("SQRT.S takes its operand from ft", [](TestCase &t)

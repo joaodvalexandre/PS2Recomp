@@ -150,6 +150,10 @@ struct alignas(16) R5900Context
 
         // Initialize VU0 registers
         vu0_q = 1.0f; // Q register usually initialized to 1.0
+        // MKSM: VF0 is hardwired to (0, 0, 0, 1) in every context, not only the main thread's: the contexts of started
+        // threads, interrupt handlers and callbacks are built here.
+        vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
+        vu0_r = _mm_castsi128_ps(_mm_set1_epi32(0x3F800000));
 
         // Reset COP0 registers
         cop0_random = 47; // Start at maximum value

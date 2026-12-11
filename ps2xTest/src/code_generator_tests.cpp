@@ -1141,6 +1141,54 @@ void register_code_generator_tests()
                      "bit 4 must be z > +w and bit 5 z < -w");
             t.IsTrue(out.find("(ctx->vu0_clip_flags << 6)") != std::string::npos,
                      "the previous results must shift up by 6 bits");
+            t.IsTrue(out.find("ps2_vu_clip_masks(ctx->vu0_vf[8], ctx->vu0_vf[13], gt_mask, lt_mask)") != std::string::npos,
+                     "the comparisons must be the VU's (bit patterns against |w|)");
+        });
+
+        // MKSM: VDIV, VSQRT and VRSQRT go through the VU divider's rules, VRSQRT with its numerator, and VFTOI
+        // saturates (the helpers are tested in the float semantics suite).
+        tc.Run("VU0 macro divider and FTOI use the VU's rules", [](TestCase &t) {
+            R5900Decoder decoder;
+            CodeGenerator gen({}, {});
+
+            const std::string rsqrt = gen.translateInstruction(decoder.decodeInstruction(0x2B5CC0u, 0x4A1F33BEu)); // vrsqrt $Q, $vf6x, $vf31x
+            printGeneratedCode("vrsqrt $Q, $vf6x, $vf31x", rsqrt);
+            t.IsTrue(rsqrt.find("ps2_vu0_rsqrt(ctx, fs, ft)") != std::string::npos, "VRSQRT must divide its numerator by the root");
+            t.IsTrue(rsqrt.find("float fs = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[6], ctx->vu0_vf[6], _MM_SHUFFLE(0,0,0,0)))") != std::string::npos,
+                     "the numerator is fs (vf6x)");
+            t.IsTrue(rsqrt.find("float ft = _mm_cvtss_f32(_mm_shuffle_ps(ctx->vu0_vf[31], ctx->vu0_vf[31], _MM_SHUFFLE(0,0,0,0)))") != std::string::npos,
+                     "the radicand is ft (vf31x)");
+
+            const std::string div = gen.translateInstruction(decoder.decodeInstruction(0x213BC0u, 0x4BEC03BCu)); // vdiv $Q, $vf0w, $vf12w
+            printGeneratedCode("vdiv $Q, $vf0w, $vf12w", div);
+            t.IsTrue(div.find("ps2_vu0_div(ctx, fs, ft)") != std::string::npos, "VDIV must use the VU divider");
+            t.IsTrue(div.find("ctx->vu0_vf[0], ctx->vu0_vf[0], _MM_SHUFFLE(0,0,0,3)") != std::string::npos, "the numerator is vf0w");
+            t.IsTrue(div.find("ctx->vu0_vf[12], ctx->vu0_vf[12], _MM_SHUFFLE(0,0,0,3)") != std::string::npos, "the divisor is vf12w");
+
+            // COP2 CO, ft = vf5, ftf = x: vsqrt $Q, $vf5x
+            const std::string sqrt = gen.translateInstruction(decoder.decodeInstruction(0x1000u, 0x4A0503BDu));
+            printGeneratedCode("vsqrt $Q, $vf5x", sqrt);
+            t.IsTrue(sqrt.find("ps2_vu0_sqrt(ctx, ft)") != std::string::npos, "VSQRT must take the root of the magnitude");
+
+            const std::string ftoi = gen.translateInstruction(decoder.decodeInstruction(0x213BCCu, 0x4BED617Du)); // vftoi4.xyzw $vf13, $vf12
+            t.IsTrue(ftoi.find("ps2_vu_ftoi(src)") != std::string::npos, "VFTOI must saturate");
+
+            const std::string vmax = gen.translateInstruction(decoder.decodeInstruction(0x39D3ECu, 0x4BC0086Bu)); // vmax.xyz $vf1, $vf1, $vf0
+            t.IsTrue(vmax.find("ps2_vmax(ctx->vu0_vf[1], ctx->vu0_vf[0])") != std::string::npos, "VMAX must compare the bit patterns: " + vmax);
+            const std::string vmini = gen.translateInstruction(decoder.decodeInstruction(0x39D3F8u, 0x4BC4086Fu)); // vmini.xyz $vf1, $vf1, $vf4
+            t.IsTrue(vmini.find("ps2_vmini(ctx->vu0_vf[1], ctx->vu0_vf[4])") != std::string::npos, "VMINI must compare the bit patterns: " + vmini);
+            // every other form: broadcast (0x10-0x17) and I (0x1D, 0x1F); COP2 CO, xyz, ft = vf7, fs = vf11, fd = vf3
+            const uint32_t base = (0x12u << 26) | (1u << 25) | (0xEu << 21) | (7u << 16) | (11u << 11) | (3u << 6);
+            for (uint32_t func : {0x10u, 0x13u, 0x1Du})
+            {
+                const std::string out = gen.translateInstruction(decoder.decodeInstruction(0x1000u, base | func));
+                t.IsTrue(out.find("ps2_vmax(") != std::string::npos && out.find("_mm_max_ps") == std::string::npos, "MAX form " + std::to_string(func));
+            }
+            for (uint32_t func : {0x14u, 0x17u, 0x1Fu})
+            {
+                const std::string out = gen.translateInstruction(decoder.decodeInstruction(0x1000u, base | func));
+                t.IsTrue(out.find("ps2_vmini(") != std::string::npos && out.find("_mm_min_ps") == std::string::npos, "MINI form " + std::to_string(func));
+            }
         });
 
         // MKSM: VF0 is hardwired to (0, 0, 0, 1). Games compare vectors with "vsub.xyzw vf0, a, b" and the MAC flags;
