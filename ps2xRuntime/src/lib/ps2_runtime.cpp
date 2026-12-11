@@ -2494,7 +2494,9 @@ void PS2Runtime::run()
             const uint64_t frames = ps2_frame_counter::displayedFrames();
             if (frameRate.refresh(frames, GetTime()))
             {
-                SetWindowTitle(ps2_frame_counter::windowTitle(g_windowTitle, frames, frameRate.fps()).c_str());
+                const std::string &name = ps2_frame_counter::titleName(); // MKSM: the game's name, when set
+                SetWindowTitle(
+                    ps2_frame_counter::windowTitle(name.empty() ? g_windowTitle : name, frames, frameRate.fps()).c_str());
             }
         }
 #endif

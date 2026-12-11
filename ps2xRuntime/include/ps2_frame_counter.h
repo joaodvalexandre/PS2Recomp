@@ -52,6 +52,14 @@ namespace ps2_frame_counter
         return state().frames.load(std::memory_order_relaxed);
     }
 
+    // MKSM: the name the window title starts with. A game override sets the game's name, before the host loop starts;
+    // left empty, the title starts with the runner's ("PS2-Recomp | <ELF>").
+    inline std::string &titleName()
+    {
+        static std::string name;
+        return name;
+    }
+
     // "<base> | frame 1234 | 50.0 fps"
     inline std::string windowTitle(const std::string &base, uint64_t frames, double fps)
     {

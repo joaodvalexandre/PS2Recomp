@@ -180,6 +180,15 @@ void register_ps2_memory_tests()
             t.Equals(mem.read32(0x00103000u), 0x2468ACE0u, "writes through 0x3010 alias should land in base RDRAM");
         });
 
+        // MKSM: the window title starts with the game's name once an override has set it.
+        tc.Run("the window title starts with the game's name when one is set", [](TestCase &t)
+        {
+            t.IsTrue(ps2_frame_counter::titleName().empty(), "no name is set by default");
+            t.Equals(ps2_frame_counter::windowTitle("Mortal Kombat: Shaolin Monks", 1234u, 20.0),
+                     std::string("Mortal Kombat: Shaolin Monks | frame 1234 | 20.0 fps"),
+                     "the title should show the name, the displayed frames and the frame rate");
+        });
+
         // MKSM: the window title frame counter counts the vertical blanks at which a display buffer register
         // changed, whichever path wrote it (privileged register store, sceGsSwapDBuff handler, GIF packet).
         tc.Run("display buffer flips between vblanks count the displayed frames", [](TestCase &t)
