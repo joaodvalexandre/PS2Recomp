@@ -682,8 +682,14 @@ namespace ps2x::iop::detail
         {
             if (thread.state != IopThreadState::Ready)
                 continue;
+            // MKSM: the IOP has no time slicing: a running thread keeps the CPU until it waits, yields or a thread of
+            // higher priority becomes ready. The end of an emulator time slice is not such a point, so the thread it
+            // cut goes on before the other threads of its priority. Picking the lowest id there let a thread of the
+            // same priority run in the middle of another's work: CRI's sound driver hands back the played part of
+            // both channels' rings in one go, and its other thread then saw only the left one handed back.
             if (next == nullptr || thread.priority < next->priority ||
-                (thread.priority == next->priority && thread.id < next->id))
+                (thread.priority == next->priority &&
+                 (thread.id == m_preemptedThreadId || (next->id != m_preemptedThreadId && thread.id < next->id))))
                 next = &thread;
         }
         if (next == nullptr)
@@ -709,10 +715,15 @@ namespace ps2x::iop::detail
 
     void IopKernel::endTimeslice(IopThread &thread, uint32_t returnSentinel)
     {
+        m_preemptedThreadId = 0; // MKSM
         if (thread.cpu.pc == returnSentinel || thread.cpu.stopped)
             thread.state = IopThreadState::Dormant;
         else if (thread.state == IopThreadState::Running)
+        {
             thread.state = IopThreadState::Ready;
+            if (!thread.cpu.yielded) // MKSM: cut by the slice, not by a yield (RotateThreadReadyQueue)
+                m_preemptedThreadId = thread.id;
+        }
         m_currentThread = nullptr;
         cleanupDeadThreads();
     }

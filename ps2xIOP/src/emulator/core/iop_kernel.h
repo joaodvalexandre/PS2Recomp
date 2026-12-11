@@ -99,5 +99,7 @@ namespace ps2x::iop::detail
         uint32_t m_nextSemaphoreId = 1;
         uint32_t m_nextEventFlagId = 1;
         IopThread *m_currentThread = nullptr;
+        // MKSM: the thread whose time slice ended while it could still run (endTimeslice); it goes on first
+        int m_preemptedThreadId = 0;
     };
 }

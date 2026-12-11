@@ -624,7 +624,10 @@ namespace
     // spins for about 6000 instructions (longer than B's delay and many slices), sets it to 2 and resumes them.
     // B then copies [0x10400] to [0x10404]: 2 when B waited for the end of A's section, as on the IOP (the timer
     // interrupt that ends B's delay is masked), 1 when B ran inside it.
-    void writeCriticalSectionIrx(TestHost &host, uint32_t address)
+    // MKSM: the same with options: without the critical section, and with B at A's priority (B, created first, has
+    // the lower id). On the IOP B then waits until A sleeps: equal priorities do not preempt, and there is no time
+    // slicing.
+    void writeCriticalSectionIrx(TestHost &host, uint32_t address, bool suspendInterrupts = true, uint32_t priorityB = 5u)
     {
         constexpr uint32_t codeOffset = 0x100u;
         constexpr uint32_t loadAddress = 0x00010000u;
@@ -659,11 +662,11 @@ namespace
             0x8FBF001Cu, 0x00001021u, 0x03E00008u, 0x27BD0020u,
         };
         const uint32_t codeA[] = {
-            0x3C040001u, 0x34840408u, jal(suspendIntrStub), 0x00000000u, // CpuSuspendIntr(&state)
+            0x3C040001u, 0x34840408u, suspendInterrupts ? jal(suspendIntrStub) : 0u, 0x00000000u, // CpuSuspendIntr(&state)
             0x3C080001u, 0x24090001u, 0xAD090400u,                         // [0x10400] = 1
             0x240A0800u, 0x254AFFFFu, 0x1540FFFEu, 0x00000000u,            // 2048 turns of a loop
             0x24090002u, 0xAD090400u,                                      // [0x10400] = 2
-            0x3C040001u, 0x8C840408u, jal(resumeIntrStub), 0x00000000u,   // CpuResumeIntr(state)
+            0x3C040001u, 0x8C840408u, suspendInterrupts ? jal(resumeIntrStub) : 0u, 0x00000000u, // CpuResumeIntr(state)
             jump(threadA + 0x44u), 0x00000000u,
         };
         const uint32_t codeB[] = {
@@ -688,7 +691,7 @@ namespace
             0x03E00008u, 0x24000012u, // CpuResumeIntr
             0u, 0u,
         };
-        const uint32_t descriptorB[] = {0u, 0u, threadB, 0x400u, 5u};
+        const uint32_t descriptorB[] = {0u, 0u, threadB, 0x400u, priorityB};
         const uint32_t descriptorA[] = {0u, 0u, threadA, 0x400u, 10u};
 
         std::vector<uint8_t> segment(program.filesz, 0u);
@@ -2033,6 +2036,37 @@ int main()
         if (!expect(marks[0] == 2u, "the thread with interrupts suspended did not finish its section")) return 1;
         if (!expect(marks[1] == 2u,
                     "a higher-priority thread ran while another had interrupts suspended")) return 1;
+    }
+
+    // MKSM: no time slicing between threads of equal priority: B (same priority, lower id) wakes from its delay
+    // while A works. A never waits (it ends in a loop), so B never gets the CPU: [0x10404] stays 0. With time
+    // slicing B ran at the end of a slice and copied A's 1 (or 2).
+    iop.reset();
+    writeCriticalSectionIrx(host, 0x100u, false, 10u);
+    const ModuleLoadResult equalModule = iop.loadModuleBuffer(0x100u);
+    if (!expect(equalModule.handled && equalModule.startResult == 0, "Synthetic equal-priority IRX did not start")) return 1;
+    runIopUntil(iop, iopCycles(iop) + 40000u);
+    {
+        uint32_t marks[2] = {};
+        if (!expect(iop.readMemory(0x00010400u, marks, sizeof(marks)),
+                    "Could not read the equal-priority markers")) return 1;
+        if (marks[0] != 2u || marks[1] != 0u)
+            std::cerr << "equal-priority markers: " << marks[0] << ' ' << marks[1] << '\n';
+        if (!expect(marks[0] == 2u, "the running thread did not finish its work")) return 1;
+        if (!expect(marks[1] == 0u, "a thread of equal priority took the CPU from a running one")) return 1;
+    }
+
+    // MKSM: a higher-priority thread still preempts without a critical section (B at priority 5 sees A's 1)
+    iop.reset();
+    writeCriticalSectionIrx(host, 0x100u, false, 5u);
+    const ModuleLoadResult preemptModule = iop.loadModuleBuffer(0x100u);
+    if (!expect(preemptModule.handled && preemptModule.startResult == 0, "Synthetic preemption IRX did not start")) return 1;
+    runIopUntil(iop, iopCycles(iop) + 40000u);
+    {
+        uint32_t marks[2] = {};
+        if (!expect(iop.readMemory(0x00010400u, marks, sizeof(marks)),
+                    "Could not read the preemption markers")) return 1;
+        if (!expect(marks[1] == 1u, "a higher-priority thread did not preempt a lower one")) return 1;
     }
 
     iop.reset();
