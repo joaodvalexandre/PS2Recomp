@@ -616,7 +616,45 @@ namespace ps2x::iop::detail
             lastRunCyclesExit = totalCycles;
         }
 
-        ModuleLoadResult loadImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize)
+        // MKSM: the (argc, argv) of a module's start function, written into IOP RAM the way the IOP kernel's modload
+        // builds them: argv[0] is the name the module is started under, then one pointer for each NUL-terminated
+        // string of the argument block, then a null pointer. Returns the block (the argv table, followed by the
+        // strings), 0 when it could not be allocated.
+        uint32_t writeStartArguments(std::string_view name, const void *arguments, uint32_t argumentSize, uint32_t &argc)
+        {
+            std::vector<uint8_t> strings(name.begin(), name.end());
+            strings.push_back(0u);
+            std::vector<uint32_t> offsets{0u};
+            if (arguments && argumentSize)
+            {
+                const auto *bytes = static_cast<const uint8_t *>(arguments);
+                for (uint32_t offset = 0u; offset < argumentSize;)
+                {
+                    offsets.push_back(static_cast<uint32_t>(strings.size()) + offset);
+                    while (offset < argumentSize && bytes[offset] != 0u)
+                        ++offset;
+                    ++offset; // the terminator
+                }
+                strings.insert(strings.end(), bytes, bytes + argumentSize);
+            }
+            strings.push_back(0u); // ends a last string the block left open
+            const uint32_t tableSize = static_cast<uint32_t>(offsets.size() + 1u) * 4u;
+            const uint32_t block = allocate(tableSize + static_cast<uint32_t>(strings.size()), 16u);
+            argc = 0u;
+            if (!block)
+                return 0u;
+            std::vector<uint32_t> table;
+            for (const uint32_t offset : offsets)
+                table.push_back(block + tableSize + offset);
+            table.push_back(0u);
+            writeRam(block, table.data(), tableSize);
+            writeRam(block + tableSize, strings.data(), strings.size());
+            argc = static_cast<uint32_t>(offsets.size());
+            return block;
+        }
+
+        ModuleLoadResult loadImage(std::string path, std::span<const uint8_t> image, const void *arguments, uint32_t argumentSize,
+                                   std::string_view startName = {})
         {
             ModuleLoadResult result{true, -1, -1};
             const IopImageLoadResult loaded = IopModuleLoader::load(image, memory, moduleCursor);
@@ -642,17 +680,13 @@ namespace ps2x::iop::detail
             module.entry = loaded.entry;
             module.gp = loaded.gp;
 
-            uint32_t args = 0u;
-            if (arguments && argumentSize)
-            {
-                args = allocate(argumentSize + 1u, 16u);
-                if (args)
-                {
-                    writeRam(args, arguments, argumentSize);
-                    write8(args + argumentSize, 0u);
-                }
-            }
-            const uint32_t startResult = callFunction(module.entry, argumentSize, args, 0u, 0u, module.gp);
+            // MKSM: start(argc, argv), as modload calls it. Upstream passed the byte count of the argument block
+            // and the block itself, so a module that reads its options from argv never saw them (CRI ADX's
+            // "sdinit=0" and "spucore=2": it then reset the sound unit the game had set up).
+            uint32_t argc = 0u;
+            const uint32_t args = writeStartArguments(startName.empty() ? std::string_view(module.path) : startName,
+                                                      arguments, argumentSize, argc);
+            const uint32_t startResult = callFunction(module.entry, argc, args, 0u, 0u, module.gp);
             if (args)
                 freeAllocation(args);
             module.resident = startResult == 0u || startResult == 2u;
@@ -687,7 +721,7 @@ namespace ps2x::iop::detail
                 return {true, -1, -1};
             std::ostringstream tag;
             tag << "buffer@0x" << std::hex << guestAddress;
-            return loadImage(tag.str(), image, arguments, argumentSize);
+            return loadImage(tag.str(), image, arguments, argumentSize, "LBF"); // MKSM: the name loadfile starts a buffer under
         }
 
         bool stopModule(int32_t moduleId, int32_t *result)
