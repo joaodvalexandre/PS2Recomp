@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -213,8 +214,10 @@ inline std::mutex g_rpc_mutex;
 inline std::recursive_mutex g_sif_call_rpc_mutex;
 inline bool g_rpc_initialized = false;
 inline uint32_t g_rpc_next_id = 1;
-inline uint32_t g_rpc_packet_index = 0;
-inline uint32_t g_rpc_server_index = 0;
+// MKSM: atomic, the IOP thread (PS2IopHostAdapter::allocateIopHandle) and the game thread (sceSifBindRpc) both draw
+// from the two pools; a plain ++ could hand the same descriptor to both.
+inline std::atomic<uint32_t> g_rpc_packet_index{0};
+inline std::atomic<uint32_t> g_rpc_server_index{0};
 inline uint32_t g_rpc_active_queue = 0;
 inline std::mutex g_bootmode_mutex;
 inline bool g_bootmode_initialized = false;

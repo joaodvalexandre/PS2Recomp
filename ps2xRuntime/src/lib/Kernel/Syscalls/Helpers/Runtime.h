@@ -88,7 +88,7 @@ static uint32_t rpcAllocPacketAddr(uint8_t *rdram)
     if (kRpcPacketPoolCount == 0)
         return 0;
 
-    uint32_t slot = g_rpc_packet_index++ % kRpcPacketPoolCount;
+    uint32_t slot = g_rpc_packet_index.fetch_add(1u, std::memory_order_relaxed) % kRpcPacketPoolCount;
     uint32_t addr = kRpcPacketPoolBase + (slot * kRpcPacketSize);
     rpcZeroRdram(rdram, addr, kRpcPacketSize);
     return addr;
@@ -99,7 +99,7 @@ static uint32_t rpcAllocServerAddr(uint8_t *rdram)
     if (kRpcServerPoolCount == 0)
         return 0;
 
-    uint32_t slot = g_rpc_server_index++ % kRpcServerPoolCount;
+    uint32_t slot = g_rpc_server_index.fetch_add(1u, std::memory_order_relaxed) % kRpcServerPoolCount;
     uint32_t addr = kRpcServerPoolBase + (slot * kRpcServerStride);
     rpcZeroRdram(rdram, addr, kRpcServerStride);
     return addr;

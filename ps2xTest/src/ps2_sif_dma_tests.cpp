@@ -10,6 +10,9 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <set>
+#include <thread>
 #include <vector>
 
 namespace ps2_stubs
@@ -482,6 +485,30 @@ void register_ps2_sif_dma_tests()
                      "failed sceSifGetOtherData should not modify destination");
             t.Equals(readGuestU32(env.rdram.data(), kRdAddr + 0x10u), 0x11111111u,
                      "failed sceSifGetOtherData should not overwrite rd metadata");
+        });
+        // MKSM: the IOP thread and the game thread both draw RPC descriptors from the same two pools.
+        tc.Run("IOP handles from two threads never share a pool slot", [](TestCase &t)
+        {
+            TestEnv env;
+            PS2IopHostAdapter host(env.runtime);
+            auto scope = host.enterCall(nullptr, env.rdram.data());
+
+            // The server pool holds 512 descriptors: 2 x 256 draws must use each slot exactly once.
+            constexpr size_t kPerThread = 256u;
+            std::vector<uint32_t> first(kPerThread), second(kPerThread);
+            auto draw = [&host](std::vector<uint32_t> &out)
+            {
+                for (uint32_t &handle : out)
+                    handle = host.allocateIopHandle(ps2x::iop::IopHandleKind::RpcServer);
+            };
+            std::thread other(draw, std::ref(second));
+            draw(first);
+            other.join();
+
+            std::set<uint32_t> distinct(first.begin(), first.end());
+            distinct.insert(second.begin(), second.end());
+            t.Equals(distinct.size(), kPerThread * 2u, "every draw should get a pool slot of its own");
+            t.IsTrue(distinct.count(0u) == 0u, "no draw should fail");
         });
     });
 }
