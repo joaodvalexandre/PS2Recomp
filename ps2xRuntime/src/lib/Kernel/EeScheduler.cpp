@@ -424,7 +424,9 @@ void EeScheduler::setupCurrentThread(uint32_t stack, uint32_t stackSize, uint32_
 int EeScheduler::createThread(const EeThreadCreateParams &params)
 {
     assertExecutor();
-    if (params.priority < 1 || params.priority >= kPriorityCount)
+    // MKSM: priorities are 0 to 127 on the EE kernel, and the main thread starts at 0; a game that creates its
+    // workers with the main thread's priority (as ReferThreadStatus reports it) passes 0.
+    if (params.priority < 0 || params.priority >= kPriorityCount)
     {
         return KE_ILLEGAL_PRIORITY;
     }
@@ -702,7 +704,7 @@ int EeScheduler::cancelWakeup(int id)
 int EeScheduler::changePriority(int id, int priority, bool interruptSafe, int &oldPriority)
 {
     assertExecutor();
-    if (priority < 1 || priority >= kPriorityCount)
+    if (priority < 0 || priority >= kPriorityCount) // MKSM: 0 is a valid priority
     {
         return KE_ILLEGAL_PRIORITY;
     }
