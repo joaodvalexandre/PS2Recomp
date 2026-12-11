@@ -561,6 +561,64 @@ namespace
         std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
     }
 
+    // MKSM: a module whose only thread spins forever, to exercise the IOP emulation budget.
+    void writeSpinningThreadIrx(TestHost &host, uint32_t address)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t spinThreadAddress = loadAddress + 0x100u;
+        constexpr uint32_t thbaseTableAddress = loadAddress + 0x180u;
+        constexpr uint32_t createThreadStub = thbaseTableAddress + 20u;
+        constexpr uint32_t startThreadStub = createThreadStub + 8u;
+        constexpr uint32_t threadDescriptor = loadAddress + 0x300u;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x500u; program.memsz = 0x500u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const auto jump = [](uint32_t target) { return 0x08000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const uint32_t entry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,
+            0x3C040001u, 0x34840300u, jal(createThreadStub), 0x00000000u,
+            0x00402021u, 0x00002821u, jal(startThreadStub), 0x00000000u, // StartThread(v0, 0)
+            0x8FBF001Cu, 0x00001021u, 0x27BD0020u, 0x03E00008u, 0x00000000u,
+        };
+        const uint32_t spinThread[] = {
+            jump(spinThreadAddress), 0x00000000u,
+        };
+        const uint32_t thbaseImports[] = {
+            0x41E00000u, 0u, 0x00000101u,
+            0x61626874u, 0x00006573u, // "thbase"
+            0x03E00008u, 0x24000004u, // CreateThread
+            0x03E00008u, 0x24000006u, // StartThread
+            0u, 0u,
+        };
+        const uint32_t descriptor[] = {0u, 0u, spinThreadAddress, 0x400u, 10u};
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        const auto put = [&](uint32_t offset, const void *data, size_t size)
+        {
+            std::memcpy(segment.data() + offset, data, size);
+        };
+        put(0u, entry, sizeof(entry));
+        put(0x100u, spinThread, sizeof(spinThread));
+        put(0x180u, thbaseImports, sizeof(thbaseImports));
+        put(0x300u, descriptor, sizeof(descriptor));
+
+        std::memset(host.guest.data() + address, 0, codeOffset + program.filesz);
+        std::memcpy(host.guest.data() + address, &header, sizeof(header));
+        std::memcpy(host.guest.data() + address + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+    }
+
     void writeSifDmaIrx(TestHost &host, uint32_t address)
     {
         constexpr uint32_t codeOffset = 0x100u;
@@ -1050,6 +1108,23 @@ int main()
                 "Could not read the IOP scheduling marker")) return 1;
     if (!expect(lowPriorityMarker == 1u,
                 "WaitVblankEnd returned immediately and starved a lower-priority IOP thread")) return 1;
+
+    // MKSM: a busy IOP must not stall the EE executor; a large cycle request is served within a host time budget.
+    iop.reset();
+    writeSpinningThreadIrx(host, 0x100u);
+    const ModuleLoadResult spinningModule = iop.loadModuleBuffer(0x100u);
+    if (!expect(spinningModule.handled && spinningModule.startResult == 0,
+                "Synthetic spinning-thread IRX did not start")) return 1;
+    {
+        const uint64_t cyclesBefore = iop.debugSnapshot().emulatorCycles;
+        const auto start = std::chrono::steady_clock::now();
+        iop.runEeCycles(8ull * 36864ull * 500ull); // half a second of IOP time requested at once
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (!expect(elapsed < std::chrono::milliseconds(250),
+                    "a spinning IOP thread stalled the caller for the whole requested time")) return 1;
+        if (!expect(iop.debugSnapshot().emulatorCycles - cyclesBefore < 36864ull * 500ull,
+                    "the IOP budget should leave part of a large request unrun")) return 1;
+    }
 
     iop.reset();
     host.logs.clear();
