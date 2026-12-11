@@ -195,6 +195,23 @@ namespace
     constexpr uint32_t kMpegNoDuplicateProducerPc = 0x00125050u;
     constexpr uint32_t kMpegNoDuplicateHandle = 0x00124000u;
     constexpr uint32_t kMpegNoDuplicateImage = 0x00131000u;
+    // MKSM: the no-data callback pull (CRI Sofdec feeds libmpeg through DMA channel 4).
+    constexpr uint32_t kMpegPullMainPc = 0x00125060u;
+    constexpr uint32_t kMpegPullResumePc = 0x00125070u;
+    constexpr uint32_t kMpegPullNodataPc = 0x00125080u;
+    constexpr uint32_t kMpegPullHandle = 0x00126000u;
+    constexpr uint32_t kMpegPullImage = 0x00132000u;
+    constexpr uint32_t kMpegPullUserData = 0x0105C6C0u;
+    constexpr uint32_t kMpegPullTags = 0x00127000u;
+    constexpr uint32_t kMpegPullData = 0x00128000u;
+    std::atomic<uint32_t> gMpegPullCalls{0u};
+    std::atomic<uint32_t> gMpegPullCbMpeg{0u};
+    std::atomic<uint32_t> gMpegPullCbType{0u};
+    std::atomic<uint32_t> gMpegPullCbData{0u};
+    std::atomic<uint32_t> gMpegPullStage{0u};
+    std::atomic<uint32_t> gMpegPullMadrSeen{0u};
+    std::atomic<uint32_t> gMpegPullTadrSeen{0u};
+    std::atomic<uint32_t> gMpegPullChcrSeen{0u};
     constexpr uint32_t kIpuInitMainPc = 0x00125100u;
     constexpr uint32_t kIpuInitResumePc = 0x00125104u;
     constexpr uint32_t kIpuSetD4Pc = 0x00126428u;
@@ -263,6 +280,62 @@ namespace
         ps2_stubs::sceMpegGetPicture(rdram, ctx, runtime);
 
         gMpegNoDuplicateStage.store(4u, std::memory_order_release);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void writeDmaTag(uint8_t *rdram, uint32_t at, uint32_t id, uint32_t qwc, uint32_t addr)
+    {
+        const uint32_t lo = (id << 28) | qwc;
+        std::memcpy(rdram + at, &lo, 4u);
+        std::memcpy(rdram + at + 4u, &addr, 4u);
+    }
+
+    // The game's no-data callback: the first call starts channel 4 on a REF + REFE chain of three sectors' worth of
+    // data; the second records what the stub left in the channel, starts one more REFE and ends the stream.
+    void testMpegPullNodata(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t call = gMpegPullCalls.fetch_add(1u, std::memory_order_acq_rel);
+        gMpegPullCbMpeg.store(::getRegU32(ctx, 4), std::memory_order_release);
+        gMpegPullCbData.store(::getRegU32(ctx, 6), std::memory_order_release);
+        uint32_t cbType = 0u;
+        std::memcpy(&cbType, rdram + (::getRegU32(ctx, 5) & PS2_RAM_MASK), 4u);
+        gMpegPullCbType.store(cbType, std::memory_order_release);
+        PS2Memory &memory = runtime->memory();
+        if (call == 0u)
+        {
+            writeDmaTag(rdram, kMpegPullTags + 0x00u, 3u, 0x80u, kMpegPullData);          // REF, 2048 bytes
+            writeDmaTag(rdram, kMpegPullTags + 0x10u, 0u, 0x100u, kMpegPullData + 0x800u); // REFE, 4096 bytes
+            memory.writeIORegister(0x1000B420u, 0u);
+            memory.writeIORegister(0x1000B430u, kMpegPullTags);
+            memory.writeIORegister(0x1000B400u, 0x104u); // chain mode, STR
+        }
+        else
+        {
+            gMpegPullMadrSeen.store(memory.readIORegister(0x1000B410u), std::memory_order_release);
+            gMpegPullTadrSeen.store(memory.readIORegister(0x1000B430u), std::memory_order_release);
+            gMpegPullChcrSeen.store(memory.readIORegister(0x1000B400u), std::memory_order_release);
+            writeDmaTag(rdram, kMpegPullTags + 0x20u, 0u, 0x10u, kMpegPullData + 0x1800u);
+            memory.writeIORegister(0x1000B400u, 0x104u);
+            ps2_stubs::notifyMpegCdStreamEof(runtime);
+        }
+        setRegU32(*ctx, 2, 1u);
+        ctx->pc = 0u;
+    }
+
+    void testMpegPullMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gMpegPullStage.store(1u, std::memory_order_release);
+        setRegU32(*ctx, 4, kMpegPullHandle);
+        setRegU32(*ctx, 5, kMpegPullImage);
+        setRegU32(*ctx, 6, 1u);
+        ctx->pc = kMpegPullResumePc;
+        ps2_stubs::sceMpegGetPicture(rdram, ctx, runtime);
+    }
+
+    void testMpegPullResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        gMpegPullStage.store(2u, std::memory_order_release);
         ctx->pc = 0u;
         runtime->requestStop();
     }
@@ -809,6 +882,46 @@ void register_ps2_runtime_expansion_tests()
                      "EOF should resume the blocked GetPicture continuation");
             t.Equals(Ps2FastRead32(rdram.data(), kMpegNoDuplicateHandle + 0x08u), 1u,
                      "only the injected decoder frame should be counted as served");
+        });
+
+        tc.Run("sceMpegGetPicture pulls the bitstream through the no-data callback and DMA channel 4", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+            ps2_stubs::notifyMpegCdStreamStart();
+            runtime.registerFunction(kMpegPullMainPc, testMpegPullMain);
+            runtime.registerFunction(kMpegPullResumePc, testMpegPullResume);
+            runtime.registerFunction(kMpegPullNodataPc, testMpegPullNodata);
+            gMpegPullCalls.store(0u, std::memory_order_release);
+            gMpegPullStage.store(0u, std::memory_order_release);
+
+            R5900Context addCtx{};
+            setRegU32(addCtx, 4, kMpegPullHandle);
+            setRegU32(addCtx, 5, 1u); // sceMpegCbNodata
+            setRegU32(addCtx, 6, kMpegPullNodataPc);
+            setRegU32(addCtx, 7, kMpegPullUserData);
+            ps2_stubs::sceMpegAddCallback(rdram.data(), &addCtx, &runtime);
+
+            R5900Context mainContext{};
+            mainContext.pc = kMpegPullMainPc;
+            EeScheduler &ee = runtime.eeScheduler();
+            ee.reset(rdram.data(), mainContext);
+            ee.run();
+
+            t.Equals(gMpegPullStage.load(std::memory_order_acquire), 2u, "GetPicture returns once the stream ended");
+            t.Equals(gMpegPullCalls.load(std::memory_order_acquire), 2u, "the no-data callback ran once per transfer");
+            t.Equals(gMpegPullCbMpeg.load(std::memory_order_acquire), kMpegPullHandle, "the callback gets the mpeg");
+            t.Equals(gMpegPullCbType.load(std::memory_order_acquire), 1u, "the callback data says sceMpegCbNodata");
+            t.Equals(gMpegPullCbData.load(std::memory_order_acquire), kMpegPullUserData, "the callback gets its data");
+            t.Equals(gMpegPullMadrSeen.load(std::memory_order_acquire), kMpegPullData + 0x1800u,
+                     "MADR ends after the data of the REFE tag");
+            t.Equals(gMpegPullTadrSeen.load(std::memory_order_acquire), kMpegPullTags + 0x20u,
+                     "TADR ends after the REFE tag");
+            t.Equals(gMpegPullChcrSeen.load(std::memory_order_acquire) & 0x100u, 0u, "the transfer is complete");
+            t.Equals(gMpegPullChcrSeen.load(std::memory_order_acquire) >> 28, 0u, "CHCR keeps the REFE tag's id");
+            t.Equals(runtime.memory().readIORegister(0x1000B410u), kMpegPullData + 0x1900u,
+                     "the second transfer was read as well");
         });
 
         tc.Run("sceSdRemote isolates voice transfers from block streaming state", [](TestCase &t)

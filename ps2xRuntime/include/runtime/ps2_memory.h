@@ -309,6 +309,13 @@ public:
     // Hardware register interface
     bool writeIORegister(uint32_t address, uint32_t value);
     uint32_t readIORegister(uint32_t address);
+    // MKSM: a register's stored value, without readIORegister's side effects (a read of a DMA channel's CHCR ends
+    // its transfer).
+    uint32_t peekIORegister(uint32_t address) const
+    {
+        const auto it = m_ioRegisters.find(address);
+        return it == m_ioRegisters.end() ? 0u : it->second;
+    }
 
     // EE timers advance from the scheduler's emulated EE-cycle clock. The
     // returned mask uses bits 0..3 for newly raised TIM0..TIM3 interrupts.

@@ -1652,6 +1652,194 @@ namespace ps2_stubs
             dispatchStreamCallbacks(rdram, ctx, runtime, events);
         }
 
+        // MKSM: libmpeg pulls its bitstream. When the IPU has nothing left to decode it calls the sceMpegCbNodata
+        // callback, which starts DMA channel 4 (to the IPU) on the next part of the stream (CRI Sofdec: a chain of REF
+        // tags, one per 2048-byte sector of its ring). The IPU is not emulated, so the stub reads that transfer into
+        // the decoder itself and leaves the channel as the DMAC leaves it at the end of the chain (STR clear, QWC 0,
+        // MADR after the data, TADR after the last tag): that is where the game reads how much was consumed.
+        constexpr uint32_t kMpegCbNodata = 1u;
+        constexpr uint32_t kIpuToChcr = 0x1000B400u;
+        constexpr uint32_t kIpuToMadr = 0x1000B410u;
+        constexpr uint32_t kIpuToQwc = 0x1000B420u;
+        constexpr uint32_t kIpuToTadr = 0x1000B430u;
+        constexpr uint32_t kDmaChcrStr = 0x100u;
+        constexpr uint32_t kDmaChcrTie = 0x80u;
+
+        bool findNodataCallbackUnlocked(uint32_t mpegAddr, MpegRegisteredCallback &out)
+        {
+            const auto it = g_mpeg_stub_state.callbacksByMpeg.find(mpegAddr);
+            if (it == g_mpeg_stub_state.callbacksByMpeg.end())
+            {
+                return false;
+            }
+            for (const MpegRegisteredCallback &callback : it->second)
+            {
+                if (!callback.stream && callback.type == kMpegCbNodata && callback.func != 0u)
+                {
+                    out = callback;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void feedGuestRange(uint8_t *rdram, MpegPlaybackState &playback, uint32_t addr, uint32_t byteCount)
+        {
+            uint32_t done = 0u;
+            while (done < byteCount)
+            {
+                const uint32_t cur = addr + done;
+                const uint32_t offset = cur & PS2_RAM_MASK;
+                const uint32_t chunk = std::min<uint32_t>(byteCount - done, PS2_RAM_SIZE - offset);
+                const uint8_t *src = getConstMemPtr(rdram, cur);
+                if (!src || chunk == 0u)
+                {
+                    return;
+                }
+                feedElementaryStream(playback, src, chunk);
+                done += chunk;
+            }
+        }
+
+        // Reads a started channel 4 transfer (normal or chain mode) into the decoder and completes it. Returns the
+        // bytes read; 0 when the channel was not started.
+        size_t drainIpuInputDmaUnlocked(uint8_t *rdram, PS2Runtime *runtime, MpegPlaybackState &playback)
+        {
+            PS2Memory &memory = runtime->memory();
+            uint32_t chcr = memory.peekIORegister(kIpuToChcr);
+            if ((chcr & kDmaChcrStr) == 0u)
+            {
+                return 0u;
+            }
+            uint32_t madr = memory.peekIORegister(kIpuToMadr);
+            uint32_t qwc = memory.peekIORegister(kIpuToQwc) & 0xFFFFu;
+            uint32_t tadr = memory.peekIORegister(kIpuToTadr);
+            size_t total = 0u;
+            const bool chain = ((chcr >> 2) & 3u) == 1u;
+            // A transfer restarted with data left ends after it when the last tag read was REFE or END.
+            const uint32_t lastTagId = (chcr >> 28) & 7u;
+            bool end = !chain || (qwc != 0u && (lastTagId == 0u || lastTagId == 7u));
+            if (qwc != 0u)
+            {
+                feedGuestRange(rdram, playback, madr, qwc * 16u);
+                total += static_cast<size_t>(qwc) * 16u;
+                madr += qwc * 16u;
+                qwc = 0u;
+            }
+            for (uint32_t tags = 0u; !end && tags < (1u << 20); ++tags)
+            {
+                const uint8_t *tagPtr = getConstMemPtr(rdram, tadr);
+                if (!tagPtr)
+                {
+                    break;
+                }
+                uint32_t tagLo = 0u;
+                uint32_t tagHi = 0u;
+                std::memcpy(&tagLo, tagPtr, 4u);
+                std::memcpy(&tagHi, tagPtr + 4u, 4u);
+                const uint32_t id = (tagLo >> 28) & 7u;
+                const uint32_t tagQwc = tagLo & 0xFFFFu;
+                const uint32_t addr = tagHi & 0x7FFFFFF0u;
+                chcr = (chcr & 0xFFFFu) | (tagLo & 0xFFFF0000u);
+                switch (id)
+                {
+                case 0u: // REFE
+                case 3u: // REF
+                case 4u: // REFS
+                    madr = addr;
+                    tadr += 16u;
+                    end = id == 0u;
+                    break;
+                case 1u: // CNT
+                    madr = tadr + 16u;
+                    tadr = madr + tagQwc * 16u;
+                    break;
+                case 2u: // NEXT
+                    madr = tadr + 16u;
+                    tadr = addr;
+                    break;
+                case 7u: // END
+                    madr = tadr + 16u;
+                    end = true;
+                    break;
+                default: // CALL and RET are not used for the IPU input
+                    end = true;
+                    continue;
+                }
+                feedGuestRange(rdram, playback, madr, tagQwc * 16u);
+                total += static_cast<size_t>(tagQwc) * 16u;
+                madr += tagQwc * 16u;
+                if ((tagLo & 0x80000000u) != 0u && (chcr & kDmaChcrTie) != 0u)
+                {
+                    end = true;
+                }
+            }
+            memory.writeIORegister(kIpuToMadr, madr);
+            memory.writeIORegister(kIpuToQwc, qwc);
+            memory.writeIORegister(kIpuToTadr, tadr);
+            memory.writeIORegister(kIpuToChcr, chcr & ~kDmaChcrStr);
+            return total;
+        }
+
+        // Calls the game's sceMpegCbNodata callback on the current thread, reads the transfer it started and runs
+        // sceMpegGetPicture again; with no data yet it retries on the next vertical blank. Does not return.
+        [[noreturn]] void pullBitstreamThroughNodataCallback(uint8_t *rdram,
+                                                             R5900Context *ctx,
+                                                             PS2Runtime *runtime,
+                                                             uint32_t mpegAddr,
+                                                             const MpegRegisteredCallback &callback)
+        {
+            EeScheduler &scheduler = runtime->eeScheduler();
+            const uint32_t cbDataAddr = runtime->guestMalloc(kMpegCallbackDataSize, 16u);
+            if (uint8_t *data = cbDataAddr != 0u ? getMemPtr(rdram, cbDataAddr) : nullptr)
+            {
+                std::memset(data, 0, kMpegCallbackDataSize);
+                *reinterpret_cast<uint32_t *>(data) = kMpegCbNodata;
+            }
+            GuestInvocation invocation{};
+            invocation.kind = GuestInvocationKind::HleCall;
+            invocation.context = *ctx;
+            invocation.context.pc = callback.func;
+            SET_GPR_U32(&invocation.context, 4, mpegAddr);
+            SET_GPR_U32(&invocation.context, 5, cbDataAddr);
+            SET_GPR_U32(&invocation.context, 6, callback.data);
+            SET_GPR_U32(&invocation.context, 29, 0u);
+            SET_GPR_U32(&invocation.context, 31, 0u);
+            invocation.onComplete = [rdram, runtime, mpegAddr, cbDataAddr](const R5900Context &, R5900Context &parent)
+            {
+                if (cbDataAddr != 0u)
+                {
+                    runtime->guestFree(cbDataAddr);
+                }
+                size_t fed = 0u;
+                {
+                    std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
+                    MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+                    fed = drainIpuInputDmaUnlocked(rdram, runtime, playback);
+                    if (fed != 0u)
+                    {
+                        playback.sawInput = true;
+                    }
+                }
+                if (fed == 0u)
+                {
+                    runtime->eeScheduler().waitVSync(
+                        runtime->eeScheduler().currentVSyncTick(),
+                        -1,
+                        [rdram, runtime](R5900Context &resumeContext)
+                        {
+                            if (static_cast<int32_t>(getRegU32(&resumeContext, 2)) < 0)
+                            {
+                                return;
+                            }
+                            sceMpegGetPicture(rdram, &resumeContext, runtime);
+                        });
+                }
+                sceMpegGetPicture(rdram, &parent, runtime);
+            };
+            scheduler.invokeCurrent(std::move(invocation));
+        }
+
         void writeBlankMpegFrame(uint8_t *rdram, uint32_t destAddr, uint32_t width, uint32_t height)
         {
             if (!rdram || destAddr == 0u)
@@ -2307,7 +2495,13 @@ namespace ps2_stubs
                     });
                     ++g_mpeg_stub_state.getPictureWaitTraceCount;
                 }
+                MpegRegisteredCallback nodata;
+                const bool pull = findNodataCallbackUnlocked(mpegAddr, nodata) && runtime->hasFunction(nodata.func);
                 lock.unlock();
+                if (pull)
+                {
+                    pullBitstreamThroughNodataCallback(rdram, ctx, runtime, mpegAddr, nodata); // MKSM
+                }
                 runtime->eeScheduler().waitExternal(
                     EeWaitReason::Mpeg,
                     kMpegPictureWaitType,
