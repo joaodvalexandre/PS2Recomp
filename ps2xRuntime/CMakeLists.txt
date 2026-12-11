@@ -83,6 +83,26 @@ else()
     )
     FetchContent_MakeAvailable(raylib)
 
+    # MKSM: on a surround device (a 7.1 headset) the game's stereo stays in the front left and right speakers, as
+    # other games' does: miniaudio's simple channel mixing. Its default spreads the two channels over every speaker
+    # (the centre gets left plus right), which a headset's virtual surround then processes again. raylib 5.5 has no
+    # setting for it, so one line is added to its device configuration here (once; the source is fetched by
+    # FetchContent). PS2X_AUDIO_UPMIX=1 keeps miniaudio's spreading at run time.
+    set(PS2X_RAUDIO_FILE "${raylib_SOURCE_DIR}/src/raudio.c")
+    file(READ "${PS2X_RAUDIO_FILE}" PS2X_RAUDIO_TEXT)
+    if(NOT PS2X_RAUDIO_TEXT MATCHES "MKSM: stereo stays in front")
+        set(PS2X_RAUDIO_ANCHOR "    config.sampleRate = AUDIO_DEVICE_SAMPLE_RATE;")
+        string(FIND "${PS2X_RAUDIO_TEXT}" "${PS2X_RAUDIO_ANCHOR}" PS2X_RAUDIO_AT)
+        if(PS2X_RAUDIO_AT EQUAL -1)
+            message(FATAL_ERROR "raudio.c: the device configuration line was not found, the stereo output cannot be set")
+        endif()
+        string(REPLACE "${PS2X_RAUDIO_ANCHOR}"
+            "${PS2X_RAUDIO_ANCHOR}\n    if (getenv(\"PS2X_AUDIO_UPMIX\") == NULL || getenv(\"PS2X_AUDIO_UPMIX\")[0] != '1') config.playback.channelMixMode = ma_channel_mix_mode_simple; // MKSM: stereo stays in front"
+            PS2X_RAUDIO_TEXT "${PS2X_RAUDIO_TEXT}")
+        file(WRITE "${PS2X_RAUDIO_FILE}" "${PS2X_RAUDIO_TEXT}")
+        message(STATUS "raylib: stereo output kept in the front speakers (raudio.c)")
+    endif()
+
     if(PS2X_ENABLE_DEBUG_UI AND NOT PS2X_IS_ANDROID)
         FetchContent_Declare(
             imgui
