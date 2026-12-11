@@ -1409,7 +1409,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    const int kMaxChainTags = 4096;
+                    // MKSM: a guard against a chain that loops, not a limit of the hardware (which has none). At
+                    // 4096 a cutscene's VIF1 chain (Evil Monastery Map 5) was cut in the middle of a GIF image
+                    // upload; the GS then read the rest of the frame as tags and drew garbage until it hung.
+                    const int kMaxChainTags = 1 << 20;
                     // MKSM: start from the buffer of an earlier chain; a new vector for every chain allocated
                     // and freed megabytes a frame (fresh pages from the system, copies on every growth)
                     std::vector<uint8_t> chainBuf;
@@ -1474,6 +1477,18 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     int tagsProcessed = 0;
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
 
+                    struct ChainLimitWarning // MKSM: says so when the guard ends a chain
+                    {
+                        const int &tags;
+                        uint32_t channel;
+                        ~ChainLimitWarning()
+                        {
+                            static std::atomic<bool> warned{false};
+                            if (tags >= kMaxChainTags && !warned.exchange(true))
+                                std::cerr << "[dma] chain on channel 0x" << std::hex << channel << std::dec
+                                          << " stopped after " << tags << " tags (a loop?)" << std::endl;
+                        }
+                    } chainLimitWarning{tagsProcessed, channelBase};
                     while (tagsProcessed < kMaxChainTags)
                     {
                         const uint32_t currentTagAddr = tagAddr;

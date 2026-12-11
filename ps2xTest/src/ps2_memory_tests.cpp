@@ -1354,6 +1354,44 @@ void register_ps2_memory_tests()
             }
         });
 
+        tc.Run("a DMA chain of more than 4096 tags is transferred whole", [](TestCase &t)
+        {
+            // MKSM: the chain walker stopped after 4096 tags and dropped the rest of a cutscene's frame (patch 0069)
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            constexpr uint32_t kTags = 5000u;
+            constexpr uint32_t kBase = 0x10000u;
+            uint8_t *rdram = mem.getRDRAM();
+            for (uint32_t i = 0; i < kTags; ++i)
+            {
+                const uint64_t tag = makeDmaTag(1u, i + 1u == kTags ? 7u : 1u, 0u, false); // CNT ... CNT, END
+                uint8_t *at = rdram + kBase + i * 32u;
+                std::memset(at, 0, 32u);
+                std::memcpy(at, &tag, sizeof(tag));
+                std::memcpy(at + 16u, &i, sizeof(i));
+            }
+
+            std::vector<uint8_t> captured;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                captured.insert(captured.end(), data, data + sizeBytes);
+            });
+
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x30u, kBase), "write TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kGifCh + 0x00u, 0x104u), "write CHCR STR|CHAIN should succeed");
+            mem.processPendingTransfers();
+
+            t.Equals(captured.size(), static_cast<size_t>(kTags) * 16u, "every tag's qword should arrive");
+            if (captured.size() == static_cast<size_t>(kTags) * 16u)
+            {
+                uint32_t last = 0;
+                std::memcpy(&last, captured.data() + (kTags - 1u) * 16u, sizeof(last));
+                t.Equals(last, kTags - 1u, "the last qword should be the last tag's");
+            }
+        });
+
         tc.Run("GIF DMA chain can source tags and payload from 0xF000 scratchpad alias", [](TestCase &t)
         {
             PS2Memory mem;
