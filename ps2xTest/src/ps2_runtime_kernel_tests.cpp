@@ -779,6 +779,32 @@ void register_ps2_runtime_kernel_tests()
                      "the resumed waiter should re-enter its priority queue once");
         });
 
+        // MKSM: PS2X_TRACE_EE_TRANSFERS counters: every EeDispatcherTransfer is counted by the reason it was thrown
+        tc.Run("EE dispatcher transfers are counted by kind", [](TestCase &t)
+        {
+            TestEnv env;
+            EeScheduler &ee = env.runtime.eeScheduler();
+            ee.reset(env.rdram.data(), env.ctx);
+            ee.bindMainContextForSyscall(env.ctx, env.rdram.data());
+            const uint64_t blockBefore = ee.transferStats().thrown[static_cast<size_t>(EeTransferKind::Block)];
+            const uint64_t invokeBefore = ee.transferStats().thrown[static_cast<size_t>(EeTransferKind::Invoke)];
+
+            bool caught = false;
+            try
+            {
+                ee.sleepCurrent();
+            }
+            catch (const EeDispatcherTransfer &)
+            {
+                caught = true;
+            }
+            t.IsTrue(caught, "SleepThread still leaves through EeDispatcherTransfer");
+            t.Equals(ee.transferStats().thrown[static_cast<size_t>(EeTransferKind::Block)], blockBefore + 1u,
+                     "a wait counts as a Block transfer");
+            t.Equals(ee.transferStats().thrown[static_cast<size_t>(EeTransferKind::Invoke)], invokeBefore,
+                     "a wait does not count as an Invoke transfer");
+        });
+
         tc.Run("semaphore signal, delete, and release complete blocked contexts with exact results", [](TestCase &t)
         {
             const auto blockMain = [](TestEnv &env, int &semaId)

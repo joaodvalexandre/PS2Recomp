@@ -8,6 +8,8 @@
 #include <cassert>
 #include <cstring>
 #include <limits>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 // MKSM: the invocations that stand for interrupts (INTC and DMAC handlers, alarms, the GS and SIF interrupts and
@@ -226,6 +228,7 @@ void EeScheduler::run()
             }
             catch (const EeDispatcherTransfer &)
             {
+                noteTransferCaught();
             }
             if (m_currentThreadId == 0)
             {
@@ -260,6 +263,7 @@ void EeScheduler::run()
                     }
                     catch (const EeDispatcherTransfer &)
                     {
+                        noteTransferCaught();
                     }
                 }
                 continue;
@@ -329,6 +333,7 @@ void EeScheduler::run()
         }
         catch (const EeDispatcherTransfer &)
         {
+            noteTransferCaught();
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
         }
@@ -589,7 +594,7 @@ int EeScheduler::startThread(int id, uint32_t arg, const R5900Context &caller, b
         m_runtime.guestFree(ownedStack);
     }
     publishSnapshot();
-    throw EeDispatcherTransfer{};
+    throwTransfer(EeTransferKind::Exit);
 }
 
 int EeScheduler::terminateThread(int id, uint32_t &ownedStack, bool interruptSafe)
@@ -878,7 +883,7 @@ void EeScheduler::transferIfRequested(bool interruptSafe)
     m_rescheduleRequested = false;
     m_timeSliceExpired = false;
     publishSnapshot();
-    throw EeDispatcherTransfer{};
+    throwTransfer(EeTransferKind::Reschedule);
 }
 
 int EeScheduler::createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option)
@@ -1181,7 +1186,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
     invocation.sequence = ++m_invocationSequence;
     owner->invocations.push_back(std::move(invocation));
     publishSnapshot();
-    throw EeDispatcherTransfer{};
+    throwTransfer(EeTransferKind::Invoke);
 }
 
 [[noreturn]] void EeScheduler::invokeCurrentSequence(std::vector<GuestInvocation> invocations)
@@ -1200,7 +1205,7 @@ void EeScheduler::queueInvocation(GuestInvocation invocation)
         owner->invocations.push_back(std::move(*it));
     }
     publishSnapshot();
-    throw EeDispatcherTransfer{};
+    throwTransfer(EeTransferKind::Invoke);
 }
 
 bool EeScheduler::hasInvocation(GuestInvocationKind kind, uint64_t tag) const
@@ -1743,6 +1748,70 @@ void EeScheduler::removeFromWaitObject(GuestThread &item)
     item.wait = {};
 }
 
+// MKSM: an EeDispatcherTransfer exception is how a blocking syscall leaves the guest call chain for the dispatcher.
+// On MSVC x64 every throw walks the unwind tables of each recompiled guest function between the syscall and
+// EeScheduler::run (two passes), and the catch returns through _NLG_Return2. PS2X_TRACE_EE_TRANSFERS=1 logs, once a
+// second, how many were thrown by kind and the mean host time from throw to catch ("[ee-transfer]").
+static bool traceEeTransfers() noexcept
+{
+    static const bool enabled = []
+    {
+        const char *value = std::getenv("PS2X_TRACE_EE_TRANSFERS");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
+void EeScheduler::throwTransfer(EeTransferKind kind)
+{
+    ++m_transferStats.thrown[static_cast<size_t>(kind)];
+    if (traceEeTransfers())
+    {
+        m_transferThrowTime = std::chrono::steady_clock::now();
+    }
+    throw EeDispatcherTransfer{};
+}
+
+void EeScheduler::noteTransferCaught()
+{
+    ++m_transferStats.caught;
+    if (!traceEeTransfers())
+    {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (m_transferThrowTime.time_since_epoch().count() != 0)
+    {
+        m_transferStats.unwindNs += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_transferThrowTime).count());
+    }
+    if (m_transferLogTime.time_since_epoch().count() == 0)
+    {
+        m_transferLogTime = now;
+        return;
+    }
+    if (now - m_transferLogTime < std::chrono::seconds(1))
+    {
+        return;
+    }
+    const EeTransferStats &a = m_transferStats;
+    const EeTransferStats &b = m_transferStatsAtLog;
+    const uint64_t caught = a.caught - b.caught;
+    const double seconds = std::chrono::duration<double>(now - m_transferLogTime).count();
+    std::fprintf(stderr,
+                 "[ee-transfer] %.2fs: block=%llu reschedule=%llu invoke=%llu exit=%llu caught=%llu mean_unwind_us=%.2f total_unwind_ms=%.2f\n",
+                 seconds,
+                 static_cast<unsigned long long>(a.thrown[0] - b.thrown[0]),
+                 static_cast<unsigned long long>(a.thrown[1] - b.thrown[1]),
+                 static_cast<unsigned long long>(a.thrown[2] - b.thrown[2]),
+                 static_cast<unsigned long long>(a.thrown[3] - b.thrown[3]),
+                 static_cast<unsigned long long>(caught),
+                 caught != 0u ? static_cast<double>(a.unwindNs - b.unwindNs) / 1000.0 / static_cast<double>(caught) : 0.0,
+                 static_cast<double>(a.unwindNs - b.unwindNs) / 1.0e6);
+    m_transferStatsAtLog = a;
+    m_transferLogTime = now;
+}
+
 void EeScheduler::blockCurrent(EeWaitState wait)
 {
     GuestThread *self = currentThread();
@@ -1751,7 +1820,7 @@ void EeScheduler::blockCurrent(EeWaitState wait)
     self->status = self->suspendCount == 0 ? EeThreadStatus::Waiting : EeThreadStatus::WaitingSuspended;
     m_currentThreadId = 0;
     publishSnapshot();
-    throw EeDispatcherTransfer{};
+    throwTransfer(EeTransferKind::Block);
 }
 
 void EeScheduler::makeReady(GuestThread &item, int result, bool interruptSafe)

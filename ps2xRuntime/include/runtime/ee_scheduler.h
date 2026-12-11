@@ -22,6 +22,23 @@ struct EeDispatcherTransfer final
 {
 };
 
+// MKSM: why the EE dispatcher was left by an EeDispatcherTransfer exception (diagnostics, PS2X_TRACE_EE_TRANSFERS)
+enum class EeTransferKind : uint8_t
+{
+    Block,      // blockCurrent: a wait (WaitSema, SleepThread, WaitEventFlag, vsync, delay)
+    Reschedule, // transferIfRequested: a syscall that made a higher priority thread ready
+    Invoke,     // invokeCurrent / invokeCurrentSequence: a guest callback or syscall override
+    Exit,       // exitCurrent: ExitThread / ExitDeleteThread
+    Count
+};
+
+struct EeTransferStats
+{
+    uint64_t thrown[static_cast<size_t>(EeTransferKind::Count)] = {};
+    uint64_t caught = 0u;
+    uint64_t unwindNs = 0u; // host time from the throw to the catch (only measured while tracing)
+};
+
 enum class EeThreadStatus : uint8_t
 {
     Running,
@@ -306,6 +323,7 @@ public:
     int rotateReadyQueue(int priority, bool interruptSafe);
     int releaseWait(int id, bool interruptSafe);
     void transferIfRequested(bool interruptSafe);
+    [[nodiscard]] const EeTransferStats &transferStats() const noexcept { return m_transferStats; }
 
     int createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option);
     int deleteSemaphore(int id, bool interruptSafe);
@@ -386,6 +404,8 @@ private:
     void makeDormant(GuestThread &thread);
     void removeFromWaitObject(GuestThread &thread);
     [[noreturn]] void blockCurrent(EeWaitState wait);
+    [[noreturn]] void throwTransfer(EeTransferKind kind); // MKSM: counts, then throws EeDispatcherTransfer
+    void noteTransferCaught();                            // MKSM: the matching catch in run()
     void makeReady(GuestThread &thread, int result, bool interruptSafe);
     void requestPreemptionIfHigher(const GuestThread &readyThread, bool interruptSafe);
     void applyPendingPreemption();
@@ -457,6 +477,10 @@ private:
     std::unordered_map<uint64_t, uint32_t> m_invocationStackTops;
     std::atomic<uint64_t> m_nextDeadlineCycle{0};
     std::atomic<int64_t> m_nextDeadlineHostNs{0}; // MKSM: host time of the next deadline (steady clock, ns)
+    EeTransferStats m_transferStats{};            // MKSM: executor thread only
+    std::chrono::steady_clock::time_point m_transferThrowTime{};
+    std::chrono::steady_clock::time_point m_transferLogTime{};
+    EeTransferStats m_transferStatsAtLog{};
     uint32_t m_hostClockChecks = 0u;              // MKSM: checkpoints since the last host clock comparison
 
     mutable std::mutex m_snapshotMutex;
