@@ -3947,7 +3947,7 @@ void register_ps2_gs_tests()
         });
 
         // MKSM: sceGsSetDefLoadImage builds libgraph's GIF packet (DBP as given) and sceGsExecLoadImage sends it with
-        // the image; the private record's DBP was scaled by 8, and the game also sends these packets itself.
+        // the image; the private record's DBP was scaled by 8.
         tc.Run("sceGsSetDefLoadImage builds libgraph's packet and sceGsExecLoadImage uploads to its DBP", [](TestCase &t)
         {
             PS2Runtime runtime;
@@ -3997,6 +3997,65 @@ void register_ps2_gs_tests()
             t.Equals(first, pixels[0], "the image should land at DBP, in 64-word units");
         });
 
+        // MKSM: libgraph's handlers take every argument from registers (EE ABI) and send their GIF packets with
+        // libgraph's address mapping; with $t0 = $t1 = 0 (or w = h = 0) upstream read the stack, and a tag in uncached
+        // or scratchpad memory was sent from the wrong place.
+        tc.Run("libgraph handlers take their arguments from registers and send from the tag's own memory", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+            constexpr uint32_t kStackAddr = 0xB00u;
+            const uint32_t garbage[4] = {3u, 0x31u, 0x55u, 0x66u};
+            std::memcpy(rdram + kStackAddr + 16u, garbage, sizeof(garbage));
+
+            constexpr uint32_t kEnvAddr = 0x7000u;
+            R5900Context envCtx{};
+            setRegU32(envCtx, 4, kEnvAddr);
+            setRegU32(envCtx, 5, 0u);   // PSMCT32
+            setRegU32(envCtx, 6, 640u);
+            setRegU32(envCtx, 7, 256u);
+            setRegU32(envCtx, 29, kStackAddr); // ztest and zpsm 0 in $t0/$t1
+            ps2_stubs::sceGsSetDefDrawEnv(rdram, &envCtx, &runtime);
+            uint64_t test1 = 0u;
+            uint64_t zbuf1 = 0u;
+            std::memcpy(&test1, rdram + kEnvAddr + 0x70u, sizeof(test1));
+            std::memcpy(&zbuf1, rdram + kEnvAddr + 0x10u, sizeof(zbuf1));
+            t.Equals(test1, 0x30000ull, "ztest 0 in $t0 should give TEST_1 Z always, whatever the stack holds");
+            t.Equals((zbuf1 >> 32u) & 1u, 1ull, "and a masked Z buffer");
+
+            constexpr uint32_t kLpAddr = 0x7400u;
+            R5900Context imageCtx{};
+            setRegU32(imageCtx, 4, kLpAddr);
+            setRegU32(imageCtx, 5, 0x100u); // DBP
+            setRegU32(imageCtx, 6, 1u);     // DBW
+            setRegU32(imageCtx, 7, 0u);     // PSMCT32
+            setRegU32(imageCtx, 29, kStackAddr); // x, y, w, h 0 in $t0-$t3
+            ps2_stubs::sceGsSetDefLoadImage(rdram, &imageCtx, &runtime);
+            uint64_t bitbltbuf = 0u;
+            std::memcpy(&bitbltbuf, rdram + kLpAddr + 0x10u, sizeof(bitbltbuf));
+            t.Equals(bitbltbuf, (0x100ull << 32) | (1ull << 48), "BITBLTBUF should come from $a1-$a3 with w = h = 0");
+
+            // A drawing environment tag in uncached-accelerated memory, then in the scratchpad.
+            const uint64_t packet[] = {
+                1ull | (1ull << 15) | (1ull << 60), 0xEull, // PACKED A+D tag, EOP, NLOOP 1
+                (0x40ull | (10ull << 16)), GS_REG_FRAME_2,  // FBP 0x40
+            };
+            std::memcpy(rdram + 0x7800u, packet, sizeof(packet));
+            R5900Context putCtx{};
+            setRegU32(putCtx, 4, 0x30007800u);
+            ps2_stubs::sceGsPutDrawEnv(rdram, &putCtx, &runtime);
+            t.Equals(runtime.gs().getDebugSnapshot().ctx[1].frame.fbp, 0x40u, "a tag at 0x30007800 should be sent from RAM");
+
+            uint64_t scratchPacket[4];
+            std::memcpy(scratchPacket, packet, sizeof(packet));
+            scratchPacket[2] = 0x48ull | (10ull << 16);
+            std::memcpy(runtime.memory().getScratchpad() + 0x200u, scratchPacket, sizeof(scratchPacket));
+            setRegU32(putCtx, 4, 0x70000200u);
+            ps2_stubs::sceGsPutDrawEnv(rdram, &putCtx, &runtime);
+            t.Equals(runtime.gs().getDebugSnapshot().ctx[1].frame.fbp, 0x48u, "a tag at 0x70000200 should be sent from the scratchpad");
+        });
+
         tc.Run("sceGsExecLoadImage and sceGsExecStoreImage roundtrip and free guest packets", [](TestCase &t)
         {
             PS2Runtime runtime;
@@ -4006,7 +4065,8 @@ void register_ps2_gs_tests()
             constexpr uint32_t kSrcAddr = 0x5000u;
             constexpr uint32_t kDstAddr = 0x6000u;
 
-            const GsImageMem image{0u, 0u, 2u, 2u, 0u, 1u, 0u};
+            // MKSM: block 0x100, so that a scaled SBP (or DBP) misses the image.
+            const GsImageMem image{0u, 0u, 2u, 2u, 0x100u, 1u, 0u};
             const uint8_t pixels[16] = {
                 0x10u, 0x20u, 0x30u, 0x40u,
                 0x50u, 0x60u, 0x70u, 0x80u,
@@ -4019,7 +4079,7 @@ void register_ps2_gs_tests()
             writeGsImageTest(rdram, kStoreImageAddr, image);
             R5900Context defCtx{};
             setRegU32(defCtx, 4, kImageAddr);
-            setRegU32(defCtx, 5, 0u);  // DBP
+            setRegU32(defCtx, 5, 0x100u); // DBP
             setRegU32(defCtx, 6, 1u);  // DBW
             setRegU32(defCtx, 7, 0u);  // PSMCT32
             setRegU32(defCtx, 8, 0u);  // x

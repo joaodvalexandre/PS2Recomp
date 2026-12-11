@@ -2130,6 +2130,33 @@ void register_ps2_memory_tests()
             t.Equals(frame2Fbp(), 0x80u, "a ref tag with the SPR bit should take its data from the scratchpad");
         });
 
+        // MKSM: the main-memory side of the SPR channels ignores bit 31: a kseg0 destination is main memory (patch 0015
+        // first sent it to the scratchpad, as for GIF and VIF).
+        tc.Run("sceDmaRecvN to a kseg0 destination copies into main memory", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "PS2Memory initialize should succeed");
+            PS2Memory &mem = runtime.memory();
+            uint8_t *rdram = mem.getRDRAM();
+            uint8_t *scratch = mem.getScratchpad();
+            for (uint32_t i = 0; i < 0x20u; ++i)
+            {
+                scratch[0x300u + i] = static_cast<uint8_t>(0x60u + i);
+            }
+            t.IsTrue(mem.writeIORegister(0x1000D000u + 0x80u, 0x300u), "the guest writes SADR directly");
+            R5900Context ctx{};
+            setRegU32(ctx, 4, 0x1000D000u);
+            setRegU32(ctx, 5, 0x80075E00u); // kseg0
+            setRegU32(ctx, 6, 2u);
+            ps2_stubs::sceDmaRecvN(rdram, &ctx, &runtime);
+            bool copied = true;
+            for (uint32_t i = 0; i < 0x20u; ++i)
+            {
+                copied = copied && rdram[0x75E00u + i] == static_cast<uint8_t>(0x60u + i);
+            }
+            t.IsTrue(copied, "the scratchpad bytes should land at 0x75E00 in main memory");
+        });
+
         tc.Run("sceDmaSend preserves guest-configured VIF1 TTE", [](TestCase &t)
         {
             PS2Runtime runtime;

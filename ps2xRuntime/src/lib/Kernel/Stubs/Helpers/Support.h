@@ -1239,21 +1239,13 @@ namespace
         return std::find(kDmaChannelBases.begin(), kDmaChannelBases.end(), value) != kDmaChannelBases.end();
     }
 
-    // MKSM: libdma hands the DMAC its address through CheckAddress, which turns a scratchpad address (0x7xxxxxxx) into
-    // 0x80000000 | offset, and the DMAC reads any address with bit 31 (SPR) set from the scratchpad; games also pass
-    // (offset | 0x80000000) themselves for packets they build there. Both now come back as 0x70000000 + offset (the
-    // first came back as 0x1xxxxxxx, the second as main memory at the offset).
+    // MKSM: what libdma's CheckAddress hands the DMAC: a scratchpad address (0x7xxxxxxx) becomes 0x80000000 | offset,
+    // any other stays as it is. The DMA engine decodes the result by channel: bit 31 selects the scratchpad for GIF and
+    // VIF (ps2DmaAddress; games also pass offset | 0x80000000 themselves for packets they build there), and the SPR
+    // channels' MADR is main memory. Before, 0x7xxxxxxx came back as 0x1xxxxxxx and offset | 0x80000000 as RAM.
     uint32_t toDmaPhys(uint32_t addr)
     {
-        if ((addr >> 28u) == 7u)
-        {
-            addr = (addr & 0x0FFFFFFFu) | 0x80000000u;
-        }
-        if ((addr & 0x80000000u) != 0u)
-        {
-            return ps2DmaAddress(addr);
-        }
-        return addr & 0x1FFFFFFFu;
+        return (addr >> 28u) == 7u ? ((addr & 0x0FFFFFFFu) | 0x80000000u) : addr;
     }
 
     uint32_t normalizeQwcFromArg(uint32_t value)

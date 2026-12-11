@@ -123,12 +123,14 @@ namespace ps2_stubs
         }
 
         // MKSM: a normal-mode GIF transfer of qwc quadwords from addr (D2_MADR, D2_QWC, then D2_CHCR = 0x101), as
-        // libgraph's sceGsPutDrawEnv starts it.
+        // libgraph's sceGsPutDrawEnv starts it, with libgraph's address mapping: a scratchpad address (0x7xxxxxxx)
+        // becomes 0x80000000 | offset, any other loses its segment bits (kseg0, uncached), so the DMAC reads RAM.
         void sendGifNormal(PS2Runtime *runtime, uint32_t addr, uint32_t qwc)
         {
             constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
             auto &mem = runtime->memory();
-            mem.writeIORegister(GIF_CHANNEL + 0x10u, toDmaPhys(addr));
+            const uint32_t madr = (addr >> 28u) == 7u ? ((addr & 0x0FFFFFFFu) | 0x80000000u) : (addr & 0x0FFFFFFFu);
+            mem.writeIORegister(GIF_CHANNEL + 0x10u, madr);
             mem.writeIORegister(GIF_CHANNEL + 0x20u, qwc & 0xFFFFu);
             mem.writeIORegister(GIF_CHANNEL + 0x00u, 0x101u);
             mem.processPendingTransfers();
@@ -1045,9 +1047,9 @@ namespace ps2_stubs
         uint32_t psm = getRegU32(ctx, 5);
         uint32_t w = getRegU32(ctx, 6);
         uint32_t h = getRegU32(ctx, 7);
-        const GsTrailingArgs2 trailing = decodeGsTrailingArgs2(rdram, ctx);
-        uint32_t dx = trailing.arg0;
-        uint32_t dy = trailing.arg1;
+        // MKSM: dx and dy are the fifth and sixth arguments, in $t0 and $t1 (EE ABI), not on the stack.
+        uint32_t dx = getRegU32(ctx, 8);
+        uint32_t dy = getRegU32(ctx, 9);
 
         if (w == 0)
             w = 640;
@@ -1082,9 +1084,10 @@ namespace ps2_stubs
         uint32_t param_2 = getRegU32(ctx, 5);
         int32_t w = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFF));
         int32_t h = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 7) & 0xFFFF));
-        const GsTrailingArgs2 trailing = decodeGsTrailingArgs2(rdram, ctx);
-        uint32_t param_5 = trailing.arg0;
-        uint32_t param_6 = trailing.arg1;
+        // MKSM: ztest and zpsm are the fifth and sixth arguments, in $t0 and $t1 (EE ABI). With both zero the stack was
+        // read instead, and stale words there made the TEST_1 that sceGsPutDrawEnv now sends.
+        uint32_t param_5 = getRegU32(ctx, 8);
+        uint32_t param_6 = getRegU32(ctx, 9);
 
         if (w <= 0)
             w = 640;
@@ -1125,9 +1128,10 @@ namespace ps2_stubs
         uint32_t param_2 = getRegU32(ctx, 5);
         int32_t w = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 6) & 0xFFFF));
         int32_t h = static_cast<int32_t>(static_cast<int16_t>(getRegU32(ctx, 7) & 0xFFFF));
-        const GsTrailingArgs2 trailing = decodeGsTrailingArgs2(rdram, ctx);
-        uint32_t param_5 = trailing.arg0;
-        uint32_t param_6 = trailing.arg1;
+        // MKSM: ztest and zpsm are the fifth and sixth arguments, in $t0 and $t1 (EE ABI). With both zero the stack was
+        // read instead, and stale words there made the TEST_1 that sceGsPutDrawEnv now sends.
+        uint32_t param_5 = getRegU32(ctx, 8);
+        uint32_t param_6 = getRegU32(ctx, 9);
 
         if (w <= 0)
             w = 640;
@@ -1166,11 +1170,20 @@ namespace ps2_stubs
     {
         // MKSM: libgraph's sceGsLoadImage is the GIF packet itself (6 quadwords): a PACKED A+D tag (NLOOP 4, no EOP) with
         // BITBLTBUF (DBP as given, in 64-word units), TRXPOS, TRXREG and TRXDIR (host to local), then the IMAGE tag (EOP)
-        // whose NLOOP is the image size in quadwords; it returns 6. The game also sends these packets in its own DMA
-        // chains, so a private record in their place (whose DBP sceGsExecLoadImage scaled by 8) made garbage uploads.
+        // whose NLOOP is the image size in quadwords; it returns 6. A game may send such a packet itself. Upstream kept
+        // a private record in its place, whose DBP sceGsExecLoadImage scaled by 8: Shaolin Monks' CLUT uploads landed
+        // outside GS memory. All eight arguments are registers (EE ABI): dbp, dbw, dpsm in $a1-$a3, x, y, w, h in
+        // $t0-$t3 (decodeGsSetDefImageArgs turned to the stack when w and h were both zero).
         (void)runtime;
         const uint32_t lpAddr = getRegU32(ctx, 4);
-        const GsSetDefImageArgs args = decodeGsSetDefImageArgs(rdram, ctx);
+        GsSetDefImageArgs args{};
+        args.vramAddr = getRegU32(ctx, 5);
+        args.vramWidth = getRegU32(ctx, 6);
+        args.psm = getRegU32(ctx, 7);
+        args.x = getRegU32(ctx, 8);
+        args.y = getRegU32(ctx, 9);
+        args.width = getRegU32(ctx, 10);
+        args.height = getRegU32(ctx, 11);
         uint8_t *lp = getMemPtr(rdram, lpAddr);
         // The arguments are shorts.
         const int64_t dbp = static_cast<int16_t>(args.vramAddr);
