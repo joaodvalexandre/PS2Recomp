@@ -2,6 +2,7 @@
 #include "runtime/gs/gs_threaded_backend.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <iostream>
@@ -282,6 +283,15 @@ namespace
             for (;;)
             {
                 const uint64_t read = m_read.load(std::memory_order_relaxed);
+                // MKSM: the worker waits a moment for the next record before it sleeps: the game thread then rarely
+                // has to wake it (a system call for every packet of a frame otherwise)
+                if (read == m_write.load())
+                {
+                    const auto spinUntil = std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+                    do
+                        std::this_thread::yield();
+                    while (read == m_write.load() && !m_stop.load() && std::chrono::steady_clock::now() < spinUntil);
+                }
                 if (read == m_write.load())
                 {
                     std::unique_lock<std::mutex> lock(m_mutex);

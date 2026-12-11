@@ -5452,6 +5452,24 @@ void register_ps2_gs_tests()
             t.IsTrue(otherThread, "the commands should run on the GS thread, not the caller's");
         });
 
+        // MKSM: patch 0058, the worker spins a moment before it sleeps
+        tc.Run("the threaded GS backend runs packets that come while it spins and after it sleeps", [](TestCase &t)
+        {
+            auto recorder = std::make_unique<RecordingGsBackend>();
+            RecordingGsBackend &record = *recorder;
+            auto gs = CreateThreadedGSBackend(std::move(recorder), 4096u);
+            std::vector<uint8_t> packet(32u, uint8_t{1});
+            gs->ProcessGIF(1u, packet.data(), static_cast<uint32_t>(packet.size()));
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            gs->ProcessGIF(2u, packet.data(), static_cast<uint32_t>(packet.size()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            gs->ProcessGIF(3u, packet.data(), static_cast<uint32_t>(packet.size()));
+            t.Equals(gs->ConsumeLocalToHostBytes(nullptr, 0u), 3u, "all three packets should have run");
+            t.IsTrue(record.events.size() == 3u && record.events[0].small == 1u && record.events[1].small == 2u &&
+                         record.events[2].small == 3u,
+                     "the packets should run in order");
+        });
+
         tc.Run("the threaded GS backend runs a packet too large for its ring itself, after the ones before it",
                [](TestCase &t)
         {
