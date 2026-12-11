@@ -350,6 +350,14 @@ public:
     // TODO remove this later need to update all tests
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
+    // MKSM: wraps the generated function at `start` together with its resume entries. A function suspended at a call
+    // is resumed through the table slot of the instruction after the call, which holds the same generated function, so
+    // replaceFunction(start, ...) alone would skip the wrapper after a resume. Replaces the slot at `start` and every
+    // slot in (start, end) that holds the same function, and stores that function in *original when given (no
+    // dispatch side effects). Returns the number of slots replaced, 0 when nothing was done (no function at `start`,
+    // `start` outside the table, a null wrapper or end <= start).
+    size_t replaceFunctionWithResumes(uint32_t start, uint32_t end, RecompiledFunction wrapper,
+                                      RecompiledFunction *original = nullptr);
     bool hasFunction(uint32_t address) const;
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,

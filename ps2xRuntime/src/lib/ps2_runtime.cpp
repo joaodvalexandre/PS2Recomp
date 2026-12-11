@@ -1470,6 +1470,41 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
     return true;
 }
 
+// MKSM: see the declaration in ps2_runtime.h
+size_t PS2Runtime::replaceFunctionWithResumes(uint32_t start, uint32_t end, RecompiledFunction wrapper,
+                                              RecompiledFunction *original)
+{
+    uint32_t first = 0u;
+    if (wrapper == nullptr || end <= start || !generatedFunctionTableSlot(start, first))
+    {
+        return 0u;
+    }
+    const RecompiledFunction owner = g_ps2RecompiledFunctionTable[first];
+    if (owner == nullptr)
+    {
+        return 0u;
+    }
+    if (original != nullptr)
+    {
+        *original = owner;
+    }
+    size_t replaced = 0u;
+    for (uint64_t address = start; address < end; address += 4u)
+    {
+        uint32_t slot = 0u;
+        if (!generatedFunctionTableSlot(static_cast<uint32_t>(address), slot))
+        {
+            break;
+        }
+        if (g_ps2RecompiledFunctionTable[slot] == owner)
+        {
+            g_ps2RecompiledFunctionTable[slot] = wrapper;
+            ++replaced;
+        }
+    }
+    return replaced;
+}
+
 bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
 {
     return replaceFunction(address, func);

@@ -196,6 +196,45 @@ namespace
         runtime->requestStop();
     }
 
+    // MKSM: a wrapped function that suspends at a call and is resumed through its resume entry
+    constexpr uint32_t kWrapStartPc = 0x00160600u;
+    constexpr uint32_t kWrapResumePc = 0x00160610u;
+    constexpr uint32_t kWrapEndPc = 0x00160620u;
+    PS2Runtime::RecompiledFunction g_wrapOriginal = nullptr;
+    int g_wrapOriginalStarts = 0;
+    int g_wrapOriginalResumes = 0;
+    int g_wrapperCalls = 0;
+    int g_wrapperAfter = 0;
+
+    void wrapOriginalFunction(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kWrapStartPc)
+        {
+            ++g_wrapOriginalStarts;
+            ctx->pc = kWrapResumePc;
+            EeScheduler &scheduler = runtime->eeScheduler();
+            scheduler.waitVSync(scheduler.currentVSyncTick());
+            return;
+        }
+        ++g_wrapOriginalResumes;
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void wrapNeighborFunction(uint8_t *, R5900Context *, PS2Runtime *)
+    {
+    }
+
+    void wrapperFunction(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ++g_wrapperCalls;
+        g_wrapOriginal(rdram, ctx, runtime);
+        if (ctx->pc == 0u)
+        {
+            ++g_wrapperAfter;
+        }
+    }
+
     constexpr uint32_t kSpinningGuestPc = 0x00160300u;
     std::atomic<bool> g_spinSawVSync{false};
     std::chrono::steady_clock::time_point g_spinStart{};
@@ -707,6 +746,38 @@ void register_ps2_runtime_interrupt_tests()
         // cycles per checkpoint, so the VBlank deadline would be reached minutes of host time late and a game
         // waiting for its vsync callback (which wakes its worker threads) would wait forever. The EE clock catches
         // up with the host clock at checkpoints.
+        tc.Run("replaceFunctionWithResumes wraps a suspended function's resume entry too", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kWrapStartPc, wrapOriginalFunction);
+            env.runtime.registerFunction(kWrapResumePc, wrapOriginalFunction);
+            env.runtime.registerFunction(kWrapEndPc, wrapNeighborFunction);
+
+            PS2Runtime::RecompiledFunction original = nullptr;
+            t.Equals(env.runtime.replaceFunctionWithResumes(kWrapStartPc, kWrapEndPc, wrapperFunction, &original),
+                     static_cast<size_t>(2), "the start and the resume entry are replaced");
+            g_wrapOriginal = original;
+            t.IsTrue(original == wrapOriginalFunction, "the original function is reported");
+            t.IsTrue(env.runtime.lookupFunction(kWrapResumePc) == wrapperFunction, "the resume entry is wrapped");
+            t.IsTrue(env.runtime.lookupFunction(kWrapEndPc) == wrapNeighborFunction, "the next function is untouched");
+            t.Equals(env.runtime.replaceFunctionWithResumes(0x00170000u, 0x00170010u, wrapperFunction),
+                     static_cast<size_t>(0), "no function, nothing replaced");
+            t.Equals(env.runtime.replaceFunctionWithResumes(kWrapStartPc, kWrapStartPc, wrapperFunction),
+                     static_cast<size_t>(0), "an empty range replaces nothing");
+
+            g_wrapOriginalStarts = g_wrapOriginalResumes = g_wrapperCalls = g_wrapperAfter = 0;
+            R5900Context mainContext{};
+            mainContext.pc = kWrapStartPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            t.Equals(g_wrapOriginalStarts, 1, "the original ran once from its start");
+            t.Equals(g_wrapOriginalResumes, 1, "the original was resumed once");
+            t.Equals(g_wrapperCalls, 2, "the wrapper ran at the start and again at the resume");
+            t.Equals(g_wrapperAfter, 1, "the wrapper's after code ran once, when the function finished");
+        });
+
         tc.Run("a guest loop that spends host time still receives the VBlank", [](TestCase &t)
         {
             TestEnv env;
