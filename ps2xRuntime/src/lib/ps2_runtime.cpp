@@ -34,6 +34,66 @@
 #include <unordered_map>
 #include <sstream>
 
+#if !defined(PLATFORM_VITA)
+// MKSM: the SPU2's output on the host's audio device, as a 48 kHz stereo stream of raylib's. raylib asks for the
+// samples on its audio thread, and the callback only copies them out of the ring the IOP's SPU2 mixes into
+// (runtime/ps2_spu2_output.h). With PS2X_AUDIO=0 or no audio device there is no stream, and the SPU2 runs on the
+// host clock instead of the device's.
+namespace
+{
+    std::atomic<PS2Spu2Output *> g_spu2StreamSource{nullptr};
+    AudioStream g_spu2Stream{};
+
+    void spu2StreamCallback(void *buffer, unsigned int frames)
+    {
+        if (PS2Spu2Output *source = g_spu2StreamSource.load(std::memory_order_acquire))
+            source->read(static_cast<int16_t *>(buffer), frames);
+        else
+            std::memset(buffer, 0, static_cast<size_t>(frames) * 2u * sizeof(int16_t));
+    }
+
+    void startSpu2Stream(PS2Spu2Output &output)
+    {
+        const char *setting = std::getenv("PS2X_AUDIO");
+        if (setting && setting[0] == '0')
+        {
+            std::cerr << "[audio] SPU2 output off (PS2X_AUDIO=0)" << std::endl;
+            return;
+        }
+        if (!IsAudioDeviceReady())
+        {
+            std::cerr << "[audio] no audio device: the SPU2 runs without an output" << std::endl;
+            return;
+        }
+        if (g_spu2StreamSource.load(std::memory_order_acquire) != nullptr)
+            return;
+        g_spu2Stream = LoadAudioStream(PS2Spu2Output::SampleRate, 16u, 2u);
+        if (!IsAudioStreamValid(g_spu2Stream))
+        {
+            std::cerr << "[audio] the SPU2 output stream could not be created" << std::endl;
+            return;
+        }
+        g_spu2StreamSource.store(&output, std::memory_order_release);
+        SetAudioStreamCallback(g_spu2Stream, spu2StreamCallback);
+        PlayAudioStream(g_spu2Stream);
+        output.setDeviceAttached(true);
+        std::cerr << "[audio] SPU2 output: 48 kHz stereo, " << output.targetFrames() * 1000u / PS2Spu2Output::SampleRate
+                  << " ms buffered (PS2X_AUDIO_LATENCY)" << std::endl;
+    }
+
+    void stopSpu2Stream(PS2Spu2Output &output)
+    {
+        if (g_spu2StreamSource.load(std::memory_order_acquire) != &output)
+            return;
+        output.setDeviceAttached(false);
+        StopAudioStream(g_spu2Stream);
+        UnloadAudioStream(g_spu2Stream); // raylib takes the stream out under its mixing lock: no callback is left
+        g_spu2StreamSource.store(nullptr, std::memory_order_release);
+        g_spu2Stream = AudioStream{};
+    }
+}
+#endif
+
 namespace ps2_stubs
 {
     void resetSifState();
@@ -526,6 +586,7 @@ PS2Runtime::PS2Runtime()
 {
     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
+    m_iopSubsystem->setSoundSink(&m_spu2Output); // MKSM: the SPU2 mixes into the output ring, at the output's pace
 
     m_eeScheduler = std::make_unique<EeScheduler>(*this);
 
@@ -574,6 +635,9 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+#if !defined(PLATFORM_VITA)
+        stopSpu2Stream(m_spu2Output); // MKSM: the audio thread no longer reads the ring
+#endif
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -783,6 +847,7 @@ bool PS2Runtime::initialize(const char *title)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+        startSpu2Stream(m_spu2Output); // MKSM: the SPU2's mixed output
 #endif
 #ifdef PS2X_GS_PARALLEL
         // MKSM: upstream's GPU GS backend (paraLLEl-GS, branch feature/performance-patch-1). PS2X_GS_BACKEND=cpu keeps

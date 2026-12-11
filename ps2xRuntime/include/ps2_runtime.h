@@ -30,6 +30,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_vu1.h"
 #include "runtime/ps2_audio.h"
+#include "runtime/ps2_spu2_output.h"
 #include "runtime/ps2_pad.h"
 #include "runtime/ps2_rom_device.h"
 #include "runtime/ps2_vfs.h"
@@ -465,6 +466,9 @@ public:
 
     inline PS2AudioBackend &audioBackend() { return m_audioBackend; }
     inline const PS2AudioBackend &audioBackend() const { return m_audioBackend; }
+    // MKSM: the ring the IOP's SPU2 mixes into and the audio device reads (runtime/ps2_spu2_output.h)
+    inline PS2Spu2Output &spu2Output() { return m_spu2Output; }
+    inline const PS2Spu2Output &spu2Output() const { return m_spu2Output; }
     inline PSPadBackend &padBackend() { return m_padBackend; }
     inline const PSPadBackend &padBackend() const { return m_padBackend; }
     inline PS2RomDevice &romDevice() { return m_romDevice; }
@@ -507,6 +511,7 @@ private:
     PS2Memory m_memory;
     GifArbiter m_gifArbiter;
     GS m_gs;
+    PS2Spu2Output m_spu2Output{PS2Spu2Output::latencyFromEnvironment()}; // MKSM: before the IOP, which mixes into it
     std::unique_ptr<PS2IopHostAdapter> m_iopHost;
     std::unique_ptr<ps2x::iop::IopSubsystem> m_iopSubsystem;
     PS2AudioBackend m_audioBackend;
