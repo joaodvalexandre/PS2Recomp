@@ -617,6 +617,10 @@ void register_ps2_runtime_interrupt_tests()
                      "IRQ handler must not reuse the transient stack captured at registration");
             t.Equals(guardAfter, guard,
                      "IRQ handler stack writes must not clobber the registering thread's live frame");
+            // MKSM: the invocation stacks live between the runtime's guest pools and the main thread's stack at
+            // the top of RAM, never inside it.
+            t.IsTrue(g_irqObservedSp >= 0x01F40000u && g_irqObservedSp <= 0x01FE0000u,
+                     "invocation stacks must sit between the runtime pools and the main thread's stack");
         });
 
         tc.Run("pending async callbacks execute sequentially on a reusable invocation stack", [](TestCase &t)
