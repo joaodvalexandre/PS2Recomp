@@ -14,6 +14,7 @@
 #include "Stubs/GS.h"
 #include "ps2_host_aspect.h"
 #include "ps2_host_overlay.h"
+#include "ps2_host_pacing.h"
 
 #include <algorithm>
 #include <atomic>
@@ -4675,6 +4676,15 @@ void register_ps2_gs_tests()
             ps2SetHostOverlay(nullptr);
             ps2DrawHostOverlay(1920.0f, 1080.0f, Ps2HostPictureRect{});
             t.Equals(calls, 1, "a removed overlay is not called");
+        });
+
+        // MKSM: the window is paced by raylib's timer unless a game override paces it to the game's vertical blank.
+        tc.Run("the window keeps its own pacing unless an override paces it to the game", [](TestCase &t)
+        {
+            t.IsFalse(ps2HostPaceToGame().load(), "the timer by default");
+            t.Equals(ps2HostFrameCap().load(), 60, "raylib's 60 Hz cap by default");
+            t.IsFalse(ps2HostVsync().load(), "no vertical sync by default");
+            t.IsTrue(kPs2HostPaceTimeout > 0.0 && kPs2HostPaceTimeout < 0.1, "a stalled game never freezes the window for long");
         });
 
         // MKSM: upstream's GPU backend (paraLLEl-GS, feature/performance-patch-1) takes the GS commands raw: the frontend

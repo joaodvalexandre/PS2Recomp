@@ -22,6 +22,7 @@
 #include <thread>
 #include "ps2_host_aspect.h"
 #include "ps2_host_overlay.h" // MKSM: a game override's overlay over the picture
+#include "ps2_host_pacing.h" // MKSM: the window paced to the game's vertical blank
 #include "ps2_iop_host.h"
 #include "runtime/ps2_iop_clock.h" // MKSM
 #include "Kernel/Stubs/SIF.h"      // MKSM
@@ -2889,8 +2890,40 @@ void PS2Runtime::run()
     ps2_frame_counter::RateTracker frameRate;
 
     uint64_t tick = 0;
+    bool pacedToGame = false; // MKSM: ps2_host_pacing.h
+    int frameCap = 60;
+    bool vsyncOn = false;
+    uint64_t pacedTick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
+#if !defined(PLATFORM_VITA)
+        // MKSM: paced to the game: vertical sync, no frame cap, and a wait for the game's next vertical blank
+        // (or, not paced, the override's frame cap and vertical sync)
+        const bool pace = ps2HostPaceToGame().load(std::memory_order_relaxed);
+        const int cap = pace ? 0 : ps2HostFrameCap().load(std::memory_order_relaxed);
+        const bool vsync = pace || (ps2HostVsync().load(std::memory_order_relaxed) &&
+                                    (cap == 0 || cap <= GetMonitorRefreshRate(GetCurrentMonitor())));
+        if (pace != pacedToGame || cap != frameCap || vsync != vsyncOn)
+        {
+            pacedToGame = pace;
+            frameCap = cap;
+            vsyncOn = vsync;
+            SetTargetFPS(cap);
+            if (vsync)
+                SetWindowState(FLAG_VSYNC_HINT);
+            else
+                ClearWindowState(FLAG_VSYNC_HINT);
+            pacedTick = m_eeScheduler->currentVSyncTick();
+        }
+        if (pacedToGame)
+        {
+            const double start = GetTime();
+            while (m_eeScheduler->currentVSyncTick() == pacedTick && !isStopRequested() &&
+                   !gameThreadFinished.load(std::memory_order_acquire) && GetTime() - start < kPs2HostPaceTimeout)
+                std::this_thread::sleep_for(std::chrono::microseconds(250));
+            pacedTick = m_eeScheduler->currentVSyncTick();
+        }
+#endif
         PS2_IF_AGRESSIVE_LOGS({
             tick++;
             if ((tick % 120) == 0)
