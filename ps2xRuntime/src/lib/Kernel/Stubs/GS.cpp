@@ -635,76 +635,45 @@ namespace ps2_stubs
 
     void sceGsExecLoadImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        uint32_t imgAddr = getRegU32(ctx, 4);
-        uint32_t srcAddr = getRegU32(ctx, 5);
-
-        GsImageMem img{};
-        if (!runtime || !runtime->syncCoreSubsystems() || !readGsImage(rdram, imgAddr, img))
-        {
-            setReturnS32(ctx, -1);
-            return;
-        }
-
-        const uint32_t rowBytes = bytesForPixels(img.psm, static_cast<uint32_t>(img.width));
-        if (rowBytes == 0)
-        {
-            setReturnS32(ctx, -1);
-            return;
-        }
-
-        uint32_t fbw = img.vram_width ? img.vram_width : std::max<uint32_t>(1, (img.width + 63) / 64);
-        const uint32_t totalImageBytes = rowBytes * static_cast<uint32_t>(img.height);
-        const uint32_t headerQwc = 6u;
-        const uint32_t imageQwc = (totalImageBytes + 15u) / 16u;
-        const uint32_t totalQwc = headerQwc + imageQwc;
-
-        uint32_t pktAddr = runtime->guestMalloc(totalQwc * 16u, 16u);
-        if (pktAddr == 0)
-        {
-            setReturnS32(ctx, -1);
-            return;
-        }
-
-        uint8_t *pkt = getMemPtr(rdram, pktAddr);
+        // MKSM: like libgraph, lp is the packet sceGsSetDefLoadImage built (6 quadwords, the last one the IMAGE tag) and
+        // the image is as many quadwords as that tag's NLOOP. libgraph sends the two in separate GIF transfers; they go
+        // as one packet here, since the GS takes each transfer as a whole packet.
+        const uint32_t lpAddr = getRegU32(ctx, 4);
+        const uint32_t srcAddr = getRegU32(ctx, 5);
+        const uint8_t *lp = getConstMemPtr(rdram, lpAddr);
         const uint8_t *src = getConstMemPtr(rdram, srcAddr);
-        if (!pkt || !src)
+        if (!lp || !src || !runtime || !runtime->syncCoreSubsystems())
         {
-            runtime->guestFree(pktAddr);
             setReturnS32(ctx, -1);
             return;
         }
 
-        uint32_t dbp = (static_cast<uint32_t>(img.vram_addr) * 2048u) / 256u;
-        uint32_t dsax = static_cast<uint32_t>(img.x);
-        uint32_t dsay = static_cast<uint32_t>(img.y);
+        constexpr uint32_t headerQwc = 6u;
+        uint64_t imageTag = 0u;
+        std::memcpy(&imageTag, lp + 0x50u, sizeof(imageTag));
+        const uint32_t imageQwc = static_cast<uint32_t>(imageTag & 0x7FFFu);
+        const uint32_t imageBytes = imageQwc * 16u;
+        if (imageBytes != 0u && getConstMemPtr(rdram, srcAddr + imageBytes - 1u) != src + imageBytes - 1u)
+        {
+            setReturnS32(ctx, -1); // the image does not fit in the memory it starts in
+            return;
+        }
 
-        // Full messy
-        uint64_t *q = reinterpret_cast<uint64_t *>(pkt);
-        q[0] = makeGiftagAplusD(4u);
-        q[1] = 0xEULL;
-        q[2] = (static_cast<uint64_t>(img.psm & 0x3Fu) << 24) | (static_cast<uint64_t>(1u) << 16) |
-               (static_cast<uint64_t>(dbp & 0x3FFFu) << 32) | (static_cast<uint64_t>(fbw & 0x3Fu) << 48) |
-               (static_cast<uint64_t>(img.psm & 0x3Fu) << 56);
-        q[3] = 0x50ULL;
-        q[4] = (static_cast<uint64_t>(dsay & 0x7FFu) << 48) | (static_cast<uint64_t>(dsax & 0x7FFu) << 32);
-        q[5] = 0x51ULL;
-        q[6] = (static_cast<uint64_t>(img.height) << 32) | static_cast<uint64_t>(img.width);
-        q[7] = 0x52ULL;
-        q[8] = 0ULL;
-        q[9] = 0x53ULL;
-        q[10] = (static_cast<uint64_t>(2) << 58) | (static_cast<uint64_t>(imageQwc) & 0x7FFF) |
-                (1ULL << 15);
-        q[11] = 0ULL;
-
-        std::memcpy(pkt + headerQwc * 16u, src, totalImageBytes);
-
-        constexpr uint32_t GIF_CHANNEL = 0x1000A000;
-        constexpr uint32_t CHCR_STR_MODE0 = 0x101u;
-        auto &mem = runtime->memory();
-        mem.writeIORegister(GIF_CHANNEL + 0x10u, pktAddr);
-        mem.writeIORegister(GIF_CHANNEL + 0x20u, totalQwc & 0xFFFFu);
-        mem.writeIORegister(GIF_CHANNEL + 0x00u, CHCR_STR_MODE0);
-        mem.processPendingTransfers();
+        const uint32_t totalQwc = headerQwc + imageQwc;
+        const uint32_t pktAddr = runtime->guestMalloc(totalQwc * 16u, 16u);
+        uint8_t *pkt = pktAddr != 0u ? getMemPtr(rdram, pktAddr) : nullptr;
+        if (!pkt)
+        {
+            if (pktAddr != 0u)
+            {
+                runtime->guestFree(pktAddr);
+            }
+            setReturnS32(ctx, -1);
+            return;
+        }
+        std::memcpy(pkt, lp, headerQwc * 16u);
+        std::memcpy(pkt + headerQwc * 16u, src, imageBytes);
+        sendGifNormal(runtime, pktAddr, totalQwc);
         runtime->guestFree(pktAddr);
 
         setReturnS32(ctx, 0);
@@ -739,7 +708,8 @@ namespace ps2_stubs
             return;
         }
 
-        uint32_t sbp = (static_cast<uint32_t>(img.vram_addr) * 2048u) / 256u;
+        // MKSM: the record keeps SBP as given, in 64-word units like BITBLTBUF's; it was scaled by 8.
+        uint32_t sbp = static_cast<uint32_t>(img.vram_addr);
         uint64_t bitbltbuf = (static_cast<uint64_t>(sbp & 0x3FFFu) << 0) |
                              (static_cast<uint64_t>(fbw & 0x3Fu) << 16) |
                              (static_cast<uint64_t>(img.psm & 0x3Fu) << 24) |
@@ -1194,6 +1164,80 @@ namespace ps2_stubs
 
     void sceGsSetDefLoadImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // MKSM: libgraph's sceGsLoadImage is the GIF packet itself (6 quadwords): a PACKED A+D tag (NLOOP 4, no EOP) with
+        // BITBLTBUF (DBP as given, in 64-word units), TRXPOS, TRXREG and TRXDIR (host to local), then the IMAGE tag (EOP)
+        // whose NLOOP is the image size in quadwords; it returns 6. The game also sends these packets in its own DMA
+        // chains, so a private record in their place (whose DBP sceGsExecLoadImage scaled by 8) made garbage uploads.
+        (void)runtime;
+        const uint32_t lpAddr = getRegU32(ctx, 4);
+        const GsSetDefImageArgs args = decodeGsSetDefImageArgs(rdram, ctx);
+        uint8_t *lp = getMemPtr(rdram, lpAddr);
+        // The arguments are shorts.
+        const int64_t dbp = static_cast<int16_t>(args.vramAddr);
+        const int64_t dbw = static_cast<int16_t>(args.vramWidth);
+        const int64_t dpsm = static_cast<int16_t>(args.psm);
+        const int64_t x = static_cast<int16_t>(args.x);
+        const int64_t y = static_cast<int16_t>(args.y);
+        const int64_t w = static_cast<int16_t>(args.width);
+        const int64_t h = static_cast<int16_t>(args.height);
+        int64_t qwc = 0;
+        switch (dpsm)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_Z32:
+            qwc = (w * h) >> 2;
+            break;
+        case GS_PSM_CT24:
+        case GS_PSM_Z24:
+            qwc = (w * h * 3) >> 4;
+            break;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            qwc = (w * h) >> 3;
+            break;
+        case GS_PSM_T8:
+        case GS_PSM_T8H:
+            qwc = (w * h) >> 4;
+            break;
+        case GS_PSM_T4:
+        case GS_PSM_T4HL:
+        case GS_PSM_T4HH:
+            qwc = (w * h) >> 5;
+            break;
+        default:
+            break;
+        }
+        if (!lp || qwc > 0x7FFF)
+        {
+            setReturnS32(ctx, 0); // libgraph reports an image too large and returns 0
+            return;
+        }
+
+        const auto bits = [](int64_t value) { return static_cast<uint64_t>(value); };
+        uint64_t q[12] = {};
+        q[0] = 4ull | (1ull << 60); // NLOOP 4, PACKED, NREG 1
+        q[1] = 0xEull;              // A+D
+        q[2] = (bits(dbp) << 32) | (bits(dbw) << 48) | (bits(dpsm) << 56);
+        q[3] = GS_REG_BITBLTBUF;
+        q[4] = (bits(x) << 32) | (bits(y) << 48);
+        q[5] = GS_REG_TRXPOS;
+        q[6] = (bits(w) & 0xFFFFFFFFull) | (bits(h) << 32);
+        q[7] = GS_REG_TRXREG;
+        q[8] = 0ull; // host to local
+        q[9] = GS_REG_TRXDIR;
+        q[10] = (bits(qwc) & 0x7FFFull) | (1ull << 15) | (2ull << 58); // NLOOP, EOP, IMAGE
+        q[11] = 0ull;
+        std::memcpy(lp, q, sizeof(q));
+        setReturnS32(ctx, 6);
+    }
+
+    void sceGsSetDefStoreImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // MKSM: the store side keeps the runtime's record, which sceGsExecStoreImage reads; sceGsSetDefLoadImage now
+        // writes libgraph's packet instead.
+        (void)runtime;
         uint32_t imgAddr = getRegU32(ctx, 4);
         const GsSetDefImageArgs args = decodeGsSetDefImageArgs(rdram, ctx);
 
@@ -1208,11 +1252,6 @@ namespace ps2_stubs
 
         writeGsImage(rdram, imgAddr, img);
         setReturnS32(ctx, 0);
-    }
-
-    void sceGsSetDefStoreImage(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-    {
-        sceGsSetDefLoadImage(rdram, ctx, runtime);
     }
 
     void sceGsSwapDBuffDc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

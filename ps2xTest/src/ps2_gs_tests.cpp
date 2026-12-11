@@ -3945,6 +3945,57 @@ void register_ps2_gs_tests()
                      "triangle fan quad should light at least one framebuffer row");
         });
 
+        // MKSM: sceGsSetDefLoadImage builds libgraph's GIF packet (DBP as given) and sceGsExecLoadImage sends it with
+        // the image; the private record's DBP was scaled by 8, and the game also sends these packets itself.
+        tc.Run("sceGsSetDefLoadImage builds libgraph's packet and sceGsExecLoadImage uploads to its DBP", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            uint8_t *rdram = runtime.memory().getRDRAM();
+
+            constexpr uint32_t kLpAddr = 0x4000u;
+            constexpr uint32_t kSrcAddr = 0x8000u;
+            constexpr uint32_t kDbp = 0x3F00u; // 64-word units: byte 0x3F0000 of GS memory
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kLpAddr);
+            setRegU32(ctx, 5, kDbp);
+            setRegU32(ctx, 6, 1u);  // DBW
+            setRegU32(ctx, 7, 0u);  // PSMCT32
+            setRegU32(ctx, 8, 0u);  // x
+            setRegU32(ctx, 9, 0u);  // y
+            setRegU32(ctx, 10, 8u); // w
+            setRegU32(ctx, 11, 2u); // h
+            ps2_stubs::sceGsSetDefLoadImage(rdram, &ctx, &runtime);
+            t.Equals(static_cast<int32_t>(getRegU32Test(ctx, 2)), 6, "sceGsSetDefLoadImage should return the packet length");
+
+            uint64_t q[12] = {};
+            std::memcpy(q, rdram + kLpAddr, sizeof(q));
+            t.Equals(q[0], 4ull | (1ull << 60), "the packet should open with a PACKED A+D tag of 4 registers");
+            t.Equals(q[1], 0xEull, "the tag's register should be A+D");
+            t.Equals(q[2], (static_cast<uint64_t>(kDbp) << 32) | (1ull << 48), "BITBLTBUF should hold DBP as given");
+            t.Equals(q[3], static_cast<uint64_t>(GS_REG_BITBLTBUF), "the first register should be BITBLTBUF");
+            t.Equals(q[6], 8ull | (2ull << 32), "TRXREG should hold the image size");
+            t.Equals(q[8], 0ull, "the transfer should go from host to local memory");
+            t.Equals(q[9], static_cast<uint64_t>(GS_REG_TRXDIR), "the last register should be TRXDIR");
+            t.Equals(q[10], 4ull | (1ull << 15) | (2ull << 58), "the IMAGE tag should count 8x2 pixels as 4 quadwords");
+
+            uint32_t pixels[16] = {};
+            for (uint32_t i = 0; i < 16u; ++i)
+            {
+                pixels[i] = 0x01020304u * (i + 1u);
+            }
+            std::memcpy(rdram + kSrcAddr, pixels, sizeof(pixels));
+            R5900Context execCtx{};
+            setRegU32(execCtx, 4, kLpAddr);
+            setRegU32(execCtx, 5, kSrcAddr);
+            ps2_stubs::sceGsExecLoadImage(rdram, &execCtx, &runtime);
+            t.Equals(static_cast<int32_t>(getRegU32Test(execCtx, 2)), 0, "sceGsExecLoadImage should succeed");
+
+            uint32_t first = 0u;
+            std::memcpy(&first, runtime.memory().getGSVRAM() + kDbp * 256u, sizeof(first));
+            t.Equals(first, pixels[0], "the image should land at DBP, in 64-word units");
+        });
+
         tc.Run("sceGsExecLoadImage and sceGsExecStoreImage roundtrip and free guest packets", [](TestCase &t)
         {
             PS2Runtime runtime;
@@ -3962,7 +4013,19 @@ void register_ps2_gs_tests()
                 0xD0u, 0xE0u, 0xF0u, 0xFFu,
             };
 
-            writeGsImageTest(rdram, kImageAddr, image);
+            // MKSM: the load side takes libgraph's packet from sceGsSetDefLoadImage, the store side keeps its record.
+            constexpr uint32_t kStoreImageAddr = 0x4800u;
+            writeGsImageTest(rdram, kStoreImageAddr, image);
+            R5900Context defCtx{};
+            setRegU32(defCtx, 4, kImageAddr);
+            setRegU32(defCtx, 5, 0u);  // DBP
+            setRegU32(defCtx, 6, 1u);  // DBW
+            setRegU32(defCtx, 7, 0u);  // PSMCT32
+            setRegU32(defCtx, 8, 0u);  // x
+            setRegU32(defCtx, 9, 0u);  // y
+            setRegU32(defCtx, 10, 2u); // w
+            setRegU32(defCtx, 11, 2u); // h
+            ps2_stubs::sceGsSetDefLoadImage(rdram, &defCtx, &runtime);
             std::memcpy(rdram + kSrcAddr, pixels, sizeof(pixels));
 
             R5900Context loadCtx{};
@@ -3973,8 +4036,8 @@ void register_ps2_gs_tests()
                      "sceGsExecLoadImage should succeed for a simple CT32 upload");
             uint64_t loadTag = 0u;
             std::memcpy(&loadTag, rdram + runtime.guestHeapBase(), sizeof(loadTag));
-            t.Equals(loadTag, 0x1000000000008004ull,
-                     "sceGsExecLoadImage should populate the packed A+D GIF tag in guest RAM");
+            t.Equals(loadTag, 0x1000000000000004ull,
+                     "sceGsExecLoadImage should copy libgraph's packed A+D GIF tag into guest RAM");
             uint64_t loadReg1 = 0u;
             uint64_t loadReg2 = 0u;
             uint64_t loadReg3 = 0u;
@@ -3991,7 +4054,7 @@ void register_ps2_gs_tests()
                                     "sceGsExecLoadImage should free its temporary GIF packet");
 
             R5900Context storeCtx{};
-            setRegU32(storeCtx, 4, kImageAddr);
+            setRegU32(storeCtx, 4, kStoreImageAddr);
             setRegU32(storeCtx, 5, kDstAddr);
             ps2_stubs::sceGsExecStoreImage(rdram, &storeCtx, &runtime);
             t.Equals(static_cast<int32_t>(getRegU32Test(storeCtx, 2)), 0,
