@@ -10,6 +10,9 @@
 #include <atomic>
 #include <iostream>
 #include <mutex>
+#include <condition_variable> // MKSM: the VIF1 worker
+#include <deque>
+#include <thread>
 
 #include "gs/ps2_gif_arbiter.h"
 #if defined(_MSC_VER)
@@ -314,16 +317,45 @@ public:
     void resetEeTimers() noexcept;
 
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
-    void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
-    void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
+    void setGifPacketCallback(GifPacketCallback cb)
+    {
+        syncVif1Worker(); // MKSM: the worker calls it
+        m_gifPacketCallback = std::move(cb);
+    }
+    void setGifArbiter(GifArbiter *arbiter)
+    {
+        syncVif1Worker(); // MKSM
+        m_gifArbiter = arbiter;
+    }
     // MKSM: the GS keeps each GIF path's state between packets (a raw-command backend, paraLLEl-GS): a VIF1 DIRECT
     // image that continues into the next VIF packet is sent on as it is, without the IMAGE tag the CPU frontend needs.
     void setGifPathsStateful(bool stateful) { m_gifPathsStateful = stateful; }
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
-    void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
+    void setVu1MscalCallback(Vu1MscalCallback cb)
+    {
+        syncVif1Worker(); // MKSM: the worker calls it
+        m_vu1MscalCallback = std::move(cb);
+    }
     using Vu1MscntCallback = std::function<void(uint32_t top, uint32_t itop)>;
-    void setVu1MscntCallback(Vu1MscntCallback cb) { m_vu1MscntCallback = std::move(cb); }
+    void setVu1MscntCallback(Vu1MscntCallback cb)
+    {
+        syncVif1Worker(); // MKSM
+        m_vu1MscntCallback = std::move(cb);
+    }
+
+    // MKSM: the VIF1 and GIF DMA transfers, with the VU1 programs VIF1 starts and the packets they send to the GS, run
+    // on a worker thread beside the game, as the DMAC, the VIF and the VU1 run beside the EE on the console (PCSX2's
+    // MTVU). processPendingTransfers copies the data when the DMA starts and ends the channels at once, as before;
+    // every EE access to the state the worker owns waits for it first (syncVif1Worker): the GIF and VIF1 registers
+    // and FIFOs, VU1 memory, the GS privileged registers but a CSR read (the game polls CSR for the field), the GS
+    // stubs (PS2Runtime::syncCoreSubsystems). Without startVif1Worker the transfers run on the calling thread.
+    void startVif1Worker();
+    void stopVif1Worker();
+    // Waits until the worker ran every transfer queued so far. Returns at once without a worker, with nothing queued,
+    // or on the worker itself.
+    void syncVif1Worker() const;
+    bool onVif1Worker() const { return m_vif1Worker.joinable() && std::this_thread::get_id() == m_vif1WorkerId; }
 
     uint8_t *getVU1Code() { return m_vu1Code; }
     const uint8_t *getVU1Code() const { return m_vu1Code; }
@@ -447,6 +479,25 @@ public:
     std::vector<PendingTransfer> m_pendingVif1Transfers;
     // MKSM: the largest chain buffer of the transfers already run, reused by the next DMA chain
     std::vector<uint8_t> m_spareChainBuffer;
+    // MKSM: the VIF1 worker (startVif1Worker). A batch is what one processPendingTransfers call queued, run in order:
+    // the GIF transfers (PATH3), then the VIF1 ones, then the GIF arbiter drained.
+    struct Vif1WorkerBatch
+    {
+        std::vector<std::vector<uint8_t>> gif;
+        std::vector<std::vector<uint8_t>> vif1;
+    };
+    std::thread m_vif1Worker;
+    std::thread::id m_vif1WorkerId;
+    mutable std::mutex m_vif1WorkerMutex;
+    std::condition_variable m_vif1WorkerCv;
+    mutable std::condition_variable m_vif1WorkerDoneCv;
+    std::deque<Vif1WorkerBatch> m_vif1WorkerQueue;
+    std::vector<std::vector<uint8_t>> m_vif1WorkerFreeBuffers; // the buffers of the batches run, for the next ones
+    std::atomic<uint64_t> m_vif1WorkerQueued{0};
+    std::atomic<uint64_t> m_vif1WorkerDone{0};
+    bool m_vif1WorkerStop = false;
+    void vif1WorkerLoop();
+    std::vector<uint8_t> takeVif1WorkerBuffer(bool largest);
     void recycleChainBuffers(std::vector<PendingTransfer> &transfers);
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;

@@ -4,6 +4,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -45,6 +46,14 @@ namespace
     inline bool isIoRegister(uint32_t addr)
     {
         return Ps2AddressInRange(addr, PS2_IO_BASE, PS2_IO_SIZE);
+    }
+
+    // MKSM: the IO registers of the state the VIF1 worker owns (PS2Memory::startVif1Worker): GIF, VIF1, the VIF1 and
+    // GIF FIFOs.
+    inline bool isVif1WorkerIoRegister(uint32_t addr)
+    {
+        return (addr >= 0x10003000u && addr < 0x10003800u) || (addr >= 0x10003C00u && addr < 0x10004000u) ||
+               (addr >= 0x10005000u && addr < 0x10007000u);
     }
 
     inline uint64_t *gsRegPtr(GSRegisters &gs, uint32_t addr)
@@ -247,6 +256,7 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    stopVif1Worker(); // MKSM
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -596,11 +606,12 @@ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t
     {
         return ptr;
     }
-    if (const uint8_t *ptr = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code))
-    {
-        return ptr;
-    }
-    return mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    const uint8_t *vu1 = mapRange(PS2_VU1_CODE_BASE, PS2_VU1_CODE_SIZE, m_vu1Code);
+    if (!vu1)
+        vu1 = mapRange(PS2_VU1_DATA_BASE, PS2_VU1_DATA_SIZE, m_vu1Data);
+    if (vu1)
+        syncVif1Worker(); // MKSM: VIF1 and the VU1 programs write it on the worker
+    return vu1;
 }
 
 uint32_t PS2Memory::translateAddress(uint32_t virtualAddress)
@@ -784,6 +795,8 @@ uint32_t PS2Memory::read32(uint32_t address)
     {
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (regOff != kGsCsrRegOffset)
+            syncVif1Worker(); // MKSM: the worker's GS packets
         if (regOff == kGsCsrRegOffset)
         {
             uint64_t val = gs_regs.csr.load();
@@ -831,6 +844,8 @@ uint64_t PS2Memory::read64(uint32_t address)
     if (isGsPrivReg(address))
     {
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (regOff != kGsCsrRegOffset)
+            syncVif1Worker(); // MKSM: the worker's GS packets
         if (regOff == kGsCsrRegOffset)
         {
             return gs_regs.csr.load();
@@ -991,6 +1006,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        syncVif1Worker(); // MKSM: the worker's GS packets
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -1051,6 +1067,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
 
     if (isGsPrivReg(address))
     {
+        syncVif1Worker(); // MKSM: the worker's GS packets
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -1119,6 +1136,7 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     {
         alignas(16) uint8_t fifoData[16];
         _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
+        syncVif1Worker(); // MKSM
         processVIF1Data(fifoData, sizeof(fifoData));
         return;
     }
@@ -1162,6 +1180,8 @@ void PS2Memory::write128(uint32_t address, __m128i value)
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    if (isVif1WorkerIoRegister(address) || isGsPrivReg(address))
+        syncVif1Worker(); // MKSM
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -1723,6 +1743,31 @@ void PS2Memory::recycleChainBuffers(std::vector<PendingTransfer> &transfers)
 void PS2Memory::processPendingTransfers()
 {
     const bool hadGif = !m_pendingGifTransfers.empty();
+    // MKSM: with the worker the GIF and VIF1 transfers are copied into a batch it runs (startVif1Worker)
+    const bool toWorker = m_vif1Worker.joinable() && (hadGif || !m_pendingVif1Transfers.empty());
+    Vif1WorkerBatch batch;
+    auto sendGif = [&](const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (!toWorker)
+        {
+            submitGifPacket(GifPathId::Path3, data, sizeBytes, false);
+            return;
+        }
+        std::vector<uint8_t> copy = takeVif1WorkerBuffer(false);
+        copy.assign(data, data + sizeBytes);
+        batch.gif.push_back(std::move(copy));
+    };
+    auto sendVif1 = [&](const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (!toWorker)
+        {
+            processVIF1Data(data, sizeBytes);
+            return;
+        }
+        std::vector<uint8_t> copy = takeVif1WorkerBuffer(false);
+        copy.assign(data, data + sizeBytes);
+        batch.vif1.push_back(std::move(copy));
+    };
     uint32_t observedGifQwc = 0u;
     for (const auto &transfer : m_pendingGifTransfers)
     {
@@ -1746,7 +1791,10 @@ void PS2Memory::processPendingTransfers()
         {
             m_seenGifCopy = true;
             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-            submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
+            if (toWorker)
+                batch.gif.push_back(std::move(p.chainData)); // MKSM: the chain is already a copy
+            else
+                submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
         }
         else if (p.qwc > 0)
         {
@@ -1775,7 +1823,7 @@ void PS2Memory::processPendingTransfers()
                         break;
                     m_seenGifCopy = true;
                     m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-                    submitGifPacket(GifPathId::Path3, m_scratchpad + srcPhys, chunk, false);
+                    sendGif(m_scratchpad + srcPhys, chunk); // MKSM
                     bytesLeft -= chunk;
                     srcPhys += chunk;
                 }
@@ -1794,7 +1842,7 @@ void PS2Memory::processPendingTransfers()
                         break;
                     m_seenGifCopy = true;
                     m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
-                    submitGifPacket(GifPathId::Path3, m_rdram + srcPhys, chunk, false);
+                    sendGif(m_rdram + srcPhys, chunk); // MKSM
                     bytesLeft -= chunk;
                     srcPhys += chunk;
                 }
@@ -1868,7 +1916,10 @@ void PS2Memory::processPendingTransfers()
     {
         if (!p.chainData.empty())
         {
-            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
+            if (toWorker)
+                batch.vif1.push_back(std::move(p.chainData)); // MKSM: the chain is already a copy
+            else
+                processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
         }
         else if (p.qwc > 0)
         {
@@ -1895,7 +1946,7 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_SCRATCHPAD_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    processVIF1Data(m_scratchpad + srcPhys, chunk);
+                    sendVif1(m_scratchpad + srcPhys, chunk); // MKSM
                     bytesLeft -= chunk;
                     srcPhys += chunk;
                 }
@@ -1912,7 +1963,7 @@ void PS2Memory::processPendingTransfers()
                         chunk = PS2_RAM_SIZE - srcPhys;
                     if (chunk == 0)
                         break;
-                    processVIF1Data(srcPhys, chunk);
+                    sendVif1(m_rdram + srcPhys, chunk); // MKSM (srcPhys + chunk stays within RAM)
                     bytesLeft -= chunk;
                     srcPhys += chunk;
                 }
@@ -1922,7 +1973,21 @@ void PS2Memory::processPendingTransfers()
     recycleChainBuffers(m_pendingVif1Transfers);
     m_pendingVif1Transfers.clear();
 
-    if (m_gifArbiter)
+    if (toWorker)
+    {
+        // MKSM: no more than 64 batches ahead of the worker
+        if (m_vif1WorkerQueued.load(std::memory_order_relaxed) - m_vif1WorkerDone.load(std::memory_order_acquire) >= 64u)
+            syncVif1Worker();
+        {
+            std::lock_guard<std::mutex> lock(m_vif1WorkerMutex);
+            m_vif1WorkerQueue.push_back(std::move(batch));
+            m_vif1WorkerQueued.fetch_add(1u, std::memory_order_relaxed);
+        }
+        m_vif1WorkerCv.notify_one();
+        if (m_spareChainBuffer.capacity() == 0u)
+            m_spareChainBuffer = takeVif1WorkerBuffer(true); // the chain buffers went with the batch
+    }
+    else if (m_gifArbiter && !m_vif1Worker.joinable()) // MKSM: with the worker, the worker drains it
         m_gifArbiter->drain();
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
@@ -1965,6 +2030,109 @@ void PS2Memory::processPendingTransfers()
         queueCompletedDmacCause(1u);
         m_ioRegisters[VIF1_CHANNEL + 0x00] &= ~0x100u;
         m_ioRegisters[VIF1_CHANNEL + 0x20] = 0;
+    }
+}
+
+// MKSM: the VIF1 worker (see ps2_memory.h, startVif1Worker).
+void PS2Memory::startVif1Worker()
+{
+    if (m_vif1Worker.joinable())
+        return;
+    m_vif1WorkerStop = false;
+    m_vif1Worker = std::thread([this] { vif1WorkerLoop(); });
+    m_vif1WorkerId = m_vif1Worker.get_id();
+}
+
+void PS2Memory::stopVif1Worker()
+{
+    if (!m_vif1Worker.joinable())
+        return;
+    {
+        std::lock_guard<std::mutex> lock(m_vif1WorkerMutex);
+        m_vif1WorkerStop = true;
+    }
+    m_vif1WorkerCv.notify_all();
+    m_vif1Worker.join(); // after the batches still queued
+    m_vif1WorkerId = std::thread::id{};
+}
+
+void PS2Memory::syncVif1Worker() const
+{
+    const uint64_t queued = m_vif1WorkerQueued.load(std::memory_order_acquire);
+    if (m_vif1WorkerDone.load(std::memory_order_acquire) == queued || onVif1Worker())
+        return;
+    // A short wait first: the worker is usually near the end of its batch.
+    const auto spinUntil = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+    while (std::chrono::steady_clock::now() < spinUntil)
+    {
+        if (m_vif1WorkerDone.load(std::memory_order_acquire) == queued)
+            return;
+        std::this_thread::yield();
+    }
+    std::unique_lock<std::mutex> lock(m_vif1WorkerMutex);
+    m_vif1WorkerDoneCv.wait(lock, [&] { return m_vif1WorkerDone.load(std::memory_order_acquire) == queued; });
+}
+
+std::vector<uint8_t> PS2Memory::takeVif1WorkerBuffer(bool largest)
+{
+    std::lock_guard<std::mutex> lock(m_vif1WorkerMutex);
+    if (m_vif1WorkerFreeBuffers.empty())
+        return {};
+    size_t pick = m_vif1WorkerFreeBuffers.size() - 1u;
+    if (largest)
+    {
+        for (size_t index = 0; index < m_vif1WorkerFreeBuffers.size(); ++index)
+        {
+            if (m_vif1WorkerFreeBuffers[index].capacity() > m_vif1WorkerFreeBuffers[pick].capacity())
+                pick = index;
+        }
+    }
+    std::vector<uint8_t> buffer = std::move(m_vif1WorkerFreeBuffers[pick]);
+    m_vif1WorkerFreeBuffers.erase(m_vif1WorkerFreeBuffers.begin() + static_cast<std::ptrdiff_t>(pick));
+    return buffer;
+}
+
+void PS2Memory::vif1WorkerLoop()
+{
+    for (;;)
+    {
+        Vif1WorkerBatch batch;
+        {
+            std::unique_lock<std::mutex> lock(m_vif1WorkerMutex);
+            m_vif1WorkerCv.wait(lock, [&] { return m_vif1WorkerStop || !m_vif1WorkerQueue.empty(); });
+            if (m_vif1WorkerQueue.empty())
+                return;
+            batch = std::move(m_vif1WorkerQueue.front());
+            m_vif1WorkerQueue.pop_front();
+        }
+        try
+        {
+            for (const std::vector<uint8_t> &data : batch.gif)
+                submitGifPacket(GifPathId::Path3, data.data(), static_cast<uint32_t>(data.size()), false);
+            for (const std::vector<uint8_t> &data : batch.vif1)
+                processVIF1Data(data.data(), static_cast<uint32_t>(data.size()));
+            if (m_gifArbiter)
+                m_gifArbiter->drain();
+        }
+        catch (const std::exception &error)
+        {
+            std::cerr << "[PS2Memory] VIF1 worker: " << error.what() << std::endl;
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_vif1WorkerMutex);
+            for (auto *list : {&batch.gif, &batch.vif1})
+            {
+                for (std::vector<uint8_t> &data : *list)
+                {
+                    if (m_vif1WorkerFreeBuffers.size() >= 32u)
+                        break;
+                    data.clear();
+                    m_vif1WorkerFreeBuffers.push_back(std::move(data));
+                }
+            }
+            m_vif1WorkerDone.fetch_add(1u, std::memory_order_release);
+        }
+        m_vif1WorkerDoneCv.notify_all();
     }
 }
 
@@ -2343,6 +2511,9 @@ int PS2Memory::pollDmaRegisters()
 
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
+    if (isVif1WorkerIoRegister(address) ||
+        (isGsPrivReg(address) && ((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset))
+        syncVif1Worker(); // MKSM
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))

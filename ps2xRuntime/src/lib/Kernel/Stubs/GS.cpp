@@ -759,6 +759,7 @@ namespace ps2_stubs
         mem.writeIORegister(GIF_CHANNEL + 0x20u, 5u);
         mem.writeIORegister(GIF_CHANNEL + 0x00u, CHCR_STR_MODE0);
         mem.processPendingTransfers();
+        mem.syncVif1Worker(); // MKSM: the transfer above may run on the VIF1 worker
 
         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
         runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);

@@ -635,6 +635,7 @@ PS2Runtime::~PS2Runtime()
 {
     try
     {
+        m_memory.stopVif1Worker(); // MKSM: before the GS and the GIF arbiter it sends to
         requestStop();
 #if !defined(PLATFORM_VITA)
         stopSpu2Stream(m_spu2Output); // MKSM: the audio thread no longer reads the ring
@@ -781,6 +782,7 @@ bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
 
 bool PS2Runtime::syncCoreSubsystems()
 {
+    m_memory.syncVif1Worker(); // MKSM: the GS stubs call this before they touch the GS
     uint8_t *const rdram = m_memory.getRDRAM();
     uint8_t *const gsVram = m_memory.getGSVRAM();
     if (!rdram || !gsVram)
@@ -801,7 +803,8 @@ bool PS2Runtime::syncCoreSubsystems()
     m_memory.setGifArbiter(&m_gifArbiter);
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                                     // MKSM: not the scheduler's map from the VIF1 worker
+                                     R5900Context *cpuContext = m_eeScheduler && !m_memory.onVif1Worker() ? m_eeScheduler->currentContext() : nullptr;
                                      if (!cpuContext)
                                      {
                                          cpuContext = &m_cpuContext;
@@ -813,13 +816,16 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
+                                     const uint32_t vpuStat =
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+                                     if (vpuStat != cpuContext->vu0_vpu_stat) // MKSM: no write beside the EE's
+                                         cpuContext->vu0_vpu_stat = vpuStat; });
     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                                     // MKSM: not the scheduler's map from the VIF1 worker
+                                     R5900Context *cpuContext = m_eeScheduler && !m_memory.onVif1Worker() ? m_eeScheduler->currentContext() : nullptr;
                                      if (!cpuContext)
                                      {
                                          cpuContext = &m_cpuContext;
@@ -831,10 +837,12 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
+                                     const uint32_t vpuStat =
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u);
+                                     if (vpuStat != cpuContext->vu0_vpu_stat) // MKSM: no write beside the EE's
+                                         cpuContext->vu0_vpu_stat = vpuStat; });
     resetIop();
     m_vu0.reset();
     m_vu1.reset();
@@ -859,6 +867,10 @@ bool PS2Runtime::initialize(const char *title)
             std::cerr << "Failed to bind runtime core subsystems" << std::endl;
             return false;
         }
+        // MKSM: VIF1 and GIF DMA on their own thread (PS2Memory::startVif1Worker); PS2X_VIF1_THREAD=0 keeps them on
+        // the game thread.
+        if (const char *vif1Thread = std::getenv("PS2X_VIF1_THREAD"); !vif1Thread || std::strcmp(vif1Thread, "0") != 0)
+            m_memory.startVif1Worker();
         g_windowTitle = title ? title : ""; // MKSM: frame counter
 #if defined(PLATFORM_VITA)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
@@ -2365,6 +2377,7 @@ void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
     ps2TraceGuestWrite(rdram, GIF_CHCR, 4u, chcr, 0u, "WRITE32", ctx);
     // MKSM: the guest wrote D2_TADR as the DMAC reads it: bit 31 (SPR) selects the scratchpad.
     const uint32_t chainAddr = ps2DmaAddress(tadr);
+    m_memory.syncVif1Worker(); // MKSM: the native paths below write to the GS directly
     if (m_memory.tryProcessNativeGifImageUploadChain(m_gs, chainAddr, chcr))
     {
         drainCompletedDmacHandlers(rdram);

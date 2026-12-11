@@ -1610,6 +1610,80 @@ void register_ps2_memory_tests()
             t.IsTrue(ct32Ok, "all CT32 pixels should survive a preceding paletted upload in the same GIF DMA chain");
         });
 
+        // MKSM: VIF1 and GIF DMA on the worker thread (patch 0059): the data is taken when the DMA starts, the channel
+        // ends at once, and the EE's accesses to VU1 memory and the VIF1 and GIF registers wait for the worker.
+        tc.Run("VIF1 worker: UNPACK data is copied at the kick and VU1 memory waits for the worker", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            mem.startVif1Worker();
+            t.IsFalse(mem.onVif1Worker(), "the test thread is not the worker");
+
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kSrc = 0x00026000u;
+            uint8_t *rdram = mem.getRDRAM();
+            std::memset(rdram + kSrc, 0, 4u * 16u);
+            // NOP x3, UNPACK V4-32 num=2 to qword 5, then 2 vectors; then MARK 0x1234 and NOPs to fill the qword.
+            uint32_t words[16] = {0u, 0u, 0u, makeVifCmd(0x6Cu, 2u, 5u)};
+            for (uint32_t i = 0; i < 8u; ++i)
+                words[4u + i] = 0xA0B0C000u + i;
+            words[12] = makeVifCmd(0x07u, 0u, 0x1234u);
+            std::memcpy(rdram + kSrc, words, sizeof(words));
+            std::memset(mem.getVU1Data(), 0, PS2_VU1_DATA_SIZE);
+
+            for (int round = 0; round < 50; ++round)
+            {
+                std::memcpy(rdram + kSrc, words, sizeof(words));
+                t.IsTrue(mem.writeIORegister(kVif1Ch + 0x10u, kSrc), "write VIF1 MADR should succeed");
+                t.IsTrue(mem.writeIORegister(kVif1Ch + 0x20u, 4u), "write VIF1 QWC should succeed");
+                t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x101u), "write VIF1 CHCR STR should succeed");
+                t.IsTrue((mem.readIORegister(kVif1Ch + 0x00u) & 0x100u) == 0u, "the channel ends at once");
+                std::memset(rdram + kSrc, 0xEE, sizeof(words)); // the game may reuse the buffer now
+                bool ok = true;
+                for (uint32_t i = 0; i < 8u; ++i)
+                    ok = ok && mem.read32(PS2_VU1_DATA_BASE + 5u * 16u + i * 4u) == 0xA0B0C000u + i;
+                t.IsTrue(ok, "VU1 memory read through the EE map holds the unpacked vectors");
+                (void)mem.readIORegister(0x10003C00u); // VIF1_STAT: waits for the worker
+                t.Equals(mem.vif1_regs.mark, 0x1234u, "VIF1's MARK register holds the worker's MARK");
+                mem.writeIORegister(0x10003C30u, 0u);
+                std::memset(mem.getVU1Data() + 5u * 16u, 0, 32u);
+            }
+            mem.stopVif1Worker();
+        });
+
+        tc.Run("VIF1 worker: GIF DMA packets reach the GIF in order before GIF_STAT is read", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            std::vector<uint32_t> firstWords;
+            mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                uint32_t word = 0u;
+                if (sizeBytes >= 4u)
+                    std::memcpy(&word, data, sizeof(word));
+                firstWords.push_back(word);
+            });
+            mem.startVif1Worker();
+            constexpr uint32_t kGifCh = 0x1000A000u;
+            constexpr uint32_t kSrc = 0x00028000u;
+            uint8_t *rdram = mem.getRDRAM();
+            for (uint32_t n = 0; n < 20u; ++n)
+            {
+                std::memset(rdram + kSrc, 0, 32u);
+                const uint32_t word = 0x5000u + n;
+                std::memcpy(rdram + kSrc, &word, sizeof(word));
+                mem.writeIORegister(kGifCh + 0x10u, kSrc);
+                mem.writeIORegister(kGifCh + 0x20u, 2u);
+                mem.writeIORegister(kGifCh + 0x00u, 0x100u);
+            }
+            (void)mem.readIORegister(0x10003020u); // GIF_STAT
+            bool inOrder = firstWords.size() == 20u;
+            for (uint32_t n = 0; inOrder && n < 20u; ++n)
+                inOrder = firstWords[n] == 0x5000u + n;
+            t.IsTrue(inOrder, "the 20 GIF packets arrive whole and in order");
+            mem.stopVif1Worker();
+        });
+
         tc.Run("VIF1 DMA DIRECT forwards payload to GIF callback and clears channel", [](TestCase &t)
         {
             PS2Memory mem;
