@@ -41,6 +41,7 @@ add_library(ps2_test_lib STATIC
     src/ps2_spu2_output_tests.cpp # MKSM
     src/ps2_iop_clock_tests.cpp # MKSM
     src/ps2_guest_trace_tests.cpp # MKSM
+    src/ps2_discord_rpc_tests.cpp # MKSM
 )
 
 target_include_directories(ps2_test_lib PRIVATE
