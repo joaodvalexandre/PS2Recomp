@@ -73,7 +73,7 @@ void VU1Interpreter::resetScheduler()
     m_vfWritePipeline = {};
     m_viWritePipeline = {};
     m_accWritePipeline = {};
-    m_xgkick = {};
+    resetXgkick();
     m_vfReady = {};
     m_viReady = {};
     m_accReady = {};
@@ -89,6 +89,22 @@ void VU1Interpreter::resetScheduler()
     m_stopRequested = false;
     m_pendingHaltD = false;
     m_pendingHaltT = false;
+}
+
+// MKSM: every launch reset the XGKICK state with `m_xgkick = {}`, which zeroes a 64 KB temporary and copies it:
+// with the game's hundreds of VU0 and VU1 launches a frame that was a tenth of the game thread's time. The packet
+// buffer is written before it is read (bytes below copiedBytes; totalBytes is never more), so only the transfer
+// state needs resetting.
+void VU1Interpreter::resetXgkick()
+{
+    m_xgkick.sourceAddress = 0;
+    m_xgkick.totalBytes = 0;
+    m_xgkick.copiedBytes = 0;
+    m_xgkick.currentTagEnd = 0;
+    m_xgkick.cycleCredit = 0;
+    m_xgkick.issueCycle = 0;
+    m_xgkick.active = false;
+    m_xgkick.currentTagEop = false;
 }
 
 void VU1Interpreter::reset()
@@ -932,7 +948,7 @@ void VU1Interpreter::startXgkick(uint32_t qwordAddress)
         return;
 
     const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
-    m_xgkick = {};
+    resetXgkick();
     m_xgkick.active = true;
     m_xgkick.sourceAddress = sourceAddress;
     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.

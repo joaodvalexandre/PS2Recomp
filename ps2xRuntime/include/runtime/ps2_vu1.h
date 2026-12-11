@@ -277,6 +277,7 @@ private:
     void startXgkick(uint32_t qwordAddress);
 
     void resetScheduler();
+    void resetXgkick(); // MKSM: the transfer state only, not the 64 KB packet buffer
     void commitReadyPipelines();
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);

@@ -1256,6 +1256,56 @@ void register_ps2_vu1_tests()
             }
         });
 
+        tc.Run("a shorter XGKICK after a longer one sends only its own packet", [](TestCase &t)
+        {
+            // MKSM: the XGKICK reset keeps the packet buffer (patch 0050); nothing of an earlier packet may leak
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            std::vector<std::vector<uint8_t>> captured;
+            mem.setGifPacketCallback([&](const uint8_t *packet, uint32_t sizeBytes)
+            {
+                captured.emplace_back(packet, packet + sizeBytes);
+            });
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+            uint8_t *code = mem.getVU1Code();
+            uint8_t *data = mem.getVU1Data();
+            std::memset(code, 0, PS2_VU1_CODE_SIZE);
+            std::memset(data, 0, PS2_VU1_DATA_SIZE);
+
+            // qword 0: an IMAGE tag of three qwords; qword 8: an IMAGE tag of one qword
+            const uint64_t longTag = makeGifTag(3u, GIF_FMT_IMAGE, 0u, true);
+            const uint64_t shortTag = makeGifTag(1u, GIF_FMT_IMAGE, 0u, true);
+            std::memcpy(data + 0u, &longTag, sizeof(longTag));
+            std::memset(data + 16u, 0x33, 48u);
+            std::memcpy(data + 128u, &shortTag, sizeof(shortTag));
+            std::memset(data + 144u, 0x44, 16u);
+            writeVuInstructionPair(code, 0u, makeVuLowerSpecial(0x6Cu, 1u), kVuUpperNop);
+            for (uint32_t pc = 8u; pc < 64u; pc += 8u)
+                writeVuInstructionPair(code, pc, 0u, kVuUpperNop);
+
+            VU1Interpreter vu1;
+            vu1.state().vi[1] = 0;
+            vu1.execute(code, PS2_VU1_CODE_SIZE, data, PS2_VU1_DATA_SIZE, gs, &mem, 0u, 0u, 0u, 8u);
+            vu1.state().vi[1] = 8;
+            vu1.execute(code, PS2_VU1_CODE_SIZE, data, PS2_VU1_DATA_SIZE, gs, &mem, 0u, 0u, 0u, 8u);
+
+            t.Equals(captured.size(), static_cast<size_t>(2u), "each launch should send its packet");
+            if (captured.size() == 2u)
+            {
+                t.Equals(captured[0].size(), static_cast<size_t>(64u), "the first packet is a tag and three qwords");
+                t.Equals(captured[1].size(), static_cast<size_t>(32u), "the second packet is a tag and one qword");
+                bool own = captured[1].size() == 32u;
+                for (size_t i = 16u; own && i < 32u; ++i)
+                    own = captured[1][i] == 0x44u;
+                t.IsTrue(own && std::memcmp(captured[1].data(), &shortTag, sizeof(shortTag)) == 0,
+                         "the second packet should hold only its own tag and payload");
+            }
+        });
+
         tc.Run("a second XGKICK stalls until the active PATH1 transfer completes", [](TestCase &t)
         {
             PS2Memory mem;
