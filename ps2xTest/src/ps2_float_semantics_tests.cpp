@@ -286,6 +286,16 @@ void register_ps2_float_semantics_tests()
                      "zero set, sign cleared, the sticky bits kept");
         });
 
+        // MKSM: SQRT.S fd, ft: the operand is in the ft field and the fs field is zero (0x460C0044 is
+        // "sqrt.s $f1, $f12" in the game). The translator took fs: every square root was the root of $f0.
+        tc.Run("SQRT.S takes its operand from ft", [](TestCase &t)
+        {
+            CodeGenerator gen({}, {});
+            const std::string root = gen.translateInstruction(makeCop1S(COP1_S_SQRT, 1, 0, 12));
+            t.IsTrue(root.find("ctx->f[1] = FPU_SQRT_S(ctx->f[12])") != std::string::npos,
+                     "SQRT.S should write sqrt(ft) to fd but got: " + root);
+        });
+
         tc.Run("DIV.S and RSQRT.S translate to the PS2 semantics helpers", [](TestCase &t)
         {
             CodeGenerator gen({}, {});
