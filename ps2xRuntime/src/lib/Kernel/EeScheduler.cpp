@@ -443,7 +443,11 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
         renewTimeSlice(); // MKSM: no time-slice switch while interrupts are disabled
         return false;
     }
-    if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
+    // MKSM: the EE kernel has no time slicing: a running thread keeps the CPU until it blocks, yields or a thread of
+    // higher priority becomes ready. Switching to a ready thread of the same priority at the end of a slice let a
+    // game thread run in the middle of another's work (a node of a parent list linked to itself during a load)
+    if (running != nullptr && running->currentPriority > 0 &&
+        hasReadyAtOrAbovePriority(running->currentPriority - 1))
     {
         m_rescheduleRequested = true;
         m_timeSliceExpired = true;

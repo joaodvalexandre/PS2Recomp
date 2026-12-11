@@ -859,7 +859,8 @@ void register_ps2_runtime_interrupt_tests()
             env.runtime.eeScheduler().run();
 
             t.Equals(g_slicePeerRunsDuringDi, 0u, "a thread of the same priority must not run while interrupts are disabled");
-            t.Equals(g_slicePeerRunsAfterEi, 1u, "the time slice gives the peer its turn once interrupts are enabled");
+            // MKSM: nor after they are enabled: the EE kernel has no time slicing, the peer waits for the main thread to block
+            t.Equals(g_slicePeerRunsAfterEi, 0u, "a thread of the same priority must not run at the end of a time slice");
         });
 
         tc.Run("an event posted between dispatches is processed at the next return", [](TestCase &t)
