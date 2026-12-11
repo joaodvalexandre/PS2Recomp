@@ -21,6 +21,7 @@
 #include "ps2_picture_shots.h" // MKSM
 #include <thread>
 #include "ps2_host_aspect.h"
+#include "ps2_host_overlay.h" // MKSM: a game override's overlay over the picture
 #include "ps2_iop_host.h"
 #include "runtime/ps2_iop_clock.h" // MKSM
 #include "Kernel/Stubs/SIF.h"      // MKSM
@@ -2963,6 +2964,7 @@ void PS2Runtime::run()
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
+        ps2DrawHostOverlay(screenWidth, screenHeight, picture); // MKSM: a game override's overlay, last
         EndDrawing();
 
         if (WindowShouldClose())

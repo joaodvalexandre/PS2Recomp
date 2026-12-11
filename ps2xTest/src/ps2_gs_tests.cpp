@@ -13,6 +13,7 @@
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 #include "ps2_host_aspect.h"
+#include "ps2_host_overlay.h"
 
 #include <algorithm>
 #include <atomic>
@@ -4651,6 +4652,29 @@ void register_ps2_gs_tests()
             const Ps2HostPictureRect fill = ps2HostPictureRect(1000.0f, 500.0f, 0.0f);
             t.IsTrue(approx(fill.width, 1000.0f) && approx(fill.height, 500.0f) && approx(fill.x, 0.0f) && approx(fill.y, 0.0f),
                      "aspect 0 fills the window");
+        });
+
+        // MKSM: a game override draws over the picture through ps2SetHostOverlay; the window loop calls it with the
+        // window's size and the picture's rectangle.
+        tc.Run("the host overlay is called with the window and the picture, and can be removed", [](TestCase &t)
+        {
+            static int calls = 0;
+            static float seenWidth = 0.0f, seenPictureX = 0.0f;
+            calls = 0;
+            ps2DrawHostOverlay(800.0f, 600.0f, Ps2HostPictureRect{});
+            t.Equals(calls, 0, "no overlay: nothing is called");
+            ps2SetHostOverlay([](float windowWidth, float, const Ps2HostPictureRect &picture)
+                              {
+                                  ++calls;
+                                  seenWidth = windowWidth;
+                                  seenPictureX = picture.x;
+                              });
+            ps2DrawHostOverlay(1920.0f, 1080.0f, ps2HostPictureRect(1920.0f, 1080.0f, 4.0f / 3.0f));
+            t.Equals(calls, 1, "the overlay is called once a frame");
+            t.IsTrue(seenWidth == 1920.0f && seenPictureX == 240.0f, "it gets the window's width and the picture's rectangle");
+            ps2SetHostOverlay(nullptr);
+            ps2DrawHostOverlay(1920.0f, 1080.0f, Ps2HostPictureRect{});
+            t.Equals(calls, 1, "a removed overlay is not called");
         });
 
         // MKSM: upstream's GPU backend (paraLLEl-GS, feature/performance-patch-1) takes the GS commands raw: the frontend
