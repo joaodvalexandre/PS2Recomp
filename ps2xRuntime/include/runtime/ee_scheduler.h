@@ -449,6 +449,8 @@ private:
     uint32_t m_gsVSyncCallbackSp = 0;
     std::unordered_map<uint64_t, uint32_t> m_invocationStackTops;
     std::atomic<uint64_t> m_nextDeadlineCycle{0};
+    std::atomic<int64_t> m_nextDeadlineHostNs{0}; // MKSM: host time of the next deadline (steady clock, ns)
+    uint32_t m_hostClockChecks = 0u;              // MKSM: checkpoints since the last host clock comparison
 
     mutable std::mutex m_snapshotMutex;
     EeKernelSnapshot m_snapshot;

@@ -175,6 +175,33 @@ namespace
         runtime->requestStop();
     }
 
+    constexpr uint32_t kSpinningGuestPc = 0x00160300u;
+    std::atomic<bool> g_spinSawVSync{false};
+    std::chrono::steady_clock::time_point g_spinStart{};
+
+    // MKSM: a guest loop that spends host time in each iteration but accounts only the generated checkpoint
+    // cycles, like a game polling a status under a lock. It stops at the first VBlank, or after three host seconds.
+    void spinningGuest(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = kSpinningGuestPc;
+        for (int i = 0; i < 4; ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            const bool sawVSync = runtime->eeScheduler().currentVSyncTick() >= 1u;
+            if (sawVSync || std::chrono::steady_clock::now() - g_spinStart > std::chrono::seconds(3))
+            {
+                g_spinSawVSync = sawVSync;
+                ctx->pc = 0u;
+                runtime->requestStop();
+                return;
+            }
+            if (runtime->eeCheckpointDue())
+            {
+                return;
+            }
+        }
+    }
+
     void schedulerIntcHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
     {
         g_dispatchTrace.push_back(2);
@@ -523,6 +550,26 @@ void register_ps2_runtime_interrupt_tests()
             t.Equals(g_resumedResult, 0, "the first VBlank field should return even-field parity");
             t.Equals(g_vsyncCsr & 0x2000ull, 0x2000ull,
                      "the first VBlank should publish GS CSR.FIELD before resuming guest code");
+        });
+
+        // MKSM: a guest loop that spends host time in each iteration (syscalls, locks) accounts only a few EE
+        // cycles per checkpoint, so the VBlank deadline would be reached minutes of host time late and a game
+        // waiting for its vsync callback (which wakes its worker threads) would wait forever. The EE clock catches
+        // up with the host clock at checkpoints.
+        tc.Run("a guest loop that spends host time still receives the VBlank", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kSpinningGuestPc, spinningGuest);
+            g_spinSawVSync = false;
+            g_spinStart = std::chrono::steady_clock::now();
+            R5900Context mainContext{};
+            mainContext.pc = kSpinningGuestPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+            t.IsTrue(g_spinSawVSync, "the VBlank must arrive in host time, not after millions of checkpoints");
+            t.IsTrue(std::chrono::steady_clock::now() - g_spinStart < std::chrono::seconds(2),
+                     "the VBlank should arrive within a couple of host vblank periods");
         });
 
         tc.Run("VBlank IRQ invocation completes before the resumed base context", [](TestCase &t)
