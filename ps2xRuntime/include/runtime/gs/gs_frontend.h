@@ -136,6 +136,8 @@ public:
     void vblank();
     // MKSM: field rendering is shown as the blend of the last two fields (runtime/gs/gs_field_blend.h); on by default.
     void setFieldBlending(bool enabled) { m_fieldBlending.store(enabled, std::memory_order_relaxed); }
+    // MKSM: hands the raster backend new picture settings (GSRasterBackend::SetPictureSettings), from any thread.
+    void setPictureSettings(uint32_t samples, bool progressive);
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,

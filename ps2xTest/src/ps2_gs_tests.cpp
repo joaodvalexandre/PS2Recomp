@@ -5494,6 +5494,56 @@ void register_ps2_gs_tests()
                      "the packets should run in order");
         });
 
+        tc.Run("picture settings reach the raster backend, also through the threaded GS backend", [](TestCase &t)
+        {
+            // MKSM: a settings menu changes super-sampling and the progressive scanout while the game runs
+            struct PictureBackend final : GSRasterBackend
+            {
+                uint32_t samples = 0u;
+                bool progressive = false;
+                int calls = 0;
+                void Initialize(uint8_t *, uint32_t) override {}
+                void Reset() override {}
+                void Submit(const GSPrimitiveBatch &) override {}
+                void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+                void BeginTransfer(const GSTransferCommand &) override {}
+                void UploadImage(const uint8_t *, uint32_t) override {}
+                void Flush() override {}
+                void TextureFlush() override {}
+                void Sync(GSSyncReason) override {}
+                PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+                bool ClearFramebuffer(const GSContext &, uint32_t) override { return true; }
+                uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+                uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+                void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+                void SnapshotVram(std::vector<uint8_t> &out) const override { out.assign(4u * 1024u * 1024u, 0u); }
+                GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+                void SetPictureSettings(uint32_t s, bool p) override
+                {
+                    samples = s;
+                    progressive = p;
+                    ++calls;
+                }
+            };
+            std::vector<uint8_t> vram(4u * 1024u * 1024u, 0u);
+            GSRegisters priv{};
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &priv);
+            auto backend = std::make_unique<PictureBackend>();
+            PictureBackend &direct = *backend;
+            gs.setRasterBackend(std::move(backend));
+            gs.setPictureSettings(4u, true);
+            t.IsTrue(direct.calls == 1 && direct.samples == 4u && direct.progressive,
+                     "the GS should hand the settings to its backend");
+
+            auto inner = std::make_unique<PictureBackend>();
+            PictureBackend &wrapped = *inner;
+            auto threaded = CreateThreadedGSBackend(std::move(inner), 4096u);
+            threaded->SetPictureSettings(16u, false);
+            t.IsTrue(wrapped.calls == 1 && wrapped.samples == 16u && !wrapped.progressive,
+                     "the threaded GS backend should hand them to the backend it wraps");
+        });
+
         tc.Run("the threaded GS backend runs a packet too large for its ring itself, after the ones before it",
                [](TestCase &t)
         {

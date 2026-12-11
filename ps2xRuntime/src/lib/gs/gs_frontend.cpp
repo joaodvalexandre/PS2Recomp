@@ -1853,6 +1853,14 @@ uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
     return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
 }
 
+// MKSM: picture settings changed while running (any thread); the lifetime lock keeps the backend from being swapped.
+void GS::setPictureSettings(uint32_t samples, bool progressive)
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (m_backend)
+        m_backend->SetPictureSettings(samples, progressive);
+}
+
 void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 {
     if (!backend)

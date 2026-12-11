@@ -195,20 +195,22 @@ namespace
         bool progressive = false;
         bool flipPhase = false; // PS2X_GS_FIELD_PHASE=flip: the other field parity (for checking a game's field order)
 
+        static ParallelGS::SuperSampling samplesOf(int count)
+        {
+            switch (count)
+            {
+            case 2: return ParallelGS::SuperSampling::X2;
+            case 4: return ParallelGS::SuperSampling::X4;
+            case 8: return ParallelGS::SuperSampling::X8;
+            case 16: return ParallelGS::SuperSampling::X16;
+            default: return ParallelGS::SuperSampling::X1;
+            }
+        }
+
         PictureSettings()
         {
             if (const char *ssaa = std::getenv("PS2X_GS_SSAA"))
-            {
-                switch (std::atoi(ssaa))
-                {
-                case 1: samples = ParallelGS::SuperSampling::X1; break;
-                case 2: samples = ParallelGS::SuperSampling::X2; break;
-                case 8: samples = ParallelGS::SuperSampling::X8; break;
-                case 16: samples = ParallelGS::SuperSampling::X16; break;
-                case 4: samples = ParallelGS::SuperSampling::X4; break;
-                default: samples = ParallelGS::SuperSampling::X1; break;
-                }
-            }
+                samples = samplesOf(std::atoi(ssaa));
             if (const char *progressiveSetting = std::getenv("PS2X_GS_PROGRESSIVE"))
                 progressive = std::atoi(progressiveSetting) != 0;
             if (const char *phase = std::getenv("PS2X_GS_FIELD_PHASE"))
@@ -359,11 +361,28 @@ namespace
         }
 
     public:
+        // MKSM: a settings menu changes the picture while the game runs (GSOptions::dynamic_super_sampling); the
+        // progressive scanout is read at each vertical blank, and needs 4 samples or more
+        void SetPictureSettings(uint32_t samples, bool progressive) override
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            const ParallelGS::SuperSampling rate = PictureSettings::samplesOf(int(samples));
+            if (rate != settings.samples)
+            {
+                gs.set_super_sampling_rate(rate, true, false); // as GSOptions' defaults: ordered grid, no textures
+                settings.samples = rate;
+            }
+            settings.progressive = progressive && int(rate) >= int(ParallelGS::SuperSampling::X4);
+        }
+
         explicit ParallelBackend(GSRegisters &registers) : priv(registers)
         {
             installCrashTrace(); // MKSM: diagnostic (MKSM_CRASH_TRACE)
             ParallelGS::GSOptions options{}; // MKSM: super-sampling (PictureSettings)
             options.super_sampling = settings.samples;
+            // MKSM: the rate can change while the game runs (SetPictureSettings); paraLLEl-GS then sizes its sample
+            // memory for the largest rate the GPU supports (with 16 samples, 18 copies of the 4 MB of GS memory, twice)
+            options.dynamic_super_sampling = true;
             if (!gs.init(&vulkan.device, options))
                 throw std::runtime_error("parallel-gs: GS initialization failed; check Vulkan feature diagnostics above");
             // MKSM: no sampler feedback (texture analysis, new in paraLLEl-GS 3a66c19): AMD's Vulkan driver

@@ -221,6 +221,12 @@ namespace
             enqueueLocked(Op::VBlank, 0u, 0u, reinterpret_cast<const uint8_t *>(&request), sizeof(request));
         }
 
+        // MKSM: as Present, straight to the wrapped backend, which applies the settings under its own lock.
+        void SetPictureSettings(uint32_t samples, bool progressive) override
+        {
+            m_inner->SetPictureSettings(samples, progressive);
+        }
+
     private:
         // Producer side (m_produceMutex held). Returns false, after draining the ring, for a payload too large for
         // it: the caller then runs the command itself.

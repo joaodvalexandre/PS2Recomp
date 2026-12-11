@@ -44,4 +44,8 @@ public:
     // per field, in order, as the CRTC sees them (paraLLEl-GS's deinterlacer weaves each field with the ones before).
     // Present then hands the host the last picture scanned out.
     virtual void VBlank(const GSPresentationRequest &) {}
+
+    // MKSM: picture settings changed while the game runs (a settings menu), from any thread: super-sampling (1, 2, 4, 8
+    // or 16 samples) and the progressive scanout. A backend without them ignores the call.
+    virtual void SetPictureSettings(uint32_t /*samples*/, bool /*progressive*/) {}
 };
