@@ -50,9 +50,9 @@ namespace
         ps2_stubs::scePadPortClose(rdram.data(), &ctx, nullptr);
     }
 
-    void runPadRead(R5900Context &ctx, std::vector<uint8_t> &rdram)
+    void runPadRead(R5900Context &ctx, std::vector<uint8_t> &rdram, uint32_t port = 0)
     {
-        setRegU32(ctx, 4, 0u);
+        setRegU32(ctx, 4, port);
         setRegU32(ctx, 5, 0u);
         setRegU32(ctx, 6, kPadDataAddr); // a2
         ps2_stubs::scePadRead(rdram.data(), &ctx, nullptr);
@@ -97,6 +97,35 @@ void register_pad_input_tests()
         // MKSM: the IOP's pad driver keeps the buffer given to scePadPortOpen up to date (two 128-byte halves, each
         // starting with the 32 bytes scePadRead returns). Mortal Kombat: Shaolin Monks reads its buttons from there;
         // with the buffer left at zero every button looked held and no press registered.
+        // MKSM: a port's own override comes before the one of every port, and leaves the other port alone
+        tc.Run("scePadRead uses a port's own override first", [](TestCase &t)
+               {
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
+            R5900Context ctx;
+
+            ps2_stubs::scePadInit(rdram.data(), &ctx, nullptr);
+            openPadPort(ctx, rdram, 0);
+            openPadPort(ctx, rdram, 1);
+
+            const uint16_t all = static_cast<uint16_t>(0xFFFFu & ~kPadBtnCross);
+            const uint16_t second = static_cast<uint16_t>(0xFFFFu & ~kPadBtnStart);
+            ps2_stubs::setPadOverrideState(all, 0x80, 0x80, 0x80, 0x80);
+            ps2_stubs::setPadPortOverrideState(1, second, 0x80, 0x80, 0x80, 0x80);
+
+            runPadRead(ctx, rdram, 0);
+            t.Equals(readButtons(rdram), all, "port 0 should read the override of every port");
+            runPadRead(ctx, rdram, 1);
+            t.Equals(readButtons(rdram), second, "port 1 should read its own override");
+
+            ps2_stubs::clearPadPortOverrideState(1);
+            runPadRead(ctx, rdram, 1);
+            t.Equals(readButtons(rdram), all, "port 1 should read the override of every port once its own is cleared");
+
+            ps2_stubs::clearPadOverrideState();
+            closePadPort(ctx, rdram, 1);
+            closePadPort(ctx, rdram, 0);
+        });
+
         tc.Run("scePadRead keeps the port's DMA buffer up to date", [](TestCase &t)
                {
             std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);

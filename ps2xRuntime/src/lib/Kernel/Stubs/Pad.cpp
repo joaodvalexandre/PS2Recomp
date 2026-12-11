@@ -64,6 +64,8 @@ namespace ps2_stubs
         std::mutex g_padStateMutex;
         bool g_padOverrideEnabled = false;
         PadInputState g_padOverrideState{};
+        bool g_padPortOverrideEnabled[kPadPortCount]{}; // MKSM: per port, before g_padOverrideState
+        PadInputState g_padPortOverrideState[kPadPortCount]{};
         PadPortState g_padPorts[kPadPortCount]{};
         int g_padReadLogCount = 0;
 
@@ -288,7 +290,12 @@ namespace ps2_stubs
             bool useOverride = false;
             {
                 std::lock_guard<std::mutex> lock(g_padOverrideMutex);
-                if (g_padOverrideEnabled)
+                if (port >= 0 && port < static_cast<int>(kPadPortCount) && g_padPortOverrideEnabled[port])
+                {
+                    state = g_padPortOverrideState[port];
+                    useOverride = true;
+                }
+                else if (g_padOverrideEnabled)
                 {
                     state = g_padOverrideState;
                     useOverride = true;
@@ -893,5 +900,28 @@ namespace ps2_stubs
         std::lock_guard<std::mutex> lock(g_padOverrideMutex);
         g_padOverrideEnabled = false;
         g_padOverrideState = PadInputState{};
+    }
+
+    // MKSM: an override of one port only, before the one of every port
+    void setPadPortOverrideState(int port, uint16_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry)
+    {
+        if (port < 0 || port >= static_cast<int>(kPadPortCount))
+            return;
+        std::lock_guard<std::mutex> lock(g_padOverrideMutex);
+        g_padPortOverrideEnabled[port] = true;
+        g_padPortOverrideState[port].buttons = buttons;
+        g_padPortOverrideState[port].lx = lx;
+        g_padPortOverrideState[port].ly = ly;
+        g_padPortOverrideState[port].rx = rx;
+        g_padPortOverrideState[port].ry = ry;
+    }
+
+    void clearPadPortOverrideState(int port)
+    {
+        if (port < 0 || port >= static_cast<int>(kPadPortCount))
+            return;
+        std::lock_guard<std::mutex> lock(g_padOverrideMutex);
+        g_padPortOverrideEnabled[port] = false;
+        g_padPortOverrideState[port] = PadInputState{};
     }
 }

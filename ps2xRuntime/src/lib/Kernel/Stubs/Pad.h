@@ -78,4 +78,7 @@ namespace ps2_stubs
     PadDebugSnapshot getPadDebugSnapshot();
     void setPadOverrideState(uint16_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);
     void clearPadOverrideState();
+    // MKSM: an override of one port only (a test driving the second player), before the one of every port
+    void setPadPortOverrideState(int port, uint16_t buttons, uint8_t lx, uint8_t ly, uint8_t rx, uint8_t ry);
+    void clearPadPortOverrideState(int port);
 }
