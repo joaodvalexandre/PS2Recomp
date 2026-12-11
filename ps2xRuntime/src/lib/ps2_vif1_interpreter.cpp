@@ -30,6 +30,67 @@ namespace
 {
     constexpr uint8_t kGifFmtImage = 2u;
 
+    // MKSM: UNPACK without mask and without row addition, with CL >= WL (every written vector reads one source
+    // vector), in a known format: the result of the general loop in processVIF1Commands, without its per-field logic.
+    // A vector's first components are replaced (all four for the S formats and V4-5), the others keep their contents.
+    void unpackUnmasked(uint8_t *vu, const uint8_t *src, uint32_t count, uint32_t bytesPerVector, uint32_t vuAddr,
+                        uint32_t cl, uint32_t wl, uint32_t vl, uint32_t vn, bool zeroExtend)
+    {
+        const uint32_t components = vn + 1u;
+        uint32_t blockBase = vuAddr;
+        uint32_t cyclePos = 0u;
+        for (uint32_t i = 0u; i < count; ++i, src += bytesPerVector)
+        {
+            uint8_t *dst = vu + ((blockBase + cyclePos) & 0x3FFu) * 16u;
+            if (++cyclePos == wl)
+            {
+                cyclePos = 0u;
+                blockBase += cl;
+            }
+            if (vl == 0u && vn == 3u)
+            {
+                std::memcpy(dst, src, 16u);
+                continue;
+            }
+            uint32_t lanes[4];
+            std::memcpy(lanes, dst, sizeof(lanes));
+            if (vl == 3u) // V4-5
+            {
+                uint16_t packed = 0u;
+                std::memcpy(&packed, src, sizeof(packed));
+                lanes[0] = packed & 0x1Fu;
+                lanes[1] = (packed >> 5) & 0x1Fu;
+                lanes[2] = (packed >> 10) & 0x1Fu;
+                lanes[3] = (packed >> 15) & 0x01u;
+            }
+            else
+            {
+                for (uint32_t c = 0u; c < components; ++c)
+                {
+                    uint32_t value = 0u;
+                    if (vl == 0u)
+                    {
+                        std::memcpy(&value, src + c * 4u, sizeof(value));
+                    }
+                    else if (vl == 1u)
+                    {
+                        uint16_t raw = 0u;
+                        std::memcpy(&raw, src + c * 2u, sizeof(raw));
+                        value = zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+                    }
+                    else
+                    {
+                        value = zeroExtend ? src[c] : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(src[c])));
+                    }
+                    lanes[c] = value;
+                }
+                if (components == 1u)
+                    lanes[1] = lanes[2] = lanes[3] = lanes[0];
+            }
+            std::memcpy(dst, lanes, sizeof(lanes));
+        }
+    }
+
     uint32_t pendingGifImageQwc(const uint8_t *data, uint32_t sizeBytes)
     {
         if (!data || sizeBytes < 16u)
@@ -611,7 +672,13 @@ void PS2Memory::processVIF1Commands(const uint8_t *data, uint32_t sizeBytes)
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
 
-            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            const uint32_t unpackMode = vif1_regs.mode & 3u;
+            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes && !maskEnable && unpackMode != 1u &&
+                unpackMode != 2u && cl >= wl && (vl != 3u || vn == 3u)) // MKSM: the common case, same result
+            {
+                unpackUnmasked(m_vu1Data, data + pos, writeVectorCount, bytesPerVector, vuAddr, cl, wl, vl, vn, zeroExtend);
+            }
+            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;

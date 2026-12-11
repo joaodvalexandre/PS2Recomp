@@ -561,6 +561,52 @@ void register_ps2_memory_tests()
             t.Equals(mem.vif1_regs.col[3], 0xAAAA0004u, "STCOL should set col[3]");
         });
 
+        // MKSM: unmasked UNPACKs take a fast path (patch 0056); with a zero mask the general loop must give the same
+        // memory, for every format, write cycle, extension and a destination that wraps past the end of VU1 memory
+        tc.Run("VIF UNPACK without mask matches the masked path with a zero mask", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            const uint8_t formats[] = {0x60u, 0x61u, 0x62u, 0x64u, 0x65u, 0x66u, 0x68u, 0x69u, 0x6Au, 0x6Cu, 0x6Du, 0x6Eu, 0x6Fu};
+            const uint32_t cycles[][2] = {{4u, 4u}, {1u, 1u}, {3u, 1u}, {4u, 2u}};
+            std::vector<uint8_t> reference(PS2_VU1_DATA_SIZE);
+            bool allMatch = true;
+            for (const uint8_t format : formats)
+            {
+                for (const auto &cycle : cycles)
+                {
+                    for (const uint16_t extension : {uint16_t{0u}, uint16_t{0x4000u}})
+                    {
+                        const uint32_t vn = (format >> 2) & 3u;
+                        const uint32_t vl = format & 3u;
+                        const uint32_t bits = (vl == 3u) ? 16u : (vn + 1u) * (32u >> vl);
+                        const uint32_t num = 37u;
+                        const uint32_t bytes = ((num * bits / 8u) + 3u) & ~3u;
+                        std::vector<uint8_t> results[2];
+                        for (int masked = 0; masked < 2; ++masked)
+                        {
+                            std::vector<uint8_t> packet;
+                            appendU32(packet, makeVifCmd(0x01u, 0u, static_cast<uint16_t>(cycle[0] | (cycle[1] << 8))));
+                            appendU32(packet, makeVifCmd(0x20u, 0u, 0u));
+                            appendU32(packet, 0u);
+                            appendU32(packet, makeVifCmd(static_cast<uint8_t>(format | (masked ? 0x10u : 0u)),
+                                                         static_cast<uint8_t>(num), static_cast<uint16_t>(1000u | extension)));
+                            for (uint32_t i = 0; i < bytes; ++i)
+                                packet.push_back(static_cast<uint8_t>(i * 37u + 11u));
+                            uint8_t *vu = mem.getVU1Data();
+                            for (uint32_t i = 0; i < PS2_VU1_DATA_SIZE; ++i)
+                                vu[i] = static_cast<uint8_t>(i * 7u + 3u);
+                            mem.processVIF1Data(packet.data(), static_cast<uint32_t>(packet.size()));
+                            results[masked].assign(vu, vu + PS2_VU1_DATA_SIZE);
+                        }
+                        if (results[0] != results[1] || results[0][1000u * 16u] == static_cast<uint8_t>(1000u * 16u * 7u + 3u))
+                            allMatch = false;
+                    }
+                }
+            }
+            t.IsTrue(allMatch, "an unmasked UNPACK should write what the masked path writes with a zero mask");
+        });
+
         tc.Run("VIF UNPACK V4-16 sign and zero extension follow immediate bit14", [](TestCase &t)
         {
             PS2Memory mem;
