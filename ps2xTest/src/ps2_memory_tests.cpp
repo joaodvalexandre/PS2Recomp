@@ -2266,7 +2266,7 @@ void register_ps2_memory_tests()
             t.IsTrue(imageOk, "VIF1 DIRECT image should update GS VRAM through GIF path2");
         });
 
-        tc.Run("VIF1 DIRECT image tag can continue with raw image qwords", [](TestCase &t)
+        tc.Run("VIF1 DIRECT image data can come in the next DIRECT", [](TestCase &t)
         {
             PS2Memory mem;
             t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
@@ -2295,6 +2295,7 @@ void register_ps2_memory_tests()
             appendU32(packet, makeVifCmd(0x50u, 0u, 1u)); // DIRECT 1 QW payload: GIF IMAGE tag only.
             appendU64(packet, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
             appendU64(packet, 0ull);
+            appendU32(packet, makeVifCmd(0x50u, 0u, 1u)); // MKSM: DIRECT 1 QW payload: the image data.
             for (uint32_t i = 0; i < 16u; ++i)
             {
                 packet.push_back(static_cast<uint8_t>(0xA0u + i));
@@ -2316,7 +2317,7 @@ void register_ps2_memory_tests()
                     }
                 }
             }
-            t.IsTrue(imageOk, "raw qwords after a DIRECT image tag should continue the PATH2 image upload");
+            t.IsTrue(imageOk, "the next DIRECT after a DIRECT image tag should continue the PATH2 image upload");
         });
 
         tc.Run("VIF1 DIRECT finds an image continuation after packed setup", [](TestCase &t)
@@ -2348,6 +2349,7 @@ void register_ps2_memory_tests()
             appendU64(packet, GS_REG_TEXA);
             appendU64(packet, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
             appendU64(packet, 0ull);
+            appendU32(packet, makeVifCmd(0x50u, 0u, 1u)); // MKSM: DIRECT 1 QW payload: the image data.
             for (uint32_t i = 0; i < 16u; ++i)
                 packet.push_back(static_cast<uint8_t>(0xC0u + i));
 
@@ -2367,7 +2369,155 @@ void register_ps2_memory_tests()
                     }
                 }
             }
-            t.IsTrue(imageOk, "raw image continuation after packed setup should not be decoded as VIF/GIF registers");
+            t.IsTrue(imageOk, "image data in the next DIRECT after packed setup should not be decoded as VIF/GIF registers");
+        });
+
+        // MKSM: the end of a transfer cuts a DIRECT; its data continues at the start of the next one, then the VIF codes.
+        tc.Run("VIF1 DIRECT cut by the end of a transfer continues in the next one", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            GS gs;
+            gs.init(mem.getGSVRAM(), static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &mem.gs());
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                gs.processGIFPacket(data, sizeBytes);
+            });
+            mem.setGifArbiter(&arbiter);
+            gs.writeRegister(GS_REG_BITBLTBUF, (1ull << 16) | (1ull << 48));
+            gs.writeRegister(GS_REG_TRXPOS, 0ull);
+            gs.writeRegister(GS_REG_TRXREG, (4ull << 0) | (1ull << 32));
+            gs.writeRegister(GS_REG_TRXDIR, 0ull);
+
+            std::vector<uint8_t> first;
+            appendU32(first, makeVifCmd(0x50u, 0u, 2u)); // DIRECT 2 QW: the IMAGE tag here, the pixels in the next transfer.
+            appendU64(first, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
+            appendU64(first, 0ull);
+            std::vector<uint8_t> second;
+            for (uint32_t i = 0; i < 16u; ++i)
+                second.push_back(static_cast<uint8_t>(0xE0u + i));
+            appendU32(second, makeVifCmd(0x07u, 0u, 0x55u)); // MARK after the DIRECT
+
+            mem.processVIF1Data(first.data(), static_cast<uint32_t>(first.size()));
+            mem.processVIF1Data(second.data(), static_cast<uint32_t>(second.size()));
+
+            const uint8_t *vramOut = mem.getGSVRAM();
+            bool imageOk = true;
+            for (uint32_t x = 0; x < 4u && imageOk; ++x)
+            {
+                const uint32_t off = GSPSMCT32::addrPSMCT32(0u, 1u, x, 0u);
+                for (uint32_t c = 0; c < 4u; ++c)
+                {
+                    if (vramOut[off + c] != static_cast<uint8_t>(0xE0u + x * 4u + c))
+                    {
+                        imageOk = false;
+                        break;
+                    }
+                }
+            }
+            t.IsTrue(imageOk, "the rest of a cut DIRECT should continue the PATH2 image upload");
+            t.Equals(mem.vif1_regs.mark, static_cast<uint32_t>(0x55u), "the VIF codes after the DIRECT should be parsed");
+        });
+
+        // MKSM: a texture upload as games send it: the GIF IMAGE tag ends one DIRECT (a CNT tag), the pixels come with
+        // the next DIRECT, whose code is in the REF tag's upper half (TTE). The VIF codes in between are not image data.
+        tc.Run("VIF1 DMA texture upload with the IMAGE tag in one DIRECT and the pixels in the next", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            GS gs;
+            gs.init(mem.getGSVRAM(), static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &mem.gs());
+            GifArbiter arbiter([&](const uint8_t *data, uint32_t sizeBytes)
+            {
+                gs.processGIFPacket(data, sizeBytes);
+            });
+            mem.setGifArbiter(&arbiter);
+            gs.writeRegister(GS_REG_BITBLTBUF, (1ull << 16) | (1ull << 48));
+            gs.writeRegister(GS_REG_TRXPOS, 0ull);
+            gs.writeRegister(GS_REG_TRXREG, (4ull << 0) | (1ull << 32));
+            gs.writeRegister(GS_REG_TRXDIR, 0ull);
+
+            constexpr uint32_t kVif1Ch = 0x10009000u;
+            constexpr uint32_t kTag0 = 0x00025800u;   // CNT: the IMAGE tag
+            constexpr uint32_t kTag1 = kTag0 + 0x20u; // REF: the pixels
+            constexpr uint32_t kTag2 = kTag1 + 0x10u; // END
+            constexpr uint32_t kPixels = 0x00025900u;
+            uint8_t *rdram = mem.getRDRAM();
+            const uint32_t nop = makeVifCmd(0x00u, 0u, 0u);
+            const uint32_t direct1 = makeVifCmd(0x50u, 0u, 1u);
+            writeDmaTag(rdram, kTag0, makeDmaTag(1u, 1u, 0u, false));
+            std::memcpy(rdram + kTag0 + 8u, &nop, sizeof(nop));
+            std::memcpy(rdram + kTag0 + 12u, &direct1, sizeof(direct1));
+            writeU64(rdram, kTag0 + 16u, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
+            writeU64(rdram, kTag0 + 24u, 0ull);
+            writeDmaTag(rdram, kTag1, makeDmaTag(1u, 3u, kPixels, false));
+            std::memcpy(rdram + kTag1 + 8u, &nop, sizeof(nop));
+            std::memcpy(rdram + kTag1 + 12u, &direct1, sizeof(direct1));
+            writeDmaTag(rdram, kTag2, makeDmaTag(0u, 7u, 0u, false));
+            for (uint32_t i = 0; i < 16u; ++i)
+                rdram[kPixels + i] = static_cast<uint8_t>(0xB0u + i);
+
+            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x30u, kTag0), "write VIF1 TADR should succeed");
+            t.IsTrue(mem.writeIORegister(kVif1Ch + 0x00u, 0x144u), "write VIF1 CHCR STR|CHAIN|TTE should succeed");
+            mem.processPendingTransfers();
+
+            const uint8_t *vramOut = mem.getGSVRAM();
+            bool imageOk = true;
+            for (uint32_t x = 0; x < 4u && imageOk; ++x)
+            {
+                const uint32_t off = GSPSMCT32::addrPSMCT32(0u, 1u, x, 0u);
+                for (uint32_t c = 0; c < 4u; ++c)
+                {
+                    if (vramOut[off + c] != static_cast<uint8_t>(0xB0u + x * 4u + c))
+                    {
+                        imageOk = false;
+                        break;
+                    }
+                }
+            }
+            t.IsTrue(imageOk, "the pixels of the next DIRECT should reach VRAM, without the VIF codes before them");
+        });
+
+        // MKSM: a GS that keeps each GIF path's state gets the DIRECT data as it is: no IMAGE tag of the runtime's, no
+        // VIF codes, also for a DIRECT cut by the end of a transfer.
+        tc.Run("stateful GIF paths get VIF1 DIRECT data as it is", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            mem.setGifPathsStateful(true);
+            std::vector<std::vector<uint8_t>> path2;
+            GifArbiter arbiter([&](GifPathId path, const uint8_t *data, uint32_t sizeBytes)
+            {
+                if (path == GifPathId::Path2)
+                    path2.emplace_back(data, data + sizeBytes);
+            });
+            mem.setGifArbiter(&arbiter);
+
+            std::vector<uint8_t> first;
+            appendU32(first, makeVifCmd(0x50u, 0u, 1u)); // DIRECT 1: an IMAGE tag of two qwords
+            appendU64(first, makeGifTag(2u, GIF_FMT_IMAGE, 0u, true));
+            appendU64(first, 0ull);
+            appendU32(first, makeVifCmd(0x50u, 0u, 2u)); // DIRECT 2: the pixels, cut after the first qword
+            for (uint32_t i = 0; i < 16u; ++i)
+                first.push_back(static_cast<uint8_t>(0xC0u + i));
+            std::vector<uint8_t> second;
+            for (uint32_t i = 0; i < 16u; ++i)
+                second.push_back(static_cast<uint8_t>(0xD0u + i));
+            appendU32(second, makeVifCmd(0x07u, 0u, 0x77u)); // MARK after the DIRECT
+
+            mem.processVIF1Data(first.data(), static_cast<uint32_t>(first.size()));
+            mem.processVIF1Data(second.data(), static_cast<uint32_t>(second.size()));
+
+            t.Equals(path2.size(), static_cast<size_t>(3u), "PATH2 should get the tag and the two pieces of pixels");
+            if (path2.size() == 3u)
+            {
+                t.Equals(path2[0].size(), static_cast<size_t>(16u), "the first packet should be the IMAGE tag");
+                t.Equals(path2[1].size(), static_cast<size_t>(16u), "the second packet should be one qword of pixels");
+                t.Equals(path2[2].size(), static_cast<size_t>(16u), "the third packet should be one qword of pixels");
+                t.Equals(path2[1][0], static_cast<uint8_t>(0xC0u), "the pixels should come without VIF codes");
+                t.Equals(path2[2][0], static_cast<uint8_t>(0xD0u), "the rest of the cut DIRECT should follow");
+            }
+            t.Equals(mem.vif1_regs.mark, static_cast<uint32_t>(0x77u), "the VIF codes after the DIRECT should be parsed");
         });
 
         tc.Run("unaligned accesses throw", [](TestCase &t)

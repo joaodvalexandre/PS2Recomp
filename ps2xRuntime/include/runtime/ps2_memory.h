@@ -346,6 +346,7 @@ public:
     void processVIF0Data(const uint8_t *data, uint32_t sizeBytes);
     void processVIF1Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
     void processVIF1Data(const uint8_t *data, uint32_t sizeBytes);
+    void submitVif1DirectData(const uint8_t *data, uint32_t qwCount, bool directHl); // MKSM
     void processPendingTransfers();
     std::vector<uint32_t> consumeCompletedDmacCauses();
 
@@ -411,6 +412,7 @@ public:
     uint8_t *m_vu1Data = nullptr;
     bool m_path3Masked = false;
     uint32_t m_vif1PendingPath2ImageQwc = 0u;
+    uint32_t m_vif1PendingDirectQwc = 0u; // MKSM: the rest of a DIRECT cut by the end of a transfer
     bool m_gifPathsStateful = false; // MKSM: see setGifPathsStateful
     bool m_vif1PendingPath2DirectHl = false;
     std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
