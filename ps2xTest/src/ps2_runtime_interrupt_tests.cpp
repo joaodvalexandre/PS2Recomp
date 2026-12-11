@@ -73,6 +73,15 @@ namespace
     constexpr uint32_t kInvocationQueuePc = 0x00160530u;
     constexpr uint32_t kInvocationQueueResumePc = 0x00160540u;
     constexpr uint32_t kInvocationQueueHandlerPc = 0x00160550u;
+    // MKSM: an interrupt waits for EI
+    constexpr uint32_t kDiQueuePc = 0x00160560u;
+    constexpr uint32_t kDiCheckPc = 0x00160570u;
+    constexpr uint32_t kDiAfterEiPc = 0x00160580u;
+    constexpr uint32_t kDiHandlerPc = 0x00160590u;
+    // MKSM: no time-slice switch while interrupts are disabled
+    constexpr uint32_t kSliceMainPc = 0x001605A0u;
+    constexpr uint32_t kSliceLoopPc = 0x001605B0u;
+    constexpr uint32_t kSlicePeerPc = 0x001605C0u;
 
     constexpr uint32_t kTimer2Count = 0x10001000u;
     constexpr uint32_t kTimer2Mode = 0x10001010u;
@@ -96,6 +105,13 @@ namespace
     std::atomic<bool> g_timer2Resumed{false};
     uint32_t g_irqObservedSp = 0u;
     uint32_t g_invocationQueueRuns = 0u;
+    uint32_t g_diHandlerRuns = 0u;
+    uint32_t g_diRunsBeforeEi = 0u;
+    uint32_t g_diRunsAfterEi = 0u;
+    uint32_t g_slicePeerRuns = 0u;
+    uint32_t g_slicePeerRunsDuringDi = 0u;
+    uint32_t g_slicePeerRunsAfterEi = 0u;
+    uint32_t g_sliceIterations = 0u;
     uint32_t g_invocationQueueSp = 0u;
     bool g_invocationQueueSpChanged = false;
 
@@ -396,6 +412,88 @@ namespace
         ctx->pc = kInvocationQueueResumePc;
     }
 
+    // MKSM: DI, then an interrupt is raised; the next function still runs before it, and EI lets it in.
+    void schedulerDiQueue(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->cop0_status &= ~0x10000u; // DI
+        GuestInvocation invocation{};
+        invocation.kind = GuestInvocationKind::Interrupt;
+        invocation.context.pc = kDiHandlerPc;
+        setRegU32(invocation.context, 31, 0u);
+        runtime->eeScheduler().queueInvocation(std::move(invocation));
+        ctx->pc = kDiCheckPc;
+    }
+
+    void schedulerDiCheck(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        g_diRunsBeforeEi = g_diHandlerRuns;
+        ctx->cop0_status |= 0x10000u; // EI
+        ctx->pc = kDiAfterEiPc;
+    }
+
+    void schedulerDiAfterEi(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_diRunsAfterEi = g_diHandlerRuns;
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void schedulerDiHandler(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        ++g_diHandlerRuns;
+        ctx->pc = 0u;
+    }
+
+    // MKSM: the main thread (priority 10) starts a peer of the same priority, disables interrupts and runs for
+    // four time slices, giving the scheduler a chance at every checkpoint that asks for one; then enables them
+    // and runs for four more. The peer only counts its runs.
+    void schedulerSliceMain(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        int oldPriority = 0;
+        (void)scheduler.changePriority(0, 10, false, oldPriority);
+        EeThreadCreateParams peer{};
+        peer.entry = kSlicePeerPc;
+        peer.stack = 0x1E000u;
+        peer.stackSize = 0x1000u;
+        peer.priority = 10;
+        const int peerId = scheduler.createThread(peer);
+        scheduler.startThread(peerId, 0u, *ctx, false);
+        ctx->cop0_status &= ~0x10000u; // DI
+        ctx->pc = kSliceLoopPc;
+    }
+
+    void schedulerSliceLoop(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        constexpr uint32_t kIterations = 4u * static_cast<uint32_t>(EeScheduler::kDefaultTimeSliceCycles / 4096u);
+        while (true)
+        {
+            if (++g_sliceIterations == kIterations)
+            {
+                g_slicePeerRunsDuringDi = g_slicePeerRuns;
+                ctx->cop0_status |= 0x10000u; // EI
+            }
+            else if (g_sliceIterations == 2u * kIterations)
+            {
+                g_slicePeerRunsAfterEi = g_slicePeerRuns;
+                ctx->pc = 0u;
+                runtime->requestStop();
+                return;
+            }
+            if (runtime->eeScheduler().checkpointDue(4096u))
+            {
+                ctx->pc = kSliceLoopPc;
+                return;
+            }
+        }
+    }
+
+    void schedulerSlicePeer(uint8_t *, R5900Context *ctx, PS2Runtime *)
+    {
+        ++g_slicePeerRuns;
+        ctx->pc = 0u;
+    }
+
     void schedulerInvocationQueueResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
         ctx->pc = 0u;
@@ -667,6 +765,49 @@ void register_ps2_runtime_interrupt_tests()
             t.IsFalse(exhausted, "queued callbacks must not consume one invocation stack per pending item");
             t.Equals(g_invocationQueueRuns, 96u, "every queued callback should execute exactly once");
             t.IsFalse(g_invocationQueueSpChanged, "sequential callbacks should reuse the same stack depth");
+        });
+
+        // MKSM: the EE takes an interrupt only while Status.EIE is set
+        tc.Run("an interrupt raised after DI waits for EI", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(kDiQueuePc, schedulerDiQueue);
+            env.runtime.registerFunction(kDiCheckPc, schedulerDiCheck);
+            env.runtime.registerFunction(kDiAfterEiPc, schedulerDiAfterEi);
+            env.runtime.registerFunction(kDiHandlerPc, schedulerDiHandler);
+            g_diHandlerRuns = 0u;
+            g_diRunsBeforeEi = 99u;
+            g_diRunsAfterEi = 99u;
+
+            R5900Context mainContext{};
+            mainContext.pc = kDiQueuePc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            t.Equals(g_diRunsBeforeEi, 0u, "the handler must not run while interrupts are disabled");
+            t.Equals(g_diRunsAfterEi, 1u, "the handler runs once interrupts are enabled again");
+            t.Equals(g_diHandlerRuns, 1u, "the handler runs exactly once");
+        });
+
+        // MKSM: the EE kernel switches threads in syscalls and interrupts only
+        tc.Run("no time-slice switch while interrupts are disabled", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(kSliceMainPc, schedulerSliceMain);
+            env.runtime.registerFunction(kSliceLoopPc, schedulerSliceLoop);
+            env.runtime.registerFunction(kSlicePeerPc, schedulerSlicePeer);
+            g_slicePeerRuns = 0u;
+            g_slicePeerRunsDuringDi = 99u;
+            g_slicePeerRunsAfterEi = 99u;
+            g_sliceIterations = 0u;
+
+            R5900Context mainContext{};
+            mainContext.pc = kSliceMainPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            t.Equals(g_slicePeerRunsDuringDi, 0u, "a thread of the same priority must not run while interrupts are disabled");
+            t.Equals(g_slicePeerRunsAfterEi, 1u, "the time slice gives the peer its turn once interrupts are enabled");
         });
 
         tc.Run("iSignalSema defers selection until IRQ return", [](TestCase &t)

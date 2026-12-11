@@ -10,6 +10,24 @@
 #include <limits>
 #include <stdexcept>
 
+// MKSM: the invocations that stand for interrupts (INTC and DMAC handlers, alarms, the GS and SIF interrupts and
+// the RPC end functions they call). The EE takes an interrupt only while Status.EIE is set: code between DI and EI
+// is not interrupted, and libraries rely on it to update shared state (CRI's ADX streams desynchronised without).
+static bool isInterruptInvocation(GuestInvocationKind kind) noexcept
+{
+    switch (kind)
+    {
+    case GuestInvocationKind::Interrupt:
+    case GuestInvocationKind::Alarm:
+    case GuestInvocationKind::GsCallback:
+    case GuestInvocationKind::RpcCallback:
+    case GuestInvocationKind::SifCommand:
+        return true;
+    default:
+        return false;
+    }
+}
+
 namespace
 {
     constexpr int KE_OK = 0;
@@ -254,10 +272,19 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        // MKSM: on a running thread, an interrupt waits while its code has interrupts disabled (DI clears Status.EIE)
+        auto startable = m_pendingInvocations.end();
+        if (running->invocations.empty())
         {
-            GuestInvocation invocation = std::move(m_pendingInvocations.front());
-            m_pendingInvocations.pop_front();
+            const bool interruptsEnabled = (context.cop0_status & 0x10000u) != 0u;
+            startable = std::find_if(m_pendingInvocations.begin(), m_pendingInvocations.end(),
+                                     [&](const GuestInvocation &pending)
+                                     { return interruptsEnabled || !isInterruptInvocation(pending.kind); });
+        }
+        if (startable != m_pendingInvocations.end())
+        {
+            GuestInvocation invocation = std::move(*startable);
+            m_pendingInvocations.erase(startable);
             if (getRegU32(&invocation.context, 29) == 0u)
             {
                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
@@ -314,7 +341,10 @@ void EeScheduler::run()
         }
 
         processPendingEvents();
-        if (m_rescheduleRequested && m_currentThreadId != 0)
+        // MKSM: the EE switches threads in syscalls and interrupts only, so code that disabled interrupts keeps
+        // the CPU: the switch waits until it enables them again
+        if (m_rescheduleRequested && m_currentThreadId != 0 &&
+            (currentThread()->activeContext().cop0_status & 0x10000u) != 0u)
         {
             GuestThread *preempted = currentThread();
             assert(preempted != nullptr);
@@ -403,6 +433,11 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     }
 
     const GuestThread *running = currentThread();
+    if (running != nullptr && (running->activeContext().cop0_status & 0x10000u) == 0u)
+    {
+        renewTimeSlice(); // MKSM: no time-slice switch while interrupts are disabled
+        return false;
+    }
     if (running != nullptr && hasReadyAtOrAbovePriority(running->currentPriority))
     {
         m_rescheduleRequested = true;
