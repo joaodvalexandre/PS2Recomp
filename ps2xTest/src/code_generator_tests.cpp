@@ -4,6 +4,7 @@
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/r5900_decoder.h" // MKSM: the VCLIPw clip-flag test decodes a real instruction
 #include "ps2recomp/types.h"
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <regex>
