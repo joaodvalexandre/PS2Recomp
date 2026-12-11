@@ -346,6 +346,9 @@ public:
     void processVIF0Data(const uint8_t *data, uint32_t sizeBytes);
     void processVIF1Data(uint32_t srcPhysAddr, uint32_t sizeBytes);
     void processVIF1Data(const uint8_t *data, uint32_t sizeBytes);
+    // MKSM: runs the VU1 program a VIF1 MSCAL / MSCALF / MSCNT started, if it has not run yet (see
+    // m_vif1PendingLaunch). processVIF1Data calls it at the end of every transfer.
+    void runPendingVu1Launch();
     void submitVif1DirectData(const uint8_t *data, uint32_t qwCount, bool directHl); // MKSM
     void processPendingTransfers();
     std::vector<uint32_t> consumeCompletedDmacCauses();
@@ -413,6 +416,21 @@ public:
     bool m_path3Masked = false;
     uint32_t m_vif1PendingPath2ImageQwc = 0u;
     uint32_t m_vif1PendingDirectQwc = 0u; // MKSM: the rest of a DIRECT cut by the end of a transfer
+    // MKSM: on the console a program started by MSCAL / MSCALF / MSCNT runs beside the VIF, which goes on with the
+    // next commands; only MSCAL, MSCALF, MSCNT, FLUSHE, FLUSH, FLUSHA and MPG wait for it to end. Games count on it:
+    // they unpack data (vertex colours, for one) straight into the packet the program sends at its XGKICK, after the
+    // MSCNT that started it. The launch is kept here and run at the next of those commands or at the end of the
+    // transfer, so everything the VIF wrote in between is in place.
+    struct Vif1PendingLaunch
+    {
+        bool pending = false;
+        bool mscnt = false;
+        uint32_t startPC = 0u;
+        uint32_t top = 0u;
+        uint32_t itop = 0u;
+    };
+    Vif1PendingLaunch m_vif1PendingLaunch;
+    void processVIF1Commands(const uint8_t *data, uint32_t sizeBytes);
     bool m_gifPathsStateful = false; // MKSM: see setGifPathsStateful
     bool m_vif1PendingPath2DirectHl = false;
     std::vector<std::vector<uint8_t>> m_path3MaskedFifo;

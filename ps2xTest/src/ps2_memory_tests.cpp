@@ -831,6 +831,52 @@ void register_ps2_memory_tests()
             t.Equals(mem.vif1_regs.stat, 0u, "RST should clear STAT");
         });
 
+        tc.Run("a VU1 program started by MSCNT sees the data the VIF unpacks after it, up to a FLUSH", [](TestCase &t)
+        {
+            // MKSM: the program runs beside the VIF (patch 0033): it sees what the VIF writes after MSCAL / MSCNT
+            // until the next command that waits for it, here the end of the transfer, a FLUSH and an MSCNT.
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            std::vector<uint32_t> seen; // the word at row 5 when each program runs, then 0xFFFF0000 | kind
+            mem.setVu1MscalCallback([&](uint32_t, uint32_t, uint32_t)
+            {
+                uint32_t word = 0;
+                std::memcpy(&word, mem.getVU1Data() + 5u * 16u, sizeof(word));
+                seen.push_back(word);
+                seen.push_back(0xFFFF0001u);
+            });
+            mem.setVu1MscntCallback([&](uint32_t, uint32_t)
+            {
+                uint32_t word = 0;
+                std::memcpy(&word, mem.getVU1Data() + 5u * 16u, sizeof(word));
+                seen.push_back(word);
+                seen.push_back(0xFFFF0002u);
+            });
+            auto unpackRow5 = [](std::vector<uint32_t> &out, uint32_t value)
+            {
+                out.push_back(makeVifCmd(0x6Cu, 1u, 5u)); // UNPACK V4-32, one vector to row 5
+                out.insert(out.end(), {value, 0u, 0u, 0u});
+            };
+
+            std::vector<uint32_t> stream;
+            stream.push_back(makeVifCmd(0x01u, 0u, 0x0404u)); // STCYCL 4/4
+            stream.push_back(makeVifCmd(0x14u, 0u, 0x0010u)); // MSCAL
+            unpackRow5(stream, 0x11u);                        // after the MSCAL: the program sees it
+            stream.push_back(makeVifCmd(0x11u, 0u, 0u));      // FLUSH: the program runs here
+            unpackRow5(stream, 0x22u);
+            stream.push_back(makeVifCmd(0x17u, 0u, 0u));      // MSCNT
+            unpackRow5(stream, 0x33u);                        // after the MSCNT: the program sees it
+            stream.push_back(makeVifCmd(0x17u, 0u, 0u));      // MSCNT: the first one runs before this one starts
+            unpackRow5(stream, 0x44u);                        // the end of the transfer runs the second
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(stream.data()),
+                                static_cast<uint32_t>(stream.size() * sizeof(uint32_t)));
+
+            const std::vector<uint32_t> expected = {0x11u, 0xFFFF0001u, 0x33u, 0xFFFF0002u, 0x44u, 0xFFFF0002u};
+            t.Equals(seen.size(), expected.size(), "three programs ran, all within the transfer");
+            for (size_t i = 0; i < expected.size() && i < seen.size(); ++i)
+                t.Equals(seen[i], expected[i], "each program sees the data unpacked up to the command that waits for it");
+        });
+
         tc.Run("VIF double-buffer OFFSET BASE and MSCAL update TOPS and ITOPS", [](TestCase &t)
         {
             PS2Memory mem;

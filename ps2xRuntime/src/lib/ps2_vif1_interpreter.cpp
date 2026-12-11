@@ -330,7 +330,30 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
     processVIF1Data(m_rdram + srcPhys, sizeBytes);
 }
 
+void PS2Memory::runPendingVu1Launch()
+{
+    if (!m_vif1PendingLaunch.pending)
+        return;
+    const Vif1PendingLaunch launch = m_vif1PendingLaunch;
+    m_vif1PendingLaunch.pending = false;
+    if (launch.mscnt)
+    {
+        if (m_vu1MscntCallback)
+            m_vu1MscntCallback(launch.top, launch.itop);
+    }
+    else if (m_vu1MscalCallback)
+    {
+        m_vu1MscalCallback(launch.startPC, launch.top, launch.itop);
+    }
+}
+
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+{
+    processVIF1Commands(data, sizeBytes); // MKSM: the program started last runs at the end of the transfer
+    runPendingVu1Launch();
+}
+
+void PS2Memory::processVIF1Commands(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
         return;
@@ -423,10 +446,12 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_FLUSHE || opcode == VIF_FLUSH || opcode == VIF_FLUSHA)
         {
+            runPendingVu1Launch(); // MKSM: these wait for the end of the program
             continue;
         }
         else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF)
         {
+            runPendingVu1Launch(); // MKSM: waits for the end of the program before
             uint32_t startPC = (uint32_t)imm * 8u;
 
             const uint32_t runTop = vif1_regs.tops & 0x3FFu;
@@ -441,12 +466,12 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
-            if (m_vu1MscalCallback)
-                m_vu1MscalCallback(startPC, runTop, runItop);
+            m_vif1PendingLaunch = {true, false, startPC, runTop, runItop}; // MKSM: runs beside the VIF
             continue;
         }
         else if (opcode == VIF_MSCNT)
         {
+            runPendingVu1Launch(); // MKSM: waits for the end of the program before
             const uint32_t runTop = vif1_regs.tops & 0x3FFu;
             const uint32_t runItop = vif1_regs.itops & 0x3FFu;
             vif1_regs.top = runTop;
@@ -459,8 +484,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
-            if (m_vu1MscntCallback)
-                m_vu1MscntCallback(runTop, runItop);
+            m_vif1PendingLaunch = {true, true, 0u, runTop, runItop}; // MKSM: runs beside the VIF
             continue;
         }
         else if (opcode == VIF_STMASK)
@@ -491,6 +515,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         }
         else if (opcode == VIF_MPG)
         {
+            runPendingVu1Launch(); // MKSM: MPG waits for the end of the program
             uint32_t destAddr = (uint32_t)imm * 8u;
             const uint32_t instructionCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
             const uint32_t mpgBytes = instructionCount * 8u;
