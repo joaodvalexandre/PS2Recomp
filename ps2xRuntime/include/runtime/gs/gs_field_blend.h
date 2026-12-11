@@ -23,8 +23,11 @@ struct GsFieldBlend
     uint32_t fields = 0;           // how many of current and previous hold a field (0 to 2)
     uint32_t heldLatches = 0;      // presentations of the current field so far
     bool currentOnTop = true;      // current goes on the even (top) rows of the woven picture
+    bool parityZeroOnTop = true;   // MKSM: fields with a parity: parity 0 on the top rows (learned, see apply)
+    uint32_t contraryVotes = 0;    // MKSM: decisive combing comparisons in a row against parityZeroOnTop
 
     static constexpr uint32_t kHeldLatches = 12; // a quarter of a second at 50 fields a second
+    static constexpr uint32_t kParityVotes = 8;  // MKSM: contrary decisive comparisons that swap the parity's rows
 
     static bool applies(uint64_t smode2)
     {
@@ -39,6 +42,8 @@ struct GsFieldBlend
     // pixels: the frame about to be shown, frameHeight rows of frameWidth RGBA pixels, from the buffer whose DISPFB is
     // displayBuffer. It becomes the rebuilt picture, twice as tall, when that fits in maxHeight rows (otherwise the
     // per-byte mean of the two fields at field height), and frameHeight is updated.
+    // MKSM: parity is the field's parity when known (a backend that scans out each field, 0 or 1), -1 otherwise: the
+    // order then follows it instead of each pair's combing, so moving pictures cannot swap it from field to field.
     void apply(std::vector<uint8_t> &pixels, uint32_t frameWidth, uint32_t &frameHeight, uint64_t displayBuffer,
-               uint32_t maxHeight);
+               uint32_t maxHeight, int parity = -1);
 };

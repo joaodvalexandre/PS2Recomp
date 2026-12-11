@@ -1896,6 +1896,10 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
+        // MKSM: a backend that scans out itself (paraLLEl-GS) sees every field: the buffer on screen during the field
+        // that ends here, with that field's parity (CSR.FIELD before it changes, and before the game's vsync handling
+        // flips the display buffer).
+        m_runtime.gs().vblank();
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         // MKSM: the window title's frame counter; a display buffer change since the last vblank is a frame.

@@ -313,6 +313,17 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             }
 
             const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, availableQw);
+            if (m_gifPathsStateful) // MKSM: the GS is still in the image's IMAGE packet (setGifPathsStateful)
+            {
+                submitGifPacket(GifPathId::Path2, data + pos, chunkQw * 16u, true, m_vif1PendingPath2DirectHl);
+                pos += chunkQw * 16u;
+                m_vif1PendingPath2ImageQwc -= chunkQw;
+                if (m_vif1PendingPath2ImageQwc == 0u)
+                {
+                    m_vif1PendingPath2DirectHl = false;
+                }
+                continue;
+            }
             std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
             const uint64_t imageTag =
                 static_cast<uint64_t>(chunkQw & 0x7FFFu) |

@@ -277,6 +277,8 @@ struct GSTransferSnapshot
 struct GSPresentationRequest
 {
     uint64_t pmode = 0;
+    uint64_t smode1 = 0;
+    uint64_t syncv = 0;
     uint64_t smode2 = 0;
     uint64_t dispfb1 = 0;
     uint64_t display1 = 0;
@@ -284,6 +286,8 @@ struct GSPresentationRequest
     uint64_t display2 = 0;
     uint64_t bgcolor = 0;
     uint64_t vsyncTick = 0;
+    uint32_t field = 0;
+    bool deinterlace = true; // MKSM: false shows the fields one by one (MKSM_DEINTERLACE=0, GS::setFieldBlending)
     GSFrameReg contextFrames[2]{};
     GSFrameReg preferredSource{};
     uint32_t preferredDestFbp = 0;
@@ -298,6 +302,18 @@ struct PresentationFrame
     uint32_t displayFbp = 0;
     uint32_t sourceFbp = 0;
     bool usedPreferred = false;
+    // MKSM: the picture as the TV shows it, fields already woven by the backend (paraLLEl-GS); the frontend's own
+    // field weave (gs_field_blend.h) leaves it alone.
+    bool deinterlaced = false;
+    // MKSM: a field a backend scanned out at its vertical blank: its number (0: not such a field), parity and display
+    // buffer (DISPFB), and the field just before it (empty if gone), so the frontend weaves neighbours whatever the
+    // host's refresh skipped or repeated.
+    uint64_t fieldSequence = 0;
+    uint32_t fieldParity = 0;
+    uint64_t fieldBuffer = 0;
+    std::vector<uint8_t> previousPixels;
+    uint32_t previousParity = 0;
+    uint64_t previousBuffer = 0;
 
     explicit operator bool() const
     {

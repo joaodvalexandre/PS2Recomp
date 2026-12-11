@@ -19,8 +19,89 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+#include <memory>
 
 using namespace ps2_syscalls;
+
+namespace
+{
+    // MKSM: a backend that takes raw GS commands, like upstream's paraLLEl-GS backend (feature/performance-patch-1),
+    // recording what the frontend hands it (upstream's ps2xTest/gs_cache/gs_raw_routing_tests.cpp).
+    // MKSM: a backend that hands over scanned fields with their numbers (a GPU backend's raw fields).
+    struct FieldBackend final : GSRasterBackend
+    {
+        std::vector<PresentationFrame> frames;
+        size_t next = 0;
+        void Initialize(uint8_t *, uint32_t) override {}
+        void Reset() override {}
+        bool UsesRawCommands() const override { return true; }
+        void Submit(const GSPrimitiveBatch &) override {}
+        void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+        void BeginTransfer(const GSTransferCommand &) override {}
+        void UploadImage(const uint8_t *, uint32_t) override {}
+        void Flush() override {}
+        void TextureFlush() override {}
+        void Sync(GSSyncReason) override {}
+        PresentationFrame Present(const GSPresentationRequest &) override
+        {
+            return next < frames.size() ? frames[next++] : PresentationFrame{};
+        }
+        bool ClearFramebuffer(const GSContext &, uint32_t) override { return true; }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+        void SnapshotVram(std::vector<uint8_t> &out) const override { out.assign(4u * 1024u * 1024u, 0u); }
+        GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+    };
+
+    struct RawCommandBackend final : GSRasterBackend
+    {
+        std::vector<GifArbiterPacket> packets;
+        std::vector<std::pair<uint8_t, uint64_t>> registers;
+        std::vector<uint8_t> image;
+        unsigned batches = 0, cluts = 0, transfers = 0, vblanks = 0;
+        uint32_t vblankField = 99u;
+        bool vblankDeinterlace = false;
+
+        void Initialize(uint8_t *, uint32_t) override {}
+        void Reset() override {}
+        bool UsesRawCommands() const override { return true; }
+        void ProcessGIF(uint32_t path, const uint8_t *data, uint32_t size) override
+        {
+            packets.push_back({GifPathId(path), false, false, {data, data + size}});
+        }
+        void WriteRegisterRaw(uint8_t addr, uint64_t value) override { registers.emplace_back(addr, value); }
+        void ReadRegisterState(GSDebugSnapshot &s) const override { s.ctx[0].frame.fbp = 37; }
+        void Submit(const GSPrimitiveBatch &) override { ++batches; }
+        void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override { ++cluts; }
+        void BeginTransfer(const GSTransferCommand &) override { ++transfers; }
+        void UploadImage(const uint8_t *data, uint32_t size) override { image.insert(image.end(), data, data + size); }
+        void Flush() override {}
+        void TextureFlush() override {}
+        void Sync(GSSyncReason) override {}
+        PresentationFrame Present(const GSPresentationRequest &) override
+        {
+            PresentationFrame out; // a picture the backend has deinterlaced itself, as paraLLEl-GS does
+            out.width = 640u;
+            out.height = 256u;
+            out.pixels.assign(640u * 256u * 4u, 0x80u);
+            out.deinterlaced = true;
+            return out;
+        }
+        bool ClearFramebuffer(const GSContext &, uint32_t) override { return true; }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+        void SnapshotVram(std::vector<uint8_t> &out) const override { out.assign(4u * 1024u * 1024u, 0u); }
+        GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+        void VBlank(const GSPresentationRequest &request) override
+        {
+            ++vblanks;
+            vblankField = request.field;
+            vblankDeinterlace = request.deinterlace;
+        }
+    };
+}
 
 namespace
 {
@@ -4520,6 +4601,147 @@ void register_ps2_gs_tests()
             const Ps2HostPictureRect fill = ps2HostPictureRect(1000.0f, 500.0f, 0.0f);
             t.IsTrue(approx(fill.width, 1000.0f) && approx(fill.height, 500.0f) && approx(fill.x, 0.0f) && approx(fill.y, 0.0f),
                      "aspect 0 fills the window");
+        });
+
+        // MKSM: upstream's GPU backend (paraLLEl-GS, feature/performance-patch-1) takes the GS commands raw: the frontend
+        // hands it every GIF packet with its PATH and every register write, decodes nothing itself, and leaves SIGNAL,
+        // FINISH and LABEL to it. Its pictures come deinterlaced: the frontend's field weave leaves them alone.
+        tc.Run("a raw-command GS backend gets the GIF packets with their PATH and its pictures are not woven again", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(4u * 1024u * 1024u, 0u);
+            GSRegisters priv{};
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &priv);
+            auto backend = std::make_unique<RawCommandBackend>();
+            RawCommandBackend &raw = *backend;
+            gs.setRasterBackend(std::move(backend));
+
+            const uint64_t packed[] = {1ull | (1ull << 15) | (1ull << 60), 14ull, 0xff112233ull, GS_REG_RGBAQ};
+            const auto *packet = reinterpret_cast<const uint8_t *>(packed);
+            GifArbiter arbiter([&](GifPathId path, const uint8_t *data, uint32_t size)
+                               { gs.processGIFPacket(data, size, static_cast<uint32_t>(path)); });
+            for (const GifPathId path : {GifPathId::Path3, GifPathId::Path1, GifPathId::Path2})
+                arbiter.submit(path, packet, sizeof(packed));
+            arbiter.drain();
+            arbiter.drain();
+            t.Equals(raw.packets.size(), static_cast<size_t>(3u), "the arbiter should hand over each packet once");
+            bool pathsKept = raw.packets.size() == 3u;
+            for (size_t i = 0; pathsKept && i < raw.packets.size(); ++i)
+                pathsKept = static_cast<uint32_t>(raw.packets[i].pathId) == i + 1u && // drained by priority: PATH1, 2, 3
+                            raw.packets[i].data == std::vector<uint8_t>(packet, packet + sizeof(packed));
+            t.IsTrue(pathsKept, "each packet should keep its PATH and its bytes");
+            t.IsTrue(gs.processNativePackedGIFPacket(packet, sizeof(packed)), "a native packed packet should be taken");
+            t.IsTrue(raw.packets.size() == 4u && raw.packets.back().pathId == GifPathId::Path3, "and go to PATH3");
+            t.IsTrue(raw.registers.empty(), "the frontend should not decode the GIF data itself");
+            gs.processGIFPacket(packet, 16u, 1u);
+            gs.processGIFPacket(packet + 16, 16u, 1u);
+            t.IsTrue(raw.packets.size() == 6u && raw.packets[4].data.size() == 16u, "a packet split in two should arrive in two parts");
+
+            const uint8_t imageBytes[] = {1, 2, 3, 4, 5};
+            gs.uploadImageNative(1u, 2u, 3u, 0u, imageBytes, sizeof(imageBytes));
+            t.IsTrue(raw.registers == std::vector<std::pair<uint8_t, uint64_t>>{
+                                          {GS_REG_BITBLTBUF, 1u}, {GS_REG_TRXPOS, 2u}, {GS_REG_TRXREG, 3u}, {GS_REG_TRXDIR, 0u}},
+                     "a native upload should set up the transfer through the backend's registers");
+            t.IsTrue(raw.image == std::vector<uint8_t>(imageBytes, imageBytes + sizeof(imageBytes)), "and hand it the bytes");
+            raw.registers.clear();
+
+            gs.writeRegister(GS_REG_SIGNAL, ~0ull);
+            gs.writeRegister(GS_REG_FINISH, 0ull);
+            gs.writeRegister(GS_REG_LABEL, ~0ull);
+            t.IsTrue(priv.csr.load() == 0u && priv.siglblid == 0u, "SIGNAL, FINISH and LABEL belong to the backend");
+            gs.writeRegister(GS_REG_TEX0_1, 0ull);
+            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            t.IsTrue(raw.batches == 0u && raw.cluts == 0u && raw.transfers == 0u, "no CPU drawing should happen");
+            t.Equals(raw.registers.size(), static_cast<size_t>(5u), "the register writes should go to the backend");
+            t.Equals(gs.getDebugSnapshot().ctx[0].frame.fbp, 37u, "the debug state should come from the backend");
+            t.Equals(gs.getContextFrame(0).fbp, 37u, "and so should the context frame");
+
+            priv.pmode = 1u;
+            priv.smode2 = 3u; // interlaced frame mode: the frontend's weave would rebuild the picture
+            priv.dispfb1 = 0u;
+            priv.csr.store(0x2000u); // CSR.FIELD
+            gs.vblank();
+            t.IsTrue(raw.vblanks == 1u && raw.vblankField == 1u && raw.vblankDeinterlace,
+                     "a vertical blank should reach the backend with the field and the weave setting");
+            gs.setFieldBlending(false);
+            gs.vblank();
+            t.IsTrue(raw.vblanks == 2u && !raw.vblankDeinterlace, "MKSM_DEINTERLACE=0 should reach the backend too");
+            gs.setFieldBlending(true);
+
+            gs.latchHostPresentationFrame();
+            std::vector<uint8_t> pixels;
+            uint32_t width = 0u, height = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(pixels, width, height), "the backend's picture should be latched");
+            t.IsTrue(width == 640u && height == 256u, "a deinterlaced picture keeps its size (the weave would double it)");
+            t.IsTrue(!pixels.empty() && pixels[0] == 0x80u, "and its pixels");
+        });
+
+        // MKSM: a field the GPU backend scanned out at its vertical blank is woven with the field just before it, even
+        // when the host's refresh (not locked to the game's fields) skipped that one, and the order follows the field's
+        // parity, learned from the combing and kept against single contrary pairs: the picture shook from time to time
+        // when the weave paired fields two apart or swapped the order of moving pictures.
+        tc.Run("a scanned field is woven with its neighbour, in the order of its parity", [](TestCase &t)
+        {
+            const auto field = [](std::initializer_list<uint8_t> rows)
+            {
+                std::vector<uint8_t> pixels;
+                for (const uint8_t value : rows)
+                    pixels.insert(pixels.end(), 4u, value); // one RGBA pixel per row
+                return pixels;
+            };
+
+            GsFieldBlend blend;
+            uint32_t height = 3u;
+            std::vector<uint8_t> first = field({0x10u, 0x30u, 0x50u});
+            blend.apply(first, 1u, height, 0u, 512u, 0);
+            height = 3u;
+            std::vector<uint8_t> second = field({0x20u, 0x40u, 0x60u});
+            blend.apply(second, 1u, height, 80u, 512u, 1);
+            t.IsTrue(!blend.currentOnTop, "a parity 1 field goes on the odd rows");
+            // a pair whose combing says the opposite once does not swap the order
+            height = 3u;
+            std::vector<uint8_t> contrary = field({0x00u, 0x20u, 0x40u});
+            blend.apply(contrary, 1u, height, 0u, 512u, 0);
+            t.IsTrue(blend.currentOnTop, "a single contrary pair keeps parity 0 on the top rows");
+
+            std::vector<uint8_t> vram(4u * 1024u * 1024u, 0u);
+            GSRegisters priv{};
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &priv);
+            auto backend = std::make_unique<FieldBackend>();
+            FieldBackend &fields = *backend;
+            const auto scanned = [&](uint64_t sequence, uint8_t value, uint64_t buffer, bool withPrevious, uint8_t before)
+            {
+                PresentationFrame frame;
+                frame.width = 1u;
+                frame.height = 3u;
+                frame.pixels = field({value, value, value});
+                frame.fieldSequence = sequence;
+                frame.fieldParity = static_cast<uint32_t>(sequence & 1u);
+                frame.fieldBuffer = buffer;
+                if (withPrevious)
+                {
+                    frame.previousPixels = field({before, before, before});
+                    frame.previousParity = static_cast<uint32_t>((sequence - 1u) & 1u);
+                    frame.previousBuffer = buffer == 0u ? 80u : 0u;
+                }
+                return frame;
+            };
+            fields.frames.push_back(scanned(1u, 0x10u, 0u, false, 0u));
+            fields.frames.push_back(scanned(3u, 0x30u, 0u, true, 0x20u)); // field 2 was skipped by the host
+            gs.setRasterBackend(std::move(backend));
+            priv.pmode = 1u;
+            priv.smode2 = 3u;
+            gs.latchHostPresentationFrame();
+            gs.latchHostPresentationFrame();
+            std::vector<uint8_t> pixels;
+            uint32_t width = 0u, height2 = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(pixels, width, height2), "the woven picture should be latched");
+            t.Equals(height2, 6u, "two fields woven at twice the height");
+            bool neighbours = !pixels.empty();
+            for (size_t i = 0; i < pixels.size(); i += 4u)
+                neighbours = neighbours && pixels[i] >= 0x20u; // only fields 2 and 3, never field 1
+            t.IsTrue(neighbours, "field 3 should be woven with field 2, the one the host skipped, not with field 1");
         });
 
         // MKSM: with no frame to present the window keeps the last picture for a moment, then shows black; upstream filled

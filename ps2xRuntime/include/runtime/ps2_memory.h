@@ -316,6 +316,9 @@ public:
     using GifPacketCallback = std::function<void(const uint8_t *, uint32_t)>;
     void setGifPacketCallback(GifPacketCallback cb) { m_gifPacketCallback = std::move(cb); }
     void setGifArbiter(GifArbiter *arbiter) { m_gifArbiter = arbiter; }
+    // MKSM: the GS keeps each GIF path's state between packets (a raw-command backend, paraLLEl-GS): a VIF1 DIRECT
+    // image that continues into the next VIF packet is sent on as it is, without the IMAGE tag the CPU frontend needs.
+    void setGifPathsStateful(bool stateful) { m_gifPathsStateful = stateful; }
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
     void setVu1MscalCallback(Vu1MscalCallback cb) { m_vu1MscalCallback = std::move(cb); }
@@ -408,6 +411,7 @@ public:
     uint8_t *m_vu1Data = nullptr;
     bool m_path3Masked = false;
     uint32_t m_vif1PendingPath2ImageQwc = 0u;
+    bool m_gifPathsStateful = false; // MKSM: see setGifPathsStateful
     bool m_vif1PendingPath2DirectHl = false;
     std::vector<std::vector<uint8_t>> m_path3MaskedFifo;
 

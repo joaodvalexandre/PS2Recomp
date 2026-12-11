@@ -108,7 +108,7 @@ public:
     void reset();
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
 
-    void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
+    void processGIFPacket(const uint8_t *data, uint32_t sizeBytes, uint32_t path = 3);
     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     void uploadImageNative(uint64_t bitbltbuf,
                            uint64_t trxpos,
@@ -121,9 +121,9 @@ public:
     const uint8_t *lockDisplaySnapshot(uint32_t &outSize);
     void unlockDisplaySnapshot();
     uint32_t getLastDisplayBaseBytes() const;
-    const GSFrameReg &getContextFrame(int index) const
+    GSFrameReg getContextFrame(int index) const
     {
-        return m_ctx[(index != 0) ? 1 : 0].frame;
+        return getDebugSnapshot().ctx[(index != 0) ? 1 : 0].frame;
     }
     GSDebugSnapshot getDebugSnapshot() const;
     std::vector<GSDebugHistoryEntry> getDebugHistory() const;
@@ -132,6 +132,8 @@ public:
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
     void latchHostPresentationFrame();
+    // MKSM: a vertical blank (EeScheduler, VBlankStart, EE thread): a backend that scans out itself does so now.
+    void vblank();
     // MKSM: field rendering is shown as the blend of the last two fields (runtime/gs/gs_field_blend.h); on by default.
     void setFieldBlending(bool enabled) { m_fieldBlending.store(enabled, std::memory_order_relaxed); }
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
@@ -234,6 +236,7 @@ private:
     bool m_hostPresentationUsedPreferred = false;
     bool m_hasHostPresentationFrame = false;
     GsFieldBlend m_fieldBlend;                 // MKSM: only latchHostPresentationFrame (the host thread) uses it
+    uint64_t m_lastWovenField = 0;             // MKSM: the last scanned field the weave got (fieldSequence)
     std::atomic<bool> m_fieldBlending{true};
     uint64_t m_nativeImageUploadCount = 0;
     uint64_t m_nativePackedGIFPacketCount = 0;

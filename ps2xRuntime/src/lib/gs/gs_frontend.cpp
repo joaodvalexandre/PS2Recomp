@@ -260,6 +260,8 @@ GSDebugSnapshot GS::getDebugSnapshot() const
         snapshot.hasHostPresentationFrame = m_hasHostPresentationFrame;
     }
     snapshot.localToHostPendingBytes = transfer.localToHostPendingBytes;
+    if (m_backend && m_backend->UsesRawCommands())
+        m_backend->ReadRegisterState(snapshot);
     return snapshot;
 }
 
@@ -509,6 +511,9 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
     if (!m_privRegs)
         return request;
     request.pmode = m_privRegs->pmode;
+    request.smode1 = m_privRegs->smode1;
+    request.syncv = m_privRegs->syncv;
+    request.field = (m_privRegs->csr.load() >> 13u) & 1u;
     request.smode2 = m_privRegs->smode2;
     request.dispfb1 = m_privRegs->dispfb1;
     request.display1 = m_privRegs->display1;
@@ -563,7 +568,7 @@ namespace
 }
 
 void GsFieldBlend::apply(std::vector<uint8_t> &pixels, uint32_t frameWidth, uint32_t &frameHeight, uint64_t displayBuffer,
-                         uint32_t maxHeight)
+                         uint32_t maxHeight, int parity)
 {
     const size_t rowBytes = static_cast<size_t>(frameWidth) * 4u;
     const size_t fieldBytes = rowBytes * frameHeight;
@@ -593,8 +598,32 @@ void GsFieldBlend::apply(std::vector<uint8_t> &pixels, uint32_t frameWidth, uint
     current.assign(pixels.begin(), pixels.begin() + static_cast<std::ptrdiff_t>(fieldBytes));
     if (fields == 2u && newField)
     {
-        currentOnTop = fieldCombing(current, previous, rowBytes, height) <=
-                       fieldCombing(previous, current, rowBytes, height);
+        const uint64_t currentTop = fieldCombing(current, previous, rowBytes, height);
+        const uint64_t previousTop = fieldCombing(previous, current, rowBytes, height);
+        const bool leastCombing = currentTop <= previousTop;
+        if (parity < 0)
+        {
+            currentOnTop = leastCombing;
+        }
+        else
+        {
+            // MKSM: the rows of parity 0, learned from the comparisons that are decisive (a fifth apart) and swapped
+            // only when kParityVotes of them in a row disagree.
+            if (currentTop * 5u < previousTop * 4u || previousTop * 5u < currentTop * 4u)
+            {
+                const bool zeroOnTop = leastCombing == (parity == 0);
+                if (zeroOnTop == parityZeroOnTop)
+                {
+                    contraryVotes = 0;
+                }
+                else if (++contraryVotes >= kParityVotes)
+                {
+                    parityZeroOnTop = zeroOnTop;
+                    contraryVotes = 0;
+                }
+            }
+            currentOnTop = (parity == 0) == parityZeroOnTop;
+        }
     }
     // one field, or one held on screen: each row twice
     const std::vector<uint8_t> &other = fields == 2u && heldLatches < kHeldLatches ? previous : current;
@@ -664,19 +693,40 @@ void GS::latchHostPresentationFrame()
         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
         if (m_backend)
         {
-            m_backend->Flush();
-            m_backend->Sync(GSSyncReason::Presentation);
+            if (!m_backend->UsesRawCommands()) // MKSM: a raw backend scanned out at the vblank (GS::vblank)
+            {
+                m_backend->Flush();
+                m_backend->Sync(GSSyncReason::Presentation);
+            }
             frame = m_backend->Present(request);
         }
     }
 
     // MKSM: field rendering is shown as the blend of the last two fields (runtime/gs/gs_field_blend.h).
-    if (frame && m_fieldBlending.load(std::memory_order_relaxed) && GsFieldBlend::applies(request.smode2))
+    if (frame && !frame.deinterlaced && m_fieldBlending.load(std::memory_order_relaxed) && GsFieldBlend::applies(request.smode2))
     {
         constexpr uint32_t kMaxPresentationRows = 512u; // the host's frame texture (ps2_runtime.cpp, FB_HEIGHT)
         // the displayed circuit's buffer (read circuit 2 when PMODE enables it), read origin included
         const uint64_t displayBuffer = (request.pmode & 2u) != 0u ? request.dispfb2 : request.dispfb1;
-        m_fieldBlend.apply(frame.pixels, frame.width, frame.height, displayBuffer, kMaxPresentationRows);
+        if (frame.fieldSequence == 0u)
+        {
+            m_fieldBlend.apply(frame.pixels, frame.width, frame.height, displayBuffer, kMaxPresentationRows);
+        }
+        else
+        {
+            // MKSM: a field scanned out at its vertical blank (GPU backend): the field before it first when the host's
+            // refresh skipped it, so the weave pairs neighbours, each known by its own display buffer and parity.
+            if (!frame.previousPixels.empty() && frame.fieldSequence != m_lastWovenField &&
+                frame.fieldSequence - 1u != m_lastWovenField)
+            {
+                uint32_t previousHeight = frame.height;
+                m_fieldBlend.apply(frame.previousPixels, frame.width, previousHeight, frame.previousBuffer,
+                                   kMaxPresentationRows, static_cast<int>(frame.previousParity));
+            }
+            m_fieldBlend.apply(frame.pixels, frame.width, frame.height, frame.fieldBuffer, kMaxPresentationRows,
+                               static_cast<int>(frame.fieldParity));
+            m_lastWovenField = frame.fieldSequence;
+        }
     }
     else
     {
@@ -705,6 +755,21 @@ void GS::latchHostPresentationFrame()
         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
         recordPresentDebugEventUnlocked(displayFbp, sourceFbp, width, height, usedPreferred);
     }
+}
+
+void GS::vblank()
+{
+    GSPresentationRequest request{};
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+        if (!m_backend || !m_privRegs || !m_backend->UsesRawCommands())
+            return;
+        request = buildPresentationRequestUnlocked();
+    }
+    request.deinterlace = m_fieldBlending.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (m_backend)
+        m_backend->VBlank(request);
 }
 
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
@@ -742,7 +807,10 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
     if (outWidth != 0u && outHeight != 0u)
     {
-        const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
+        // MKSM: a packed picture (a GPU backend's, which may be wider than the CPU backend's 640) has its own stride.
+        const size_t sourceRowBytes = m_hostPresentationFrame.size() == packedRowBytes * outHeight
+                                          ? packedRowBytes
+                                          : static_cast<size_t>(kHostFrameWidth) * 4u;
         for (uint32_t y = 0; y < outHeight; ++y)
         {
             const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;
@@ -770,9 +838,16 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     return true;
 }
 
-void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
+void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes, uint32_t path)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (m_backend && m_backend->UsesRawCommands())
+    {
+        if (data && sizeBytes && (sizeBytes & 15u) == 0u)
+            m_backend->ProcessGIF(path, data, sizeBytes);
+        return;
+    }
+
     if (!data || sizeBytes < 16 || !m_backend)
         return;
 
@@ -877,6 +952,13 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
     if (!validatePackedGifPacket(data, sizeBytes))
         return false;
+
+    if (m_backend->UsesRawCommands())
+    {
+        m_backend->ProcessGIF(3, data, sizeBytes);
+        ++m_nativePackedGIFPacketCount;
+        return true;
+    }
 
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
                                                 {
@@ -1200,6 +1282,11 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
 
 void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 {
+    if (m_backend && m_backend->UsesRawCommands())
+    {
+        m_backend->WriteRegisterRaw(regAddr, value);
+        return;
+    }
     const bool interestingReg =
         regAddr == GS_REG_PRIM ||
         regAddr == GS_REG_RGBAQ ||
@@ -1750,13 +1837,14 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-    return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
+    return m_backend && m_backend->ClearFramebuffer(getDebugSnapshot().ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-    return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
+    const auto state = getDebugSnapshot();
+    return m_backend && m_backend->ClearFramebuffer(state.ctx[state.prim.ctxt ? 1 : 0], rgba);
 }
 
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
@@ -1866,3 +1954,4 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
         m_hasPreferredDisplaySource = true;
     }
 }
+

@@ -5,6 +5,9 @@
 #include "game_overrides.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
+#ifdef PS2X_GS_PARALLEL
+#include "runtime/gs/gs_parallel_backend.h"
+#endif
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_dma_address.h"
 #include "ThreadNaming.h"
@@ -25,6 +28,7 @@
 #include <cstring>
 #include <limits>
 #include <chrono>
+#include <cstdlib>
 #include <atomic>
 #include <thread>
 #include <unordered_map>
@@ -436,7 +440,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
             return;
         }
-        Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLACK);
+        Image blank = GenImageColor(tex.width, tex.height, BLACK); // MKSM: the texture's size (it grows, below)
         UpdateTexture(tex, blank.data);
         UnloadImage(blank);
         outWidth = FB_WIDTH;
@@ -473,13 +477,29 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastWidth = width;
     s_lastHeight = height;
 
+    // MKSM: a picture larger than the texture (a GPU backend's super-sampled, progressive scanout is twice as large) gets a
+    // texture of its size, with the same filter; smaller pictures keep using its top-left corner.
+    constexpr uint32_t kMaxTextureSide = 4096u;
+    if ((width > static_cast<uint32_t>(tex.width) || height > static_cast<uint32_t>(tex.height)) &&
+        width <= kMaxTextureSide && height <= kMaxTextureSide)
+    {
+        const int newWidth = std::max<int>(tex.width, static_cast<int>(width));
+        const int newHeight = std::max<int>(tex.height, static_cast<int>(height));
+        UnloadTexture(tex);
+        Image grown = GenImageColor(newWidth, newHeight, BLANK);
+        tex = LoadTextureFromImage(grown);
+        UnloadImage(grown);
+        SetTextureFilter(tex, ps2HostSmoothScaling() ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
+    }
+    s_uploadBuffer.resize(static_cast<size_t>(tex.width) * static_cast<size_t>(tex.height) * 4u);
+
     std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
     if (!s_scratch.empty() && width != 0u && height != 0u)
     {
-        const uint32_t copyWidth = std::min<uint32_t>(width, FB_WIDTH);
-        const uint32_t copyHeight = std::min<uint32_t>(height, FB_HEIGHT);
+        const uint32_t copyWidth = std::min<uint32_t>(width, static_cast<uint32_t>(tex.width));
+        const uint32_t copyHeight = std::min<uint32_t>(height, static_cast<uint32_t>(tex.height));
         const size_t srcRowBytes = static_cast<size_t>(width) * 4u;
-        const size_t dstRowBytes = static_cast<size_t>(FB_WIDTH) * 4u;
+        const size_t dstRowBytes = static_cast<size_t>(tex.width) * 4u;
         const size_t copyRowBytes = static_cast<size_t>(copyWidth) * 4u;
         for (uint32_t y = 0; y < copyHeight; ++y)
         {
@@ -690,8 +710,10 @@ bool PS2Runtime::syncCoreSubsystems()
     }
 
     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
-    m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
-                                    { m_gs.processGIFPacket(data, size); });
+    // MKSM: the GIF path travels with the packet (upstream's feature/performance-patch-1): the raw GPU backend keeps
+    // one GIFtag state per path.
+    m_gifArbiter.setProcessPacketFn([this](GifPathId path, const uint8_t *data, uint32_t size)
+                                    { m_gs.processGIFPacket(data, size, static_cast<uint32_t>(path)); });
     m_memory.setGifArbiter(&m_gifArbiter);
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
@@ -761,6 +783,27 @@ bool PS2Runtime::initialize(const char *title)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
+#endif
+#ifdef PS2X_GS_PARALLEL
+        // MKSM: upstream's GPU GS backend (paraLLEl-GS, branch feature/performance-patch-1). PS2X_GS_BACKEND=cpu keeps
+        // the CPU backend, and so does a failure to create it (no Vulkan device), which is reported.
+        {
+            const char *choice = std::getenv("PS2X_GS_BACKEND");
+            const bool cpu = choice && (std::string(choice) == "cpu" || std::string(choice) == "CPU");
+            if (!cpu)
+            {
+                try
+                {
+                    m_gs.setRasterBackend(CreateParallelGSBackend(m_memory.gs()));
+                    m_memory.setGifPathsStateful(true);
+                    std::cerr << "[gs] GPU backend (paraLLEl-GS)" << std::endl;
+                }
+                catch (const std::exception &e)
+                {
+                    std::cerr << "[gs] GPU backend unavailable, the CPU backend stays: " << e.what() << std::endl;
+                }
+            }
+        }
 #endif
         SetTargetFPS(60);
         if (m_debugUiInitCallback)
