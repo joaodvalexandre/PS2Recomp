@@ -21,6 +21,8 @@
 #include <thread>
 #include "ps2_host_aspect.h"
 #include "ps2_iop_host.h"
+#include "runtime/ps2_iop_clock.h" // MKSM
+#include "Kernel/Stubs/SIF.h"      // MKSM
 #include "ps2x/iop/iop_subsystem.h"
 
 #include <iostream>
@@ -660,6 +662,7 @@ PS2Runtime::~PS2Runtime()
     {
         m_memory.stopVif1Worker(); // MKSM: before the GS and the GIF arbiter it sends to
         requestStop();
+        stopIopThread(); // MKSM: before the IOP goes away
 #if !defined(PLATFORM_VITA)
         stopSpu2Stream(m_spu2Output); // MKSM: the audio thread no longer reads the ring
 #endif
@@ -700,34 +703,40 @@ PS2Runtime::~PS2Runtime()
 
 ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModule(std::string_view path, const void *arguments, uint32_t argumentSize)
 {
+    auto lock = lockIop(); // MKSM
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->loadModule(path, arguments, argumentSize);
 }
 
 ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
 {
+    auto lock = lockIop(); // MKSM
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->loadModuleBuffer(guestAddress, arguments, argumentSize);
 }
 
 bool PS2Runtime::stopIopModule(int32_t moduleId, int32_t *result)
 {
+    auto lock = lockIop(); // MKSM
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->stopModule(moduleId, result);
 }
 
 ps2x::iop::RpcAbi PS2Runtime::selectIopRpcAbi(const ps2x::iop::RpcAbiRequest &request) const
 {
+    auto lock = lockIop(); // MKSM
     return m_iopSubsystem->selectRpcAbi(request);
 }
 
 bool PS2Runtime::canBindIopRpc(uint32_t sid) const noexcept
 {
+    auto lock = lockIop(); // MKSM
     return m_iopSubsystem->canBindRpc(sid);
 }
 
 ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx, ps2x::iop::RpcRequest request)
 {
+    auto lock = lockIop(); // MKSM: the IOP thread waits while the EE talks to the IOP
     auto scope = m_iopHost->enterCall(ctx, rdram);
     request.callToken = scope.token();
     flushIopEeCycles(); // MKSM: the IOP catches up with the EE before the EE talks to it
@@ -736,6 +745,7 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
 
 void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer)
 {
+    auto lock = lockIop(); // MKSM
     auto scope = m_iopHost->enterCall(nullptr, rdram);
     flushIopEeCycles(); // MKSM
     m_iopSubsystem->onSifTransfer(transfer);
@@ -748,6 +758,19 @@ void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransf
 void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
 {
     constexpr uint64_t kBatchEeCycles = 8192u;
+    if (m_iopThreadMode != 0) // MKSM: on the IOP thread, the game thread only publishes its cycles
+    {
+        if (m_iopThreadMode < 0)
+            startIopThread();
+        if (m_iopThreadMode > 0)
+        {
+            m_eeCyclesAccounted += eeCycles;
+            m_eeCyclesForIop.store(m_eeCyclesAccounted, std::memory_order_release);
+            if (m_iopSifPending.load(std::memory_order_acquire))
+                drainIopSifCommands();
+            return;
+        }
+    }
     m_iopPendingEeCycles += eeCycles;
     if (m_iopPendingEeCycles >= kBatchEeCycles)
         flushIopEeCycles();
@@ -755,6 +778,11 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
 
 void PS2Runtime::flushIopEeCycles() noexcept
 {
+    if (m_iopThreadMode > 0) // MKSM: the caller holds the IOP lock; the IOP catches up with the EE
+    {
+        runIopToLocked(m_eeCyclesAccounted);
+        return;
+    }
     if (m_iopPendingEeCycles == 0u)
         return;
     const uint64_t eeCycles = m_iopPendingEeCycles;
@@ -764,42 +792,176 @@ void PS2Runtime::flushIopEeCycles() noexcept
 
 void PS2Runtime::resetIop()
 {
+    auto lock = lockIop();     // MKSM
     m_iopPendingEeCycles = 0u; // MKSM
     m_iopSubsystem->reset();
 }
 
+// MKSM: the IOP on a thread of its own, as PCSX2 runs the VU1 (MTVU) and the GS (MTGS) beside the EE. On the game
+// thread the IOP only got time from the EE's cycles: a slow frame, a long host call or a load left it behind the host
+// clock, the sound drivers did not refill the SPU2's buffers in time and the output ran dry (crackles). Here the IOP
+// runs every millisecond up to whichever is further, the EE's cycles or the host clock (runtime/ps2_iop_clock.h).
+// Every call from the EE into the IOP (RPCs, SIF transfers, modules, IOP memory) takes m_iopMutex and first brings the
+// IOP up to the EE's cycle, as before. The IOP's commands to the EE (isceSifSendCmd) queue an EE interrupt handler, so
+// from this thread they are handed to the game thread, which queues them at its next cycle accounting.
+// PS2X_IOP_THREAD=0 keeps the IOP on the game thread.
+std::unique_lock<std::recursive_mutex> PS2Runtime::lockIop() const
+{
+    return std::unique_lock<std::recursive_mutex>(m_iopMutex);
+}
+
+namespace
+{
+    thread_local bool t_onIopThread = false;
+}
+
+bool PS2Runtime::onIopThread() const noexcept
+{
+    return t_onIopThread;
+}
+
+void PS2Runtime::setIopThreadEnabled(bool enabled) noexcept
+{
+    if (m_iopThreadMode <= 0)
+        m_iopThreadMode = enabled ? -1 : 0;
+}
+
+void PS2Runtime::startIopThread()
+{
+    const char *setting = std::getenv("PS2X_IOP_THREAD");
+    if (setting && setting[0] == '0' && setting[1] == '\0')
+    {
+        m_iopThreadMode = 0;
+        std::cerr << "[ps2x] the IOP runs on the game thread (PS2X_IOP_THREAD=0)" << std::endl;
+        return;
+    }
+    {
+        auto lock = lockIop();
+        flushIopEeCycles(); // what the game thread accounted so far
+        m_eeCyclesAccounted = 0u;
+        m_iopEeCyclesRun = 0u;
+        m_eeCyclesForIop.store(0u, std::memory_order_release);
+        m_iopThreadStop.store(false, std::memory_order_release);
+        m_iopThreadMode = 1;
+    }
+    m_iopThread = std::thread([this]()
+                              {
+                                  t_onIopThread = true;
+                                  iopThreadLoop();
+                              });
+    std::cerr << "[ps2x] the IOP runs on a thread of its own" << std::endl;
+}
+
+void PS2Runtime::stopIopThread() noexcept
+{
+    m_iopThreadStop.store(true, std::memory_order_release);
+    if (m_iopThread.joinable())
+        m_iopThread.join();
+}
+
+void PS2Runtime::runIopToLocked(uint64_t eeCycle) noexcept
+{
+    if (eeCycle <= m_iopEeCyclesRun)
+        return;
+    const uint64_t eeCycles = eeCycle - m_iopEeCyclesRun;
+    m_iopEeCyclesRun = eeCycle;
+    m_iopSubsystem->runEeCycles(eeCycles);
+}
+
+void PS2Runtime::iopThreadLoop()
+{
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kTick = std::chrono::milliseconds(1);
+    constexpr auto kStall = std::chrono::milliseconds(50); // the thread was away: no burst to catch up
+    const Clock::time_point start = Clock::now();
+    Clock::time_point next = start;
+    {
+        auto lock = lockIop();
+        m_iopSubsystem->setHostBudgetPercent(75u); // the thread runs nothing else
+    }
+    while (!m_iopThreadStop.load(std::memory_order_acquire))
+    {
+        next += kTick;
+        std::this_thread::sleep_until(next);
+        const Clock::time_point now = Clock::now();
+        if (now - next > kStall)
+            next = now;
+        const uint64_t elapsedNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
+        const uint64_t target = ps2_iop_clock::targetEeCycle(m_eeCyclesForIop.load(std::memory_order_acquire), 0u,
+                                                             elapsedNs);
+        auto lock = lockIop();
+        runIopToLocked(target);
+    }
+}
+
+bool PS2Runtime::queueIopSifCommand(uint32_t commandId, const void *packet, size_t packetSize)
+{
+    PendingIopSifCommand command;
+    if (!packet || packetSize == 0u || packetSize > command.packet.size())
+        return false;
+    command.commandId = commandId;
+    command.size = static_cast<uint32_t>(packetSize);
+    std::memcpy(command.packet.data(), packet, packetSize);
+    {
+        std::lock_guard<std::mutex> lock(m_iopSifMutex);
+        m_iopSifCommands.push_back(command);
+    }
+    m_iopSifPending.store(true, std::memory_order_release);
+    return true;
+}
+
+void PS2Runtime::drainIopSifCommands()
+{
+    std::vector<PendingIopSifCommand> commands;
+    {
+        std::lock_guard<std::mutex> lock(m_iopSifMutex);
+        commands.swap(m_iopSifCommands);
+        m_iopSifPending.store(false, std::memory_order_release);
+    }
+    for (const PendingIopSifCommand &command : commands)
+        ps2_stubs::dispatchSifCommand(m_memory.getRDRAM(), this, command.commandId, command.packet.data(), command.size);
+}
+
 ps2x::iop::DebugSnapshot PS2Runtime::iopDebugSnapshot() const
 {
+    auto lock = lockIop(); // MKSM
     return m_iopSubsystem->debugSnapshot();
 }
 
 uint32_t PS2Runtime::allocateIopMemory(uint32_t size, uint32_t alignment)
 {
+    auto lock = lockIop(); // MKSM
     return m_iopSubsystem ? m_iopSubsystem->allocateMemory(size, alignment) : 0u;
 }
 
 bool PS2Runtime::freeIopMemory(uint32_t address)
 {
+    auto lock = lockIop(); // MKSM
     return m_iopSubsystem && m_iopSubsystem->freeMemory(address);
 }
 
 bool PS2Runtime::readIopMemory(uint32_t address, void *destination, size_t size) const
 {
+    auto lock = lockIop(); // MKSM
     return m_iopSubsystem && m_iopSubsystem->readMemory(address, destination, size);
 }
 
 bool PS2Runtime::writeIopMemory(uint32_t address, const void *source, size_t size)
 {
+    auto lock = lockIop(); // MKSM
     return m_iopSubsystem && m_iopSubsystem->writeMemory(address, source, size);
 }
 
 bool PS2Runtime::zeroIopMemory(uint32_t address, size_t size)
 {
+    auto lock = lockIop(); // MKSM
     return m_iopSubsystem && m_iopSubsystem->zeroMemory(address, size);
 }
 
 bool PS2Runtime::isIopMemoryRange(uint32_t address, size_t size) const
 {
+    auto lock = lockIop(); // MKSM
     return m_iopSubsystem && m_iopSubsystem->isMemoryRange(address, size);
 }
 
@@ -1199,7 +1361,10 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
         return false;
     }
 
-    m_iopSubsystem->reset();
+    {
+        auto lock = lockIop(); // MKSM
+        m_iopSubsystem->reset();
+    }
 
     ps2_game_overrides::applyMatching(*this,
                                       elfPath,

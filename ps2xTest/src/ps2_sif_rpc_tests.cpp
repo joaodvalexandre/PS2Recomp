@@ -7,6 +7,8 @@
 #include "runtime/ee_scheduler.h"
 
 #include <array>
+#include <chrono> // MKSM
+#include <thread> // MKSM
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -192,6 +194,7 @@ void register_ps2_sif_rpc_tests()
         tc.Run("SifInitRpc does not reset the running IOP", [](TestCase &t)
         {
             TestEnv env;
+            env.runtime.setIopThreadEnabled(false); // MKSM: an IOP that only moves with the EE's cycles
 
             env.runtime.eeScheduler().accountCycles(8u * 1024u); // MKSM: a batch of IOP cycles (smaller steps wait)
             const uint64_t cyclesBeforeInit = env.runtime.iopDebugSnapshot().emulatorCycles;
@@ -207,6 +210,7 @@ void register_ps2_sif_rpc_tests()
         tc.Run("the EE hands its cycles to the IOP in batches", [](TestCase &t)
         {
             TestEnv env;
+            env.runtime.setIopThreadEnabled(false); // the IOP on the game thread
             const uint64_t before = env.runtime.iopDebugSnapshot().emulatorCycles;
             for (int i = 0; i < 10; ++i)
                 env.runtime.eeScheduler().accountCycles(800u); // 8000 EE cycles: less than a batch
@@ -215,6 +219,37 @@ void register_ps2_sif_rpc_tests()
             env.runtime.eeScheduler().accountCycles(800u);
             t.Equals(env.runtime.iopDebugSnapshot().emulatorCycles - before, static_cast<uint64_t>(1100u),
                      "a batch should hand the IOP every cycle gathered (8800 EE cycles, 1100 IOP cycles)");
+        });
+
+        // MKSM: on a thread of its own, the IOP follows the host clock when the EE accounts fewer cycles than that
+        // (a slow frame, a load), and an RPC still brings it up to the EE's cycle first (patches/0062).
+        tc.Run("the IOP thread follows the host clock and catches up with the EE", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.setIopThreadEnabled(true);
+            const uint64_t before = env.runtime.iopDebugSnapshot().emulatorCycles;
+            const auto start = std::chrono::steady_clock::now();
+            env.runtime.eeScheduler().accountCycles(800u); // 100 IOP cycles; starts the thread
+            uint64_t ran = 0u;
+            while (std::chrono::steady_clock::now() - start < std::chrono::seconds(2))
+            {
+                ran = env.runtime.iopDebugSnapshot().emulatorCycles - before;
+                if (ran >= 36864u * 20u) // 20 ms of IOP time
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(ran >= 36864u * 20u, "the IOP should run on host time while the EE stands still");
+
+            // ahead of the host clock by 15 ms of EE time: an RPC first brings the IOP up to the EE's cycle
+            const uint64_t hostMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                              std::chrono::steady_clock::now() - start)
+                                                              .count()) +
+                                    1u;
+            const uint64_t eeTarget = (hostMs + 15u) * 294912u;
+            env.runtime.eeScheduler().accountCycles(static_cast<uint32_t>(eeTarget - 800u));
+            callIop(env, 0x80000001u, 0u, 0u, 0u, 0u, 0u); // any RPC
+            t.IsTrue(env.runtime.iopDebugSnapshot().emulatorCycles - before >= eeTarget / 8u - 8u,
+                     "an RPC should find the IOP at the EE's cycle");
         });
 
         tc.Run("SifLoadModule validates ROM modules and activates their HLE service", [](TestCase &t)

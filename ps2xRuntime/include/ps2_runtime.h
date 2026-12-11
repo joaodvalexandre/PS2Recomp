@@ -18,6 +18,7 @@
 #include <atomic>
 #include <array>
 #include <mutex>
+#include <thread> // MKSM: the IOP thread
 #include <filesystem>
 #include <memory>
 #include <unordered_map>
@@ -299,6 +300,9 @@ public:
     [[nodiscard]] ps2x::iop::ModuleLoadResult loadIopModuleBuffer(uint32_t guestAddress, const void *arguments = nullptr, uint32_t argumentSize = 0);
     [[nodiscard]] bool stopIopModule(int32_t moduleId, int32_t *result = nullptr);
     [[nodiscard]] ps2x::iop::DebugSnapshot iopDebugSnapshot() const;
+    // MKSM: before the EE first accounts cycles: the IOP on a thread of its own (the default, unless
+    // PS2X_IOP_THREAD=0) or on the game thread (patches/0062)
+    void setIopThreadEnabled(bool enabled) noexcept;
     uint32_t allocateIopMemory(uint32_t size, uint32_t alignment = 16u);
     bool freeIopMemory(uint32_t address);
     bool readIopMemory(uint32_t address, void *destination, size_t size) const;
@@ -513,9 +517,19 @@ private:
     void notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer);
     void advanceIopEeCycles(uint64_t eeCycles) noexcept;
     void flushIopEeCycles() noexcept; // MKSM
+    // MKSM: the IOP on a thread of its own (PS2X_IOP_THREAD=0 keeps it on the game thread)
+    std::unique_lock<std::recursive_mutex> lockIop() const;
+    bool queueIopSifCommand(uint32_t commandId, const void *packet, size_t packetSize);
+    [[nodiscard]] bool onIopThread() const noexcept;
+    void startIopThread();
+    void stopIopThread() noexcept;
+    void iopThreadLoop();
+    void runIopToLocked(uint64_t eeCycle) noexcept;
+    void drainIopSifCommands();
     void resetIop();
 
     friend class PS2IopTransport;
+    friend class PS2IopHostAdapter; // MKSM: the IOP thread queues its SIF commands (patches/0062)
     friend class EeScheduler;
 
 private:
@@ -526,6 +540,23 @@ private:
     std::unique_ptr<PS2IopHostAdapter> m_iopHost;
     std::unique_ptr<ps2x::iop::IopSubsystem> m_iopSubsystem;
     uint64_t m_iopPendingEeCycles = 0; // MKSM: EE cycles accounted and not yet handed to the IOP
+    // MKSM: the IOP thread. m_iopMutex is held by whoever runs the IOP or calls into it.
+    struct PendingIopSifCommand
+    {
+        uint32_t commandId = 0u;
+        uint32_t size = 0u;
+        std::array<uint8_t, 112> packet{};
+    };
+    int m_iopThreadMode = -1;                     // -1 not decided yet, 0 off, 1 on
+    std::thread m_iopThread;
+    mutable std::recursive_mutex m_iopMutex;
+    std::atomic<bool> m_iopThreadStop{false};
+    uint64_t m_eeCyclesAccounted = 0;            // the game thread's count
+    std::atomic<uint64_t> m_eeCyclesForIop{0};   // the same, for the IOP thread
+    uint64_t m_iopEeCyclesRun = 0;               // EE cycles the IOP has run (under m_iopMutex)
+    std::mutex m_iopSifMutex;
+    std::vector<PendingIopSifCommand> m_iopSifCommands;
+    std::atomic<bool> m_iopSifPending{false};
     PS2AudioBackend m_audioBackend;
     PSPadBackend m_padBackend;
     PS2RomDevice m_romDevice;

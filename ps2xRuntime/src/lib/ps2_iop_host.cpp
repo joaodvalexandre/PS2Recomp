@@ -507,6 +507,8 @@ bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
                                        const void *packet,
                                        size_t packetSize)
 {
+    if (m_runtime.onIopThread()) // MKSM: the EE's interrupt handler is queued by the game thread
+        return m_runtime.queueIopSifCommand(commandId, packet, packetSize);
     uint8_t *const rdram = m_activeRdram
                                ? m_activeRdram
                                : m_runtime.memory().getRDRAM();

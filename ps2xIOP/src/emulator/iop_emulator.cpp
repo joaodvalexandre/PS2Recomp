@@ -791,6 +791,7 @@ namespace ps2x::iop::detail
         uint64_t iopCycleDebt = 0;                              // MKSM: large cycle steps still owed to the IOP
         std::chrono::steady_clock::time_point budgetWindowStart; // MKSM: host time budget window
         int64_t budgetSpentNs = 0;                              // MKSM: host time spent in the IOP this window
+        uint32_t budgetPercent = 25u;                           // MKSM: of each window (setHostBudgetPercent)
         uint64_t outsideRunCycles = 0;                          // MKSM: cycles run between runCycles calls
         uint64_t lastRunCyclesExit = 0;                         // MKSM: totalCycles when runCycles last returned
         CpuState *activeCpu = nullptr;
@@ -848,7 +849,7 @@ namespace ps2x::iop::detail
         constexpr uint64_t kChunk = 2048u;
         constexpr uint64_t kMaxDebt = 36864ull * 20ull; // 20 ms of IOP time
         constexpr int64_t kWindowNs = 10000000;         // 10 ms windows
-        constexpr int64_t kBudgetNs = kWindowNs / 4;    // the IOP may use a quarter of each window
+        const int64_t kBudgetNs = kWindowNs / 100 * m_impl->budgetPercent; // a quarter of each window on the EE thread
         if (iopCycles < kSmallStep && m_impl->iopCycleDebt == 0u)
         {
             m_impl->runCycles(iopCycles);
@@ -871,6 +872,11 @@ namespace ps2x::iop::detail
                                          .count();
             m_impl->iopCycleDebt -= chunk;
         }
+    }
+
+    void IopEmulator::setHostBudgetPercent(uint32_t percent) noexcept // MKSM: more on a thread of its own
+    {
+        m_impl->budgetPercent = std::clamp<uint32_t>(percent, 1u, 100u);
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)

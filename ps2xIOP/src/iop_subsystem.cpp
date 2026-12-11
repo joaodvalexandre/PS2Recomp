@@ -169,6 +169,11 @@ namespace ps2x::iop
         m_impl->emulator.runEeCycles(eeCycles);
     }
 
+    void IopSubsystem::setHostBudgetPercent(uint32_t percent) noexcept // MKSM
+    {
+        m_impl->emulator.setHostBudgetPercent(percent);
+    }
+
     void IopSubsystem::setSoundSink(IopSoundSink *sink) noexcept // MKSM
     {
         m_impl->emulator.setSoundSink(sink);
