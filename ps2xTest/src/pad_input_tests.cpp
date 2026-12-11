@@ -5,6 +5,7 @@
 
 #include <vector>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 
@@ -88,6 +89,41 @@ void register_pad_input_tests()
             t.Equals(data[5], static_cast<uint8_t>(0xEE), "ry should match override");
             t.Equals(data[6], static_cast<uint8_t>(0x00), "lx should match override");
             t.Equals(data[7], static_cast<uint8_t>(0xFF), "ly should match override");
+
+            ps2_stubs::clearPadOverrideState();
+            closePadPort(ctx, rdram);
+        });
+
+        // MKSM: the IOP's pad driver keeps the buffer given to scePadPortOpen up to date (two 128-byte halves, each
+        // starting with the 32 bytes scePadRead returns). Mortal Kombat: Shaolin Monks reads its buttons from there;
+        // with the buffer left at zero every button looked held and no press registered.
+        tc.Run("scePadRead keeps the port's DMA buffer up to date", [](TestCase &t)
+               {
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);
+            R5900Context ctx;
+
+            ps2_stubs::scePadInit(rdram.data(), &ctx, nullptr);
+            openPadPort(ctx, rdram);
+
+            const uint8_t *dma = rdram.data() + kPadDataAddr + 0x200u;
+            for (const uint32_t half : {0x00u, 0x80u})
+            {
+                t.Equals(static_cast<uint32_t>(dma[half + 2u] | (dma[half + 3u] << 8)), 0xFFFFu,
+                         "a freshly opened port's DMA buffer should show every button released");
+                t.Equals(static_cast<uint32_t>(dma[half + 6u]), 0x80u, "and the sticks centred");
+            }
+
+            const uint16_t buttons = static_cast<uint16_t>(0xFFFFu & ~kPadBtnCross);
+            ps2_stubs::setPadOverrideState(buttons, 0x80, 0x80, 0x80, 0x80);
+            runPadRead(ctx, rdram);
+
+            for (const uint32_t half : {0x00u, 0x80u})
+            {
+                t.IsTrue(std::memcmp(dma + half, rdram.data() + kPadDataAddr, 32u) == 0,
+                         "each half of the DMA buffer should hold the data scePadRead returned");
+            }
+            t.Equals(static_cast<uint16_t>(dma[2] | (dma[3] << 8)), buttons,
+                     "the buttons in the DMA buffer should be the pad's (cross held)");
 
             ps2_stubs::clearPadOverrideState();
             closePadPort(ctx, rdram);

@@ -618,8 +618,18 @@ namespace ps2_stubs
         portState->transientState = 0u;
         if (dmaStr)
         {
-            ps2TraceGuestRangeWrite(rdram, dmaAddr, 32u, "scePadPortOpen", ctx);
-            std::memset(dmaStr, 0, 32);
+            // MKSM: both halves of the DMA buffer start as a pad at rest (buttons released, sticks centred), the record
+            // scePadRead then keeps there; zeros read as every button held until the game's first scePadRead.
+            uint8_t neutral[32];
+            fillPadStatus(neutral, PadInputState{}, *portState);
+            for (const uint32_t half : {0x00u, 0x80u})
+            {
+                if (uint8_t *dma = getMemPtr(rdram, dmaAddr + half))
+                {
+                    ps2TraceGuestRangeWrite(rdram, dmaAddr + half, 32u, "scePadPortOpen", ctx);
+                    std::memcpy(dma, neutral, sizeof(neutral));
+                }
+            }
         }
         setReturnS32(ctx, 1);
     }
@@ -641,6 +651,30 @@ namespace ps2_stubs
         {
             setReturnS32(ctx, 0);
             return;
+        }
+
+        // MKSM: the IOP's pad driver keeps the buffer given to scePadPortOpen up to date: two 128-byte halves (libpad's
+        // scePadGetDmaStr takes the one with the newer frame count), each starting with the 32 bytes scePadRead returns.
+        // Mortal Kombat: Shaolin Monks reads its buttons and sticks straight from it (bytes 2-7, at 0x212808); left at
+        // zero, every button looked held and no press ever registered.
+        uint32_t dmaAddr = 0u;
+        {
+            std::lock_guard<std::mutex> lock(g_padStateMutex);
+            if (const PadPortState *portState = lookupPadPortStateLocked(port, slot))
+            {
+                dmaAddr = portState->dmaAddr;
+            }
+        }
+        if (dmaAddr != 0u)
+        {
+            for (const uint32_t half : {0x00u, 0x80u})
+            {
+                if (uint8_t *dma = getMemPtr(rdram, dmaAddr + half))
+                {
+                    ps2TraceGuestRangeWrite(rdram, dmaAddr + half, 32u, "scePadRead", ctx);
+                    std::memcpy(dma, data, 32u);
+                }
+            }
         }
 
         PS2_IF_AGRESSIVE_LOGS({
