@@ -2,6 +2,7 @@
 #include "ps2recomp/code_generator.h"
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/ps2_recompiler.h"
+#include "ps2recomp/r5900_decoder.h" // MKSM: the VCLIPw clip-flag test decodes a real instruction
 #include "ps2recomp/types.h"
 #include <filesystem>
 #include <fstream>
@@ -1054,6 +1055,28 @@ void register_code_generator_tests()
                 t.IsTrue(ctc2Code.find("static_cast<uint16_t>(GPR_U32(ctx, 3))") != std::string::npos, "CTC2 VI4 should store the low 16 bits");
                 t.IsTrue(ctc2Code.find("vu0_i") == std::string::npos, "CTC2 VI4 must not write the I register");
                 t.IsTrue(ctc2Code.find("Unimplemented") == std::string::npos, "CTC2 VI4 should be implemented");
+        });
+
+        // MKSM: VCLIPw sets the clipping flags in the hardware order (VU manual, PCSX2 _vuCLIP): bit 0 = x > +w,
+        // bit 1 = x < -w, then y and z. A game that classifies a bounding sphere with "andi 0xAAA" (the "< -w" bits
+        // of two clips) culled everything with the bits swapped.
+        tc.Run("VU0 macro VCLIPw sets the clip flags in hardware order", [](TestCase &t) {
+            R5900Decoder decoder;
+            CodeGenerator gen({}, {});
+
+            const Instruction vclipw = decoder.decodeInstruction(0x22C8B4u, 0x4BCD41FFu); // vclipw.xyz $vf8, $vf13w
+            const std::string out = gen.translateInstruction(vclipw);
+            printGeneratedCode("vclipw.xyz $vf8, $vf13w", out);
+            t.IsTrue(out.find("ctx->vu0_vf[8]") != std::string::npos, "VCLIPw must compare Fs (vf8)");
+            t.IsTrue(out.find("ctx->vu0_vf[13]") != std::string::npos, "VCLIPw must clip against Ft (vf13)");
+            t.IsTrue(out.find("((gt_mask & 0x1) << 0) | ((lt_mask & 0x1) << 1)") != std::string::npos,
+                     "bit 0 must be x > +w and bit 1 x < -w");
+            t.IsTrue(out.find("((gt_mask & 0x2) << 1) | ((lt_mask & 0x2) << 2)") != std::string::npos,
+                     "bit 2 must be y > +w and bit 3 y < -w");
+            t.IsTrue(out.find("((gt_mask & 0x4) << 2) | ((lt_mask & 0x4) << 3)") != std::string::npos,
+                     "bit 4 must be z > +w and bit 5 z < -w");
+            t.IsTrue(out.find("(ctx->vu0_clip_flags << 6)") != std::string::npos,
+                     "the previous results must shift up by 6 bits");
         });
 
         tc.Run("VU special control registers use hardware indices", [](TestCase& t)
