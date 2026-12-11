@@ -2041,6 +2041,41 @@ void register_ps2_memory_tests()
             t.Equals(mem.readIORegister(kDstadr), 0u, "sceDmaReset should clear D_STADR");
         });
 
+        // MKSM: a game saves its scratchpad with sceDmaGetChan(fromSPR), a direct write of SADR and
+        // sceDmaRecvN(chan, buffer, qwc); the receive used to be an unimplemented stub that ended the game thread.
+        tc.Run("sceDmaRecvN copies the scratchpad into RDRAM through fromSPR", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "PS2Memory initialize should succeed");
+            PS2Memory &mem = runtime.memory();
+            uint8_t *rdram = mem.getRDRAM();
+            uint8_t *scratch = mem.getScratchpad();
+
+            constexpr uint32_t kFromSpr = 0x1000D000u;
+            constexpr uint32_t kDestination = 0x0075F400u;
+            for (uint32_t i = 0; i < 0x40u; ++i)
+            {
+                scratch[0x100u + i] = static_cast<uint8_t>(0x30u + i);
+            }
+            t.IsTrue(mem.writeIORegister(kFromSpr + 0x80u, 0x100u), "the guest writes SADR directly");
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kFromSpr);
+            setRegU32(ctx, 5, kDestination);
+            setRegU32(ctx, 6, 0x40u >> 4u); // four quadwords
+            ps2_stubs::sceDmaRecvN(rdram, &ctx, &runtime);
+
+            t.Equals(static_cast<int32_t>(::getRegU32(&ctx, 2)), 0, "sceDmaRecvN should accept the transfer");
+            bool copied = true;
+            for (uint32_t i = 0; i < 0x40u; ++i)
+            {
+                copied = copied && rdram[kDestination + i] == static_cast<uint8_t>(0x30u + i);
+            }
+            t.IsTrue(copied, "the scratchpad bytes at SADR should land at the destination");
+            t.Equals(mem.readIORegister(kFromSpr + 0x00u) & 0x100u, 0u, "the channel should be idle afterwards");
+            t.Equals(mem.readIORegister(kFromSpr + 0x20u), 0u, "QWC should be consumed");
+        });
+
         tc.Run("sceDmaSend preserves guest-configured VIF1 TTE", [](TestCase &t)
         {
             PS2Runtime runtime;
