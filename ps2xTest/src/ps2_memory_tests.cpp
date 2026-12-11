@@ -326,6 +326,50 @@ void register_ps2_memory_tests()
             t.IsTrue((mem.readIORegister(kTimer2Mode) & kOvff) == 0u, "writing one should clear OVFF");
         });
 
+        tc.Run("EE timer advanced in small steps fires at the step that reaches COMP", [](TestCase &t)
+        {
+            // MKSM: the timers apply the cycles in batches (patch 0053); counts and interrupts as with small steps
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kTimer1Count = 0x10000800u;
+            constexpr uint32_t kTimer1Mode = 0x10000810u;
+            constexpr uint32_t kTimer1Compare = 0x10000820u;
+            constexpr uint32_t kCue = 1u << 7u;
+            constexpr uint32_t kCmpe = 1u << 8u;
+            constexpr uint32_t kEquf = 1u << 10u;
+
+            // BUSCLK: one tick every two EE cycles; COMP 1000 is reached at cycle 2000
+            mem.writeIORegister(kTimer1Count, 0u);
+            mem.writeIORegister(kTimer1Compare, 1000u);
+            mem.writeIORegister(kTimer1Mode, kCue | kCmpe | kEquf);
+            t.Equals(mem.cyclesUntilNextEeTimerInterrupt(), static_cast<uint64_t>(2000u), "the interrupt is 2000 cycles away");
+
+            uint64_t cycles = 0u;
+            uint64_t firedAt = 0u;
+            bool countsOk = true;
+            bool distanceOk = true;
+            while (cycles < 4000u && firedAt == 0u)
+            {
+                const uint32_t mask = mem.advanceEeTimers(7u);
+                cycles += 7u;
+                if (mask != 0u)
+                {
+                    firedAt = cycles;
+                    break;
+                }
+                if (cycles % 49u == 0u)
+                {
+                    distanceOk = distanceOk && mem.cyclesUntilNextEeTimerInterrupt() == 2000u - cycles;
+                    countsOk = countsOk && mem.readIORegister(kTimer1Count) == cycles / 2u;
+                }
+            }
+            t.Equals(firedAt, static_cast<uint64_t>(2002u), "the interrupt comes at the first step past cycle 2000");
+            t.IsTrue(countsOk, "the count read between steps is the live count");
+            t.IsTrue(distanceOk, "the distance to the interrupt counts the cycles not yet applied");
+            t.Equals(mem.readIORegister(kTimer1Count), 1001u, "the count after the interrupt");
+        });
+
         tc.Run("EE timer zero-return clears COUNT on compare", [](TestCase &t)
         {
             PS2Memory mem;

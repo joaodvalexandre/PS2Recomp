@@ -476,6 +476,13 @@ public:
     };
 
     std::array<EeTimer, 4> m_eeTimers{};
+    // MKSM: cycles not yet applied to the timers, applied when the next enabled timer interrupt can come
+    // (m_eeTimerFlushAt) or before the timers are read or written
+    uint64_t m_eeTimerPendingCycles = 0u;
+    uint64_t m_eeTimerFlushAt = 0u;
+    uint32_t *m_gifStatValue = nullptr; // MKSM: GIF_STAT's entry in m_ioRegisters, once it exists
+    uint32_t flushEeTimers() noexcept;
+    [[nodiscard]] uint64_t nextEeTimerInterruptFromFlush() const noexcept;
     bool tryProcessScratchpadDma(uint32_t channelBase, uint32_t chcr);
     void completeDmacChannel(uint32_t channelBase, uint32_t cause);
     void queueCompletedDmacCause(uint32_t cause);

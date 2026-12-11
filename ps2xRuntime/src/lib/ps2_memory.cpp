@@ -357,6 +357,7 @@ bool PS2Memory::initialize(size_t ramSize)
 
         // Initialize I/O registers
         m_ioRegisters.clear();
+        m_gifStatValue = nullptr; // MKSM
 
         // Initialize GS registers
         memset(&gs_regs, 0, sizeof(gs_regs));
@@ -404,8 +405,14 @@ bool PS2Memory::initialize(size_t ramSize)
 void PS2Memory::resetEeTimers() noexcept
 {
     m_eeTimers = {};
+    m_eeTimerPendingCycles = 0u; // MKSM
+    m_eeTimerFlushAt = 0u;
 }
 
+// MKSM: called at every checkpoint of the generated code (millions of times a second); the map lookup of
+// GIF_STAT and the walk of the timers were a few per cent of the game thread. The cycles are added up and
+// applied when the next enabled timer interrupt can come, or before the timers are read or written: the counts
+// (the remainder carries the fractions) and the interrupt's checkpoint are the same as with small steps.
 uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 {
     if (eeCycles == 0u)
@@ -415,10 +422,29 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
 
     constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    auto gifStatIt = m_ioRegisters.find(kGifStat);
-    if (gifStatIt != m_ioRegisters.end())
-        gifStatIt->second &= ~kGifFqcMask;
+    if (!m_gifStatValue)
+    {
+        auto gifStatIt = m_ioRegisters.find(kGifStat);
+        if (gifStatIt != m_ioRegisters.end())
+            m_gifStatValue = &gifStatIt->second; // node-based map: the entry stays put
+    }
+    if (m_gifStatValue)
+        *m_gifStatValue &= ~kGifFqcMask;
 
+    m_eeTimerPendingCycles += eeCycles;
+    if (m_eeTimerPendingCycles < m_eeTimerFlushAt)
+    {
+        return 0u;
+    }
+    return flushEeTimers();
+}
+
+// MKSM: applies the pending cycles to the timers and sets the next flush point. Between flushes no enabled
+// interrupt can come, so a flush before a register access returns no interrupt.
+uint32_t PS2Memory::flushEeTimers() noexcept
+{
+    const uint64_t eeCycles = m_eeTimerPendingCycles;
+    m_eeTimerPendingCycles = 0u;
     uint32_t interruptMask = 0u;
     for (size_t index = 0; index < m_eeTimers.size(); ++index)
     {
@@ -479,10 +505,20 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
             interruptMask |= 1u << index;
         }
     }
+    m_eeTimerFlushAt = nextEeTimerInterruptFromFlush();
     return interruptMask;
 }
 
 uint64_t PS2Memory::cyclesUntilNextEeTimerInterrupt() const noexcept
+{
+    // MKSM: counted from now, the pending cycles included
+    const uint64_t fromFlush = nextEeTimerInterruptFromFlush();
+    if (fromFlush == std::numeric_limits<uint64_t>::max())
+        return fromFlush;
+    return fromFlush > m_eeTimerPendingCycles ? fromFlush - m_eeTimerPendingCycles : 1u;
+}
+
+uint64_t PS2Memory::nextEeTimerInterruptFromFlush() const noexcept
 {
     uint64_t nearest = std::numeric_limits<uint64_t>::max();
     for (const EeTimer &timer : m_eeTimers)
@@ -1130,6 +1166,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        (void)flushEeTimers(); // MKSM: the pending cycles first; no interrupt can be due (see flushEeTimers)
+        struct RefreshFlushPoint // MKSM: the write can move the next interrupt
+        {
+            PS2Memory &memory;
+            ~RefreshFlushPoint() { memory.m_eeTimerFlushAt = memory.nextEeTimerInterruptFromFlush(); }
+        } refreshFlushPoint{*this};
         EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
@@ -2305,6 +2347,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
     {
+        (void)flushEeTimers(); // MKSM: the live count
         const EeTimer &timer = m_eeTimers[timerIndex];
         switch (timerOffset)
         {
