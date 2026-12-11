@@ -368,6 +368,16 @@ public:
 
     void executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
     void vu0StartMicroProgram(uint8_t *rdram, R5900Context *ctx, uint32_t address);
+    // MKSM: a game override can run VU0 microprograms itself (translated ahead of time). The handler is called
+    // for every launch with a valid start pc, with the VU0 state prepared from the context as for the interpreter
+    // (vu0().reset() and the context's registers), and returns true when it ran the launch on that state, false
+    // to leave it to the interpreter. Either way the state then goes back to the context.
+    using Vu0MicroprogramHandler = bool (*)(PS2Runtime &runtime, VU1State &state, uint32_t startPC, void *user);
+    void setVu0MicroprogramHandler(Vu0MicroprogramHandler handler, void *user) noexcept
+    {
+        m_vu0Handler = handler;
+        m_vu0HandlerUser = user;
+    }
 
 public:
     void handleSyscall(uint8_t *rdram, R5900Context *ctx);
@@ -521,6 +531,8 @@ private:
     PS2RomDevice m_romDevice;
     PS2Vfs m_vfs;
     VU1Interpreter m_vu0{VU1Interpreter::Unit::VU0};
+    Vu0MicroprogramHandler m_vu0Handler = nullptr; // MKSM: see setVu0MicroprogramHandler
+    void *m_vu0HandlerUser = nullptr;
     VU1Interpreter m_vu1{VU1Interpreter::Unit::VU1};
     R5900Context m_cpuContext;
     std::unique_ptr<EeScheduler> m_eeScheduler;

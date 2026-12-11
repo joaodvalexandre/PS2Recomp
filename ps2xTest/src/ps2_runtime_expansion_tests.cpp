@@ -1151,8 +1151,38 @@ void register_ps2_runtime_expansion_tests()
             writeVuInstructionPair(code, 8u, 0u, makeVuAdd(0xFu, 2u, 1u, 1u));
             writeVuInstructionPair(code, 16u, makeVuSq(0xFu, 2u, 0u, 1), kVuEndNop);
 
+            // MKSM: a handler runs the launch itself (returns true) or leaves it to the interpreter (patch 0054)
+            struct HandlerLog
+            {
+                uint32_t calls = 0u;
+                uint32_t startPC = 0xFFFFFFFFu;
+                bool runIt = true;
+            } handlerLog;
+            runtime.setVu0MicroprogramHandler(
+                [](PS2Runtime &, VU1State &state, uint32_t startPC, void *user)
+                {
+                    auto &log = *static_cast<HandlerLog *>(user);
+                    ++log.calls;
+                    log.startPC = startPC;
+                    if (log.runIt)
+                        state.vi[1] = 77;
+                    return log.runIt;
+                },
+                &handlerLog);
+            R5900Context handled{};
+            runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &handled, 0u);
+            float untouched[4]{};
+            std::memcpy(untouched, data + 16u, sizeof(untouched));
+            t.Equals(handlerLog.calls, 1u, "the handler should see the launch");
+            t.Equals(handlerLog.startPC, 0u, "the handler should get the start pc");
+            t.Equals(handled.vi[1], static_cast<uint16_t>(77u), "the handler's state should go back to the context");
+            t.Equals(untouched[0], 0.0f, "the interpreter should not run a launch the handler ran");
+            handlerLog.runIt = false;
+
             R5900Context ctx{};
             runtime.executeVU0Microprogram(runtime.memory().getRDRAM(), &ctx, 0u);
+            t.Equals(handlerLog.calls, 2u, "the handler should see the second launch too");
+            runtime.setVu0MicroprogramHandler(nullptr, nullptr);
 
             float output[4]{};
             std::memcpy(output, data + 16u, sizeof(output));

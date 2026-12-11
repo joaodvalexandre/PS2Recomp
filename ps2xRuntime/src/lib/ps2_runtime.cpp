@@ -1602,10 +1602,13 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
 
     m_vu0.reset();
     copyVu0ContextToState(ctx, m_vu0.state());
-    m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
-                  vu0Data, PS2_VU0_DATA_SIZE,
-                  m_gs, &m_memory,
-                  startPC, 0u, ctx->vu0_itop, 4096);
+    if (!m_vu0Handler || !m_vu0Handler(*this, m_vu0.state(), startPC, m_vu0HandlerUser)) // MKSM
+    {
+        m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
+                      vu0Data, PS2_VU0_DATA_SIZE,
+                      m_gs, &m_memory,
+                      startPC, 0u, ctx->vu0_itop, 4096);
+    }
     copyVu0StateToContext(m_vu0.state(), ctx);
 }
 
