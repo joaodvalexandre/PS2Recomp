@@ -73,7 +73,28 @@ namespace ps2x::iop::detail
         case 7:
             setV0(static_cast<uint32_t>(std::tolower(static_cast<unsigned char>(a0))));
             return true;
-        case 8:
+        case 8: // MKSM: look_ctype_table(c), the flags of the kernel's ctype table. It returned 0 for every character,
+        {       // so a module that reads a number from its arguments (CRI ADX: "sdinit=0") never took one for a digit.
+            // 0x01 upper, 0x02 lower, 0x04 digit, 0x08 space, 0x10 punctuation, 0x20 control, 0x40 hex letter, 0x80 blank
+            const uint32_t character = a0 & 0xFFu;
+            uint32_t flags = 0u; // also for what is not ASCII
+            if (character >= 'A' && character <= 'Z')
+                flags = 0x01u | (character <= 'F' ? 0x40u : 0u);
+            else if (character >= 'a' && character <= 'z')
+                flags = 0x02u | (character <= 'f' ? 0x40u : 0u);
+            else if (character >= '0' && character <= '9')
+                flags = 0x04u;
+            else if (character == ' ')
+                flags = 0x08u | 0x80u;
+            else if (character >= 0x09u && character <= 0x0Du)
+                flags = 0x20u | 0x08u;
+            else if (character < 0x20u || character == 0x7Fu)
+                flags = 0x20u;
+            else if (character < 0x7Fu)
+                flags = 0x10u;
+            setV0(flags);
+            return true;
+        }
         case 9: // ctype table is optional for most IRXs.
             setV0(0);
             return true;
