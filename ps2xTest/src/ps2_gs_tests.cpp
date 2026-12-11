@@ -4322,37 +4322,69 @@ void register_ps2_gs_tests()
             t.Equals(snap.ctx[0].test, (2ull << 17) | 0x10000ull, "the clear should restore draw0's TEST_1");
         });
 
-        // MKSM: field rendering is shown as the mean of the displayed field and the one before it. Shaolin Monks draws
-        // every other field half a line lower in its own vertices; shown one after the other, the picture moved a line
-        // every frame.
-        tc.Run("field rendering is presented as the blend of the last two fields", [](TestCase &t)
+        // MKSM: field rendering is shown as the TV picture: the displayed field and the one before it woven at twice the
+        // height, in the order that combs least, each row blended with its neighbours. Shaolin Monks draws every other
+        // field half a line lower in its own vertices; shown one after the other, the picture moved a line every frame.
+        tc.Run("field rendering is woven into the full-height picture", [](TestCase &t)
         {
-            t.IsTrue(GsFieldBlend::applies(3u), "interlaced frame mode (SMODE2 INT and FFMD) should blend the fields");
+            t.IsTrue(GsFieldBlend::applies(3u), "interlaced frame mode (SMODE2 INT and FFMD) should rebuild the picture");
             t.IsTrue(!GsFieldBlend::applies(1u), "interlaced field mode shows each frame as it is");
             t.IsTrue(!GsFieldBlend::applies(0u), "progressive output shows each frame as it is");
 
+            const auto field = [](std::initializer_list<uint8_t> rows)
+            {
+                std::vector<uint8_t> pixels;
+                for (const uint8_t value : rows)
+                    pixels.insert(pixels.end(), 4u, value); // one RGBA pixel per row
+                return pixels;
+            };
+            const auto rowValue = [](const std::vector<uint8_t> &pixels, uint32_t row)
+            { return static_cast<uint32_t>(pixels[row * 4u]); };
+
             GsFieldBlend blend;
-            std::vector<uint8_t> first(12u, 0x10u);
-            blend.apply(first, 1u, 3u, 0u);
-            t.Equals(static_cast<uint32_t>(first[0]), 0x10u, "the first field should be shown as it is");
+            std::vector<uint8_t> first = field({0x10u, 0x10u, 0x10u});
+            uint32_t height = 3u;
+            blend.apply(first, 1u, height, 0u, 512u);
+            t.Equals(height, 6u, "the picture should be twice the field's height");
+            t.Equals(rowValue(first, 3u), 0x10u, "a lone field should be shown with each row twice");
 
-            std::vector<uint8_t> again(12u, 0x30u);
-            blend.apply(again, 1u, 3u, 0u);
-            t.Equals(static_cast<uint32_t>(again[0]), 0x30u, "the same buffer shown again is not its own previous field");
+            // The game's fields: the second one's rows fall between the first one's (a ramp 0x10, 0x20, ... 0x60).
+            std::vector<uint8_t> top = field({0x10u, 0x30u, 0x50u});
+            std::vector<uint8_t> again = top;
+            std::vector<uint8_t> bottom = field({0x20u, 0x40u, 0x60u});
+            GsFieldBlend ramp;
+            height = 3u;
+            ramp.apply(top, 1u, height, 0u, 512u);
+            height = 3u;
+            ramp.apply(again, 1u, height, 0u, 512u);
+            t.Equals(rowValue(again, 0u), 0x10u, "the same buffer shown again should not be woven with itself");
+            height = 3u;
+            ramp.apply(bottom, 1u, height, 80u, 512u);
+            t.IsTrue(!ramp.currentOnTop, "the field whose rows fall between the other's should go on the odd rows");
+            t.Equals(rowValue(bottom, 1u), 0x20u, "row 1 should be the second field's first row");
+            t.Equals(rowValue(bottom, 2u), 0x30u, "row 2 should be the first field's second row");
+            t.Equals(rowValue(bottom, 3u), 0x40u, "row 3 should be the second field's second row");
+            t.Equals(rowValue(bottom, 4u), 0x50u, "row 4 should be the first field's third row");
 
-            std::vector<uint8_t> second(12u, 0x51u);
-            second[11] = 0xFFu;
-            blend.apply(second, 1u, 3u, 80u);
-            t.Equals(static_cast<uint32_t>(second[0]), 0x41u, "a new buffer should be blended with the last field (rounded up)");
-            t.Equals(static_cast<uint32_t>(second[11]), 0x98u, "every byte should be blended on its own");
+            // A buffer held on screen stops being woven with the picture before it.
+            for (uint32_t latch = 0u; latch <= GsFieldBlend::kHeldLatches; ++latch)
+            {
+                std::vector<uint8_t> held = field({0x20u, 0x40u, 0x60u});
+                height = 3u;
+                ramp.apply(held, 1u, height, 80u, 512u);
+                if (latch == GsFieldBlend::kHeldLatches)
+                    t.Equals(rowValue(held, 0u), 0x20u, "a held field should be shown on its own, each row twice");
+            }
 
-            std::vector<uint8_t> third(12u, 0x20u);
-            blend.apply(third, 1u, 3u, 0u);
-            t.Equals(static_cast<uint32_t>(third[0]), 0x39u, "the next buffer should be blended with the one before it");
-
-            std::vector<uint8_t> resized(16u, 0x70u);
-            blend.apply(resized, 2u, 2u, 80u);
-            t.Equals(static_cast<uint32_t>(resized[0]), 0x70u, "a new frame size should start over");
+            GsFieldBlend tall;
+            std::vector<uint8_t> a = field({0x10u, 0x10u});
+            std::vector<uint8_t> b = field({0x31u, 0x31u});
+            height = 2u;
+            tall.apply(a, 1u, height, 0u, 3u);
+            height = 2u;
+            tall.apply(b, 1u, height, 80u, 3u);
+            t.Equals(height, 2u, "a picture taller than the host texture should stay at field height");
+            t.Equals(rowValue(b, 0u), 0x21u, "and be the mean of the two fields, rounded up");
         });
 
         // MKSM: the window shows a PS2 frame at its display aspect, as large as it fits and centred; 0 fills the window.

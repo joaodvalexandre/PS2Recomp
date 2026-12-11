@@ -2378,6 +2378,9 @@ void PS2Runtime::run()
     Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, BLANK);
     Texture2D frameTex = LoadTextureFromImage(blank);
     UnloadImage(blank);
+    // MKSM: bilinear or nearest scaling of the picture (ps2_host_aspect.h), applied again if the setting changes.
+    bool smoothScaling = ps2HostSmoothScaling();
+    SetTextureFilter(frameTex, smoothScaling ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
 
     std::atomic<bool> gameThreadFinished{false};
     ps2_frame_counter::reset(); // MKSM: the EE scheduler counts the displayed frames from here on
@@ -2453,6 +2456,11 @@ void PS2Runtime::run()
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+        if (ps2HostSmoothScaling() != smoothScaling)
+        {
+            smoothScaling = !smoothScaling;
+            SetTextureFilter(frameTex, smoothScaling ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
+        }
 
         BeginDrawing();
         ClearBackground(BLACK);
@@ -2464,8 +2472,10 @@ void PS2Runtime::run()
         // setDisplayAspect chose another; 0 fills the window), letterboxed or pillarboxed in the window.
         const Ps2HostPictureRect picture =
             ps2HostPictureRect(screenWidth, screenHeight, m_displayAspect.load(std::memory_order_relaxed));
-        m_shownDisplayAspect.store(picture.height > 0.0f ? picture.width / picture.height : 4.0f / 3.0f,
-                                   std::memory_order_relaxed);
+        if (picture.width > 0.0f && picture.height > 0.0f) // not while the window is minimized
+        {
+            m_shownDisplayAspect.store(picture.width / picture.height, std::memory_order_relaxed);
+        }
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         const Rectangle dstRect{picture.x, picture.y, picture.width, picture.height};
         DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);

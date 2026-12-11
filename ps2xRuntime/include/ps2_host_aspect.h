@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 
 // MKSM: where the host window shows the PS2 picture. PS2 frames do not have square pixels (a 640x448 frame is a 4:3
 // picture on a TV), so the frame is shown at a display aspect, as large as the window allows and centred in it
@@ -27,4 +28,22 @@ inline Ps2HostPictureRect ps2HostPictureRect(float windowWidth, float windowHeig
     rect.x = (windowWidth - rect.width) * 0.5f;
     rect.y = (windowHeight - rect.height) * 0.5f;
     return rect;
+}
+
+// MKSM: the picture is scaled to the window with bilinear filtering (the default) or nearest sampling. Nearest sampling
+// of a 640x256 field in a 960x720 window doubled some rows and tripled others.
+inline std::atomic<bool> &ps2HostSmoothScalingSetting()
+{
+    static std::atomic<bool> smooth{true};
+    return smooth;
+}
+
+inline bool ps2HostSmoothScaling()
+{
+    return ps2HostSmoothScalingSetting().load(std::memory_order_relaxed);
+}
+
+inline void ps2SetHostSmoothScaling(bool smooth)
+{
+    ps2HostSmoothScalingSetting().store(smooth, std::memory_order_relaxed);
 }
