@@ -396,7 +396,8 @@ namespace ps2x::iop::detail
                 return true;
 
             // MKSM: an import stub starts with jr ra, the only instruction that needs the decoder
-            if (const auto import = memory.read32(cpu.pc) == 0x03E00008u ? imports.decode(cpu.pc) : std::nullopt)
+            const uint32_t instruction = memory.read32(cpu.pc); // MKSM: fetched once for the import check and the CPU
+            if (const auto import = instruction == 0x03E00008u ? imports.decode(cpu.pc) : std::nullopt)
             {
                 const ImportDisposition disposition = dispatchImport(*import, cpu);
                 ++totalInstructions;
@@ -408,7 +409,7 @@ namespace ps2x::iop::detail
                 return !cpu.stopped;
             }
 
-            const bool running = cpuCore.executeInstruction(cpu);
+            const bool running = cpuCore.executeInstruction(cpu, instruction);
             schedulePendingDma();
             ++totalInstructions;
             ++totalCycles;

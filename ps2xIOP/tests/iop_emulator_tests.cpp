@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -14,6 +15,9 @@
 namespace
 {
     using namespace ps2x::iop;
+
+    constexpr uint32_t kBenchAccumulator = 0x55f87f27u;   // MKSM: filled in from the first run
+    constexpr uint64_t kBenchInstructions = 2000000u;
 
     class TestHost final : public IopHost
     {
@@ -563,7 +567,7 @@ namespace
     }
 
     // MKSM: a module whose only thread spins forever, to exercise the IOP emulation budget.
-    void writeSpinningThreadIrx(TestHost &host, uint32_t address)
+    void writeSpinningThreadIrx(TestHost &host, uint32_t address, const std::vector<uint32_t> *threadCode = nullptr)
     {
         constexpr uint32_t codeOffset = 0x100u;
         constexpr uint32_t loadAddress = 0x00010000u;
@@ -610,7 +614,10 @@ namespace
             std::memcpy(segment.data() + offset, data, size);
         };
         put(0u, entry, sizeof(entry));
-        put(0x100u, spinThread, sizeof(spinThread));
+        if (threadCode)
+            put(0x100u, threadCode->data(), threadCode->size() * sizeof(uint32_t));
+        else
+            put(0x100u, spinThread, sizeof(spinThread));
         put(0x180u, thbaseImports, sizeof(thbaseImports));
         put(0x300u, descriptor, sizeof(descriptor));
 
@@ -2018,6 +2025,45 @@ int main()
                     "a spinning IOP thread stalled the caller for the whole requested time")) return 1;
         if (!expect(iop.debugSnapshot().emulatorCycles - cyclesBefore < 36864ull * 500ull,
                     "the IOP budget should leave part of a large request unrun")) return 1;
+    }
+
+    // MKSM: interpreter benchmark and behaviour guard. A thread runs a loop of loads, stores, ALU operations and
+    // branches (one memory word accumulates the loop counter); the IOP runs a fixed number of cycles. The word and
+    // the instruction count must not change with the speed of the interpreter. PS2X_IOP_BENCH=<million cycles>
+    // runs longer and prints instructions per second (not a pass/fail check).
+    iop.reset();
+    {
+        const uint32_t loopStart = 0x10100u + 3u * 4u;
+        const std::vector<uint32_t> code = {
+            0x3C080001u, 0x35080400u, 0x24090000u,                                          // lui/ori t0,0x10400; addiu t1,zero,0
+            0x8D0A0000u, 0x01495021u, 0xAD0A0000u, 0x25290001u,                             // lw t2,0(t0); addu t2,t2,t1; sw t2,0(t0); addiu t1,t1,1
+            0x312B00FFu, 0x14000000u | (11u << 21u) | (0xFFFFu & static_cast<uint32_t>(3 - 9)), 0x00000000u, // andi t3,t1,0xFF; bne t3,zero,lw; nop
+            0x00094880u, 0x01284826u,                                                       // sll t1,t1,2; xor t1,t1,t0
+            0x08000000u | ((loopStart >> 2u) & 0x03FFFFFFu), 0x00000000u,                   // j lw; nop
+        };
+        writeSpinningThreadIrx(host, 0x100u, &code);
+        const ModuleLoadResult module = iop.loadModuleBuffer(0x100u);
+        if (!expect(module.handled && module.startResult == 0, "Synthetic benchmark IRX did not start")) return 1;
+        uint64_t cycles = 2000000u;
+        const char *benchEnv = std::getenv("PS2X_IOP_BENCH");
+        if (benchEnv && std::atoi(benchEnv) > 0)
+            cycles = static_cast<uint64_t>(std::atoi(benchEnv)) * 1000000u;
+        const uint64_t cyclesBefore = iopCycles(iop);
+        const uint64_t instructionsBefore = iop.debugSnapshot().emulatorInstructions;
+        const auto start = std::chrono::steady_clock::now();
+        runIopUntil(iop, cyclesBefore + cycles);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const uint64_t instructions = iop.debugSnapshot().emulatorInstructions - instructionsBefore;
+        uint32_t accumulator = 0u;
+        iop.readMemory(0x00010400u, &accumulator, sizeof(accumulator));
+        std::cout << "IOP bench: " << instructions << " instructions in " << seconds << " s = "
+                  << static_cast<double>(instructions) / seconds / 1e6 << " M instructions/s, accumulator 0x"
+                  << std::hex << accumulator << std::dec << " cycles " << (iopCycles(iop) - cyclesBefore) << '\n';
+        if (!benchEnv)
+        {
+            if (!expect(accumulator == kBenchAccumulator && instructions == kBenchInstructions,
+                        "the benchmark loop's result changed: the interpreter's behaviour differs")) return 1;
+        }
     }
 
     // MKSM: a thread that suspended interrupts is not preempted before it resumes them
