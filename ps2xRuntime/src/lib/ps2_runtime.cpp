@@ -2926,7 +2926,18 @@ void PS2Runtime::run()
 #if !defined(PLATFORM_VITA)
         {
             const uint64_t frames = ps2_frame_counter::displayedFrames();
-            if (frameRate.refresh(frames, GetTime()))
+            if (ps2_frame_counter::plainTitle())
+            {
+                // MKSM: the name alone, set once
+                static bool titled = false;
+                if (!titled)
+                {
+                    const std::string &name = ps2_frame_counter::titleName();
+                    SetWindowTitle((name.empty() ? g_windowTitle : name).c_str());
+                    titled = true;
+                }
+            }
+            else if (frameRate.refresh(frames, GetTime()))
             {
                 const std::string &name = ps2_frame_counter::titleName(); // MKSM: the game's name, when set
                 SetWindowTitle(

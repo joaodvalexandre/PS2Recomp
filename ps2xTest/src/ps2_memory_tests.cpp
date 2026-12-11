@@ -203,6 +203,23 @@ void register_ps2_memory_tests()
                      "the title should show the name, the displayed frames and the frame rate");
         });
 
+        // MKSM: an override can keep the title to the name alone; each displayed frame's host time is kept for a graph.
+        tc.Run("the title can be the name alone and displayed frames keep their host times", [](TestCase &t)
+        {
+            t.IsFalse(ps2_frame_counter::plainTitle(), "the frame counter is shown by default");
+            const uint64_t before = ps2_frame_counter::flipTimes().count.load();
+            for (uint64_t i = 1; i <= 600u; ++i)
+                ps2_frame_counter::noteFlipTime(1000u * i);
+            t.Equals(ps2_frame_counter::flipTimes().count.load(), before + 600u, "every flip should be counted");
+            uint64_t times[4] = {};
+            t.Equals(ps2_frame_counter::recentFlipTimes(times, 4u), static_cast<size_t>(4u), "four times asked, four copied");
+            t.Equals(times[0], static_cast<uint64_t>(597000u), "the oldest of the last four first");
+            t.Equals(times[3], static_cast<uint64_t>(600000u), "the newest last");
+            uint64_t many[1024] = {};
+            t.Equals(ps2_frame_counter::recentFlipTimes(many, 1024u), ps2_frame_counter::kFlipTimeCount - 1u,
+                     "at most the ring's size less one, so a slot being written is never read");
+        });
+
         // MKSM: the window title frame counter counts the vertical blanks at which a display buffer register
         // changed, whichever path wrote it (privileged register store, sceGsSwapDBuff handler, GIF packet).
         tc.Run("display buffer flips between vblanks count the displayed frames", [](TestCase &t)
