@@ -1806,6 +1806,19 @@ void EeScheduler::applyPendingPreemption()
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    // MKSM: called each time generated code returns to the dispatcher. Nothing can be due while no event was
+    // posted, no timer interrupt is pending and the next deadline's cycle has not come (every producer sets
+    // m_checkpointPending, which only the full path below clears): skip the two locks, the host clock read and
+    // the event queue swap, which were a few per cent of the game thread.
+    if (!m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u)
+    {
+        const uint64_t nextEventCycle = m_nextDeadlineCycle.load(std::memory_order_acquire);
+        if (nextEventCycle == 0u || m_eeCycle < nextEventCycle)
+        {
+            applyPendingPreemption();
+            return;
+        }
+    }
     processDueDeadlines();
     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
     m_pendingEeTimerInterrupts = 0u;

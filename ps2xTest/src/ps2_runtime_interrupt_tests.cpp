@@ -82,6 +82,10 @@ namespace
     constexpr uint32_t kSliceMainPc = 0x001605A0u;
     constexpr uint32_t kSliceLoopPc = 0x001605B0u;
     constexpr uint32_t kSlicePeerPc = 0x001605C0u;
+    constexpr uint32_t kWakeMainPc = 0x001605D0u;
+    constexpr uint32_t kWakeWaiterPc = 0x001605E0u;
+    constexpr uint32_t kWakeSpinPc = 0x001605F0u;
+    constexpr uint32_t kWakeDonePc = 0x00160600u;
 
     constexpr uint32_t kTimer2Count = 0x10001000u;
     constexpr uint32_t kTimer2Mode = 0x10001010u;
@@ -488,6 +492,54 @@ namespace
         }
     }
 
+    // MKSM: an event posted while a thread keeps returning to the dispatcher is processed at the next return
+    uint32_t g_wakeSpins = 0u;
+    uint32_t g_wakeSeenAt = 0u;
+
+    void schedulerWakeMain(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeScheduler &scheduler = runtime->eeScheduler();
+        int oldPriority = 0;
+        (void)scheduler.changePriority(0, 20, false, oldPriority);
+        ctx->cop0_status |= 0x10000u; // EI
+        ctx->pc = kWakeSpinPc;
+        EeThreadCreateParams waiter{};
+        waiter.entry = kWakeWaiterPc;
+        waiter.stack = 0x1E000u;
+        waiter.stackSize = 0x1000u;
+        waiter.priority = 10;
+        const int waiterId = scheduler.createThread(waiter);
+        scheduler.startThread(waiterId, 0u, *ctx, false);
+    }
+
+    void schedulerWakeWaiter(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->cop0_status |= 0x10000u;
+        ctx->pc = kWakeDonePc;
+        runtime->eeScheduler().waitExternal(EeWaitReason::External, 0x77u, 0x1234u);
+    }
+
+    void schedulerWakeSpin(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ++g_wakeSpins;
+        if (g_wakeSpins == 100u)
+            runtime->eeScheduler().postEvent(EeEvent{EeEventType::ExternalWake, 0x77u, 0x1234u});
+        if (g_wakeSpins >= 100000u)
+        {
+            ctx->pc = 0u;
+            runtime->requestStop();
+            return;
+        }
+        ctx->pc = kWakeSpinPc;
+    }
+
+    void schedulerWakeDone(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_wakeSeenAt = g_wakeSpins;
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
     void schedulerSlicePeer(uint8_t *, R5900Context *ctx, PS2Runtime *)
     {
         ++g_slicePeerRuns;
@@ -808,6 +860,25 @@ void register_ps2_runtime_interrupt_tests()
 
             t.Equals(g_slicePeerRunsDuringDi, 0u, "a thread of the same priority must not run while interrupts are disabled");
             t.Equals(g_slicePeerRunsAfterEi, 1u, "the time slice gives the peer its turn once interrupts are enabled");
+        });
+
+        tc.Run("an event posted between dispatches is processed at the next return", [](TestCase &t)
+        {
+            TestEnv env;
+            env.runtime.registerFunction(kWakeMainPc, schedulerWakeMain);
+            env.runtime.registerFunction(kWakeWaiterPc, schedulerWakeWaiter);
+            env.runtime.registerFunction(kWakeSpinPc, schedulerWakeSpin);
+            env.runtime.registerFunction(kWakeDonePc, schedulerWakeDone);
+            g_wakeSpins = 0u;
+            g_wakeSeenAt = 0u;
+
+            R5900Context mainContext{};
+            mainContext.pc = kWakeMainPc;
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            t.IsTrue(g_wakeSeenAt >= 100u && g_wakeSeenAt <= 101u,
+                     "the woken thread of higher priority runs at the next return to the dispatcher");
         });
 
         tc.Run("iSignalSema defers selection until IRQ return", [](TestCase &t)
