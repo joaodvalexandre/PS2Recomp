@@ -485,6 +485,34 @@ void register_code_generator_tests()
             t.IsTrue(generated.find("GPR_S32(ctx, 6) >= 0") == std::string::npos, "no 32-bit sign test may remain");
         });
 
+        // MKSM: BC2F/BC2T test VU1 busy (VPU-STAT VBS1). Shaolin Monks' wait-for-VU1 loop (0x24EA10) tested the VU0
+        // STATUS Z flag and spun forever after the movie before a stage.
+        tc.Run("BC2T and BC2F test VU1 busy in VPU-STAT", [](TestCase &t) {
+            R5900Decoder decoder;
+            Function func;
+            func.name = "bc2_tests";
+            func.start = 0x1000;
+            func.end = 0x1018;
+            func.isRecompiled = true;
+            func.isStub = false;
+
+            std::vector<Instruction> instructions;
+            instructions.push_back(decoder.decodeInstruction(0x1000u, 0x49010002u)); // bc2t +2
+            instructions.push_back(decoder.decodeInstruction(0x1004u, 0x00000000u)); // nop (delay slot)
+            instructions.push_back(decoder.decodeInstruction(0x1008u, 0x49000001u)); // bc2f +1
+            instructions.push_back(decoder.decodeInstruction(0x100Cu, 0x00000000u)); // nop (delay slot)
+            instructions.push_back(decoder.decodeInstruction(0x1010u, 0x03E00008u)); // jr $ra
+            instructions.push_back(decoder.decodeInstruction(0x1014u, 0x00000000u)); // nop
+
+            CodeGenerator gen({}, {});
+            const std::string generated = gen.generateFunction(func, instructions, false);
+            printGeneratedCode("BC2T and BC2F test VU1 busy in VPU-STAT", generated);
+
+            t.IsTrue(generated.find("((ctx->vu0_vpu_stat & 0x100u))") != std::string::npos, "bc2t must test VBS1");
+            t.IsTrue(generated.find("!(ctx->vu0_vpu_stat & 0x100u)") != std::string::npos, "bc2f must test VBS1");
+            t.IsTrue(generated.find("vu0_status & 0x1") == std::string::npos, "the VU0 STATUS flags must not be tested");
+        });
+
         tc.Run("emits labels and gotos for internal branches", [](TestCase &t) {
             Function func;
             func.name = "test_func";

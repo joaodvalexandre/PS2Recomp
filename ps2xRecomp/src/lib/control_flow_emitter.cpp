@@ -441,10 +441,13 @@ namespace ps2recomp
         case OPCODE_COP2:
             if (m_branchInst.rs == COP2_BC)
             {
+                // MKSM: BC2F/BC2T branch on the COP2 condition, VU1 busy (VPU-STAT bit 8, VBS1), as PCSX2 tests it. The
+                // Z flag of the VU0 STATUS register was tested instead, so a game's wait-for-VU1 loop spun forever once a
+                // VU0 macro result had been zero.
                 const uint8_t bcCond = static_cast<uint8_t>(m_branchInst.rt);
                 return (bcCond == COP2_BC_BCF || bcCond == COP2_BC_BCFL)
-                           ? "!(ctx->vu0_status & 0x1)"
-                           : "(ctx->vu0_status & 0x1)";
+                           ? "!(ctx->vu0_vpu_stat & 0x100u)"
+                           : "(ctx->vu0_vpu_stat & 0x100u)";
             }
             break;
         default:
