@@ -963,7 +963,9 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define FPU_DIV_S(a, b) ps2_fdiv((float)(a), (float)(b))
 #define FPU_RSQRT_S(a, b) ps2_frsqrt((float)(a), (float)(b))
 #define FPU_SQRT_S(a) ps2_fsqrt((float)(a))
-#define FPU_ABS_S(a) fabsf((float)(a))
+// MKSM: ABS.S clears the sign bit and nothing else (fabsf went through a double in builds that do not inline it,
+// which sets a mantissa bit of a pattern with exponent 255).
+#define FPU_ABS_S(a) std::bit_cast<float>(std::bit_cast<uint32_t>((float)(a)) & 0x7FFFFFFFu)
 #define FPU_MOV_S(a) ((float)(a))
 #define FPU_NEG_S(a) (-(float)(a))
 #define FPU_ROUND_L_S(a) ((int64_t)roundf((float)(a)))
@@ -989,22 +991,34 @@ static inline int32_t ps2_cvt_w_s(float value)
 }
 #define FPU_CVT_W_S(a) ps2_cvt_w_s((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
+// MKSM: the EE compares in its own number format: sign and magnitude, an exponent of 255 is an ordinary exponent
+// (there is no NaN and no infinity, so nothing is ever unordered) and an exponent of 0 is zero (-0 equals +0). A host
+// compare is false for every pattern the host reads as a NaN, 0x7FFFFFFF among them, which is what x/0 and an
+// overflow give. Checked against the 160 compare rows of ps2autotests (tests/cpu/ee_fpu/compare.expected).
+inline int32_t ps2_fcmp_key(float value)
+{
+    const uint32_t bits = std::bit_cast<uint32_t>(value);
+    const int32_t magnitude = static_cast<int32_t>(bits & 0x7FFFFFFFu);
+    if (magnitude < 0x00800000)
+        return 0;
+    return (bits & 0x80000000u) ? -magnitude : magnitude;
+}
 #define FPU_C_F_S(a, b) (0)
-#define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_EQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_UEQ_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_ULT_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_OLE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_ULE_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_UN_S(a, b) (0)
+#define FPU_C_EQ_S(a, b) (ps2_fcmp_key((float)(a)) == ps2_fcmp_key((float)(b)))
+#define FPU_C_UEQ_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_OLT_S(a, b) (ps2_fcmp_key((float)(a)) < ps2_fcmp_key((float)(b)))
+#define FPU_C_ULT_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_OLE_S(a, b) (ps2_fcmp_key((float)(a)) <= ps2_fcmp_key((float)(b)))
+#define FPU_C_ULE_S(a, b) FPU_C_OLE_S(a, b)
 #define FPU_C_SF_S(a, b) (0)
-#define FPU_C_NGLE_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_SEQ_S(a, b) ((float)(a) == (float)(b))
-#define FPU_C_NGL_S(a, b) ((float)(a) == (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LT_S(a, b) ((float)(a) < (float)(b))
-#define FPU_C_NGE_S(a, b) ((float)(a) < (float)(b) || isnan((float)(a)) || isnan((float)(b)))
-#define FPU_C_LE_S(a, b) ((float)(a) <= (float)(b))
-#define FPU_C_NGT_S(a, b) ((float)(a) <= (float)(b) || isnan((float)(a)) || isnan((float)(b)))
+#define FPU_C_NGLE_S(a, b) (0)
+#define FPU_C_SEQ_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_NGL_S(a, b) FPU_C_EQ_S(a, b)
+#define FPU_C_LT_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_NGE_S(a, b) FPU_C_OLT_S(a, b)
+#define FPU_C_LE_S(a, b) FPU_C_OLE_S(a, b)
+#define FPU_C_NGT_S(a, b) FPU_C_OLE_S(a, b)
 
 // QFSRV: Quadword Funnel Shift Right Variable
 // Concatenates rs || rt (256 bits) and right-shifts by SA bits, taking lower 128 bits.
