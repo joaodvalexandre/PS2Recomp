@@ -4116,6 +4116,37 @@ void register_ps2_gs_tests()
                       "TRXDIR payload must encode dir=0 (host-to-local)");
         });
 
+        // MKSM: sceGsSetDefDispEnv fills PMODE and SMODE2 like libgraph, so that sceGsPutDispEnv of a fresh
+        // structure enables a display circuit.
+        tc.Run("sceGsSetDefDispEnv enables read circuit 2 and sets SMODE2 from the video mode", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+
+            R5900Context resetCtx{};
+            setRegU32(resetCtx, 4, 0u); // reset
+            setRegU32(resetCtx, 5, 1u); // interlaced
+            setRegU32(resetCtx, 6, 3u); // PAL
+            setRegU32(resetCtx, 7, 1u); // frame mode
+            ps2_stubs::sceGsResetGraph(rdram.data(), &resetCtx, &runtime);
+
+            constexpr uint32_t kEnv = 0x00012000u;
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kEnv);
+            setRegU32(ctx, 5, 0u);   // PSMCT32
+            setRegU32(ctx, 6, 640u);
+            setRegU32(ctx, 7, 256u);
+            setRegU32(ctx, 29, 0x00020000u);
+            ps2_stubs::sceGsSetDefDispEnv(rdram.data(), &ctx, &runtime);
+
+            uint64_t env[5] = {};
+            std::memcpy(env, rdram.data() + kEnv, sizeof(env));
+            t.Equals(env[0], 0x66ull, "PMODE should enable read circuit 2 as libgraph does");
+            t.Equals(env[1], 3ull, "SMODE2 should be interlaced frame mode");
+            t.IsTrue(env[2] != 0u && env[3] != 0u, "DISPFB and DISPLAY should still be filled");
+        });
+
         tc.Run("sceGsResetGraph frees its temporary GIF packet", [](TestCase &t)
         {
             PS2Runtime runtime;

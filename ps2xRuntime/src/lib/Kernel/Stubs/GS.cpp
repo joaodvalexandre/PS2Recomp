@@ -1014,8 +1014,22 @@ namespace ps2_stubs
         uint32_t fbw = (w + 63) / 64;
         uint64_t dispfb = makeDispFb(0, fbw, psm, 0, 0);
         uint64_t display = makeDisplay(dx, dy, 0, 0, w - 1, h - 1);
-
-        writeGsDispEnv(rdram, envAddr, display, dispfb);
+        // MKSM: libgraph also fills PMODE and SMODE2: PMODE = 0x66 (read circuit 2; the value the game's own
+        // sceGsSetDefDispEnv stores) and SMODE2 from the video mode (non-interlaced 2, interlaced frame mode 3,
+        // interlaced field mode 1). Leaving them as found (zero in a fresh structure) made sceGsPutDispEnv switch the
+        // display off: the game rendered but nothing was presented.
+        GsDispEnvMem env{};
+        if (readGsDispEnv(rdram, envAddr, env))
+        {
+            env.pmode = 0x66u;
+            env.smode2 = g_gparam.interlace ? (g_gparam.ffmode ? 3u : 1u) : 2u;
+            env.dispfb = dispfb;
+            env.display = display;
+            if (uint8_t *ptr = getMemPtr(rdram, envAddr))
+            {
+                std::memcpy(ptr, &env, sizeof(env));
+            }
+        }
         setReturnS32(ctx, 0);
     }
 
