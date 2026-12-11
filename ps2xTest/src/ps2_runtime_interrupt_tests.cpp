@@ -2,6 +2,7 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "runtime/ee_scheduler.h"
+#include "Syscalls/System.h" // MKSM: configureGsCrt
 
 #include <atomic>
 #include <chrono>
@@ -570,6 +571,21 @@ void register_ps2_runtime_interrupt_tests()
             t.IsTrue(g_spinSawVSync, "the VBlank must arrive in host time, not after millions of checkpoints");
             t.IsTrue(std::chrono::steady_clock::now() - g_spinStart < std::chrono::seconds(2),
                      "the VBlank should arrive within a couple of host vblank periods");
+        });
+
+        // MKSM: the vertical blank follows the video mode: PAL's 50 Hz once SMODE1 says PAL (SetGsCrt, sceGsResetGraph),
+        // NTSC's 60 Hz otherwise. Every game had 60 Hz, so Shaolin Monks (PAL only) ran a fifth too fast at full speed.
+        tc.Run("the vertical blank comes at the video mode's rate", [](TestCase &t)
+        {
+            t.Equals(EeScheduler::vblankPeriodMicroseconds(0u), 16667ull, "no mode set yet: 60 Hz, as before");
+            t.Equals(EeScheduler::vblankPeriodMicroseconds((2ull << 13) | (32ull << 3)), 16667ull, "NTSC: 60 Hz");
+            t.Equals(EeScheduler::vblankPeriodMicroseconds((3ull << 13) | (32ull << 3)), 20000ull, "PAL: 50 Hz");
+
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            ps2_syscalls::configureGsCrt(env.runtime.memory().gs(), 1u, 3u, 1u);
+            t.Equals(EeScheduler::vblankPeriodMicroseconds(env.runtime.memory().gs().smode1), 20000ull,
+                     "SetGsCrt's PAL mode should give the PAL period");
         });
 
         tc.Run("VBlank IRQ invocation completes before the resumed base context", [](TestCase &t)
