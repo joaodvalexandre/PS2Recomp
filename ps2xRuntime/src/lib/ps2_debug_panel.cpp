@@ -4,6 +4,7 @@
 #include "ps2_log.h"
 #include "runtime/ee_scheduler.h"
 
+#include <cstdlib>
 #include <unordered_set>
 #include "Kernel/Syscalls/Helpers/State.h"
 #include "Kernel/Stubs/CD.h"
@@ -2206,7 +2207,9 @@ void PS2DebugPanel::draw(PS2Runtime &runtime)
         return;
     }
 
-    if (IsKeyPressed(KEY_F1))
+    // MKSM: only with PS2X_DEBUG_PANEL=1
+    static const bool keyAllowed = PS2DebugPanel::keyAllowed(std::getenv("PS2X_DEBUG_PANEL"));
+    if (keyAllowed && IsKeyPressed(KEY_F1))
     {
         toggleVisible();
     }

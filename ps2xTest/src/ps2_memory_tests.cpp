@@ -1,6 +1,7 @@
 #include "MiniTest.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_frame_counter.h"
+#include "ps2_debug_panel.h"
 #include "ps2_picture_shots.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -201,6 +202,16 @@ void register_ps2_memory_tests()
             t.Equals(ps2_frame_counter::windowTitle("Mortal Kombat: Shaolin Monks", 1234u, 20.0),
                      std::string("Mortal Kombat: Shaolin Monks | frame 1234 | 20.0 fps"),
                      "the title should show the name, the displayed frames and the frame rate");
+        });
+
+        // MKSM: the runtime debug panel opens with F1 only when PS2X_DEBUG_PANEL=1 (not in a player's build).
+        tc.Run("the debug panel key needs PS2X_DEBUG_PANEL=1", [](TestCase &t)
+        {
+            t.IsFalse(PS2DebugPanel::keyAllowed(nullptr), "unset: no panel");
+            t.IsFalse(PS2DebugPanel::keyAllowed("0"), "0: no panel");
+            t.IsFalse(PS2DebugPanel::keyAllowed("10"), "only 1 itself");
+            t.IsTrue(PS2DebugPanel::keyAllowed("1"), "1: F1 opens the panel");
+            t.IsFalse(PS2DebugPanel().isVisible(), "hidden at start");
         });
 
         // MKSM: an override can keep the title to the name alone; each displayed frame's host time is kept for a graph.

@@ -13,6 +13,8 @@ public:
     bool isVisible() const { return m_visible; }
     void setVisible(bool visible) { m_visible = visible; }
     void toggleVisible() { m_visible = !m_visible; }
+    // MKSM: F1 opens the panel only for a developer (PS2X_DEBUG_PANEL=1); a player's build keeps it closed
+    static bool keyAllowed(const char *setting) { return setting && setting[0] == '1' && setting[1] == '\0'; }
 
 private:
     bool m_initialized = false;
