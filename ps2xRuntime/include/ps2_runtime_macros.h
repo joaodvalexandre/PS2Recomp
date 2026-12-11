@@ -715,8 +715,9 @@ inline __m128i ps2_psubsw(__m128i a, __m128i b)
 #define PS2_PCEQB(a, b) _mm_cmpeq_epi8((__m128i)(a), (__m128i)(b))
 
 // Packed Absolute (PABS)
-#define PS2_PABSW(a) _mm_abs_epi32((__m128i)(a))
-#define PS2_PABSH(a) _mm_abs_epi16((__m128i)(a))
+// MKSM: the EE saturates the absolute value of the most negative number (0x80000000 -> 0x7FFFFFFF).
+#define PS2_PABSW(a) _mm_min_epu32(_mm_abs_epi32((__m128i)(a)), _mm_set1_epi32(0x7FFFFFFF))
+#define PS2_PABSH(a) _mm_min_epu16(_mm_abs_epi16((__m128i)(a)), _mm_set1_epi16(0x7FFF))
 #define PS2_PABSB(a) _mm_abs_epi8((__m128i)(a))
 
 // Packed Pack (PPAC) - Packs larger elements into smaller ones
@@ -853,7 +854,18 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+// MKSM: CVT.W.S on the EE always truncates toward zero (the EE FPU has no other rounding mode) and saturates
+// values whose magnitude is 2^31 or more (exponent field above 0x9D, which includes Inf/NaN bit patterns) to
+// INT32_MAX or INT32_MIN by sign, as PCSX2 does. nearbyintf rounded to nearest: x.5 and above came out one higher.
+static inline int32_t ps2_cvt_w_s(float value)
+{
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    if ((bits & 0x7F800000u) <= 0x4E800000u)
+        return static_cast<int32_t>(value);
+    return (bits & 0x80000000u) ? static_cast<int32_t>(0x80000000u) : 0x7FFFFFFF;
+}
+#define FPU_CVT_W_S(a) ps2_cvt_w_s((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
@@ -955,9 +967,36 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 }
 #define PS2_QFSRV(rs, rt, sa) ps2_qfsrv((__m128i)(rs), (__m128i)(rt), (uint32_t)(sa))
 #define PS2_PCPYLD(rs, rt) _mm_unpacklo_epi64(rt, rs)
-#define PS2_PEXEH(rs) _mm_shufflelo_epi16(_mm_shufflehi_epi16(rs, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1))
-#define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(2, 3, 0, 1))
-#define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(0, 3, 2, 1))
+// MKSM: PEXEH exchanges halfwords 0 and 2 of each doubleword, PEXEW words 0 and 2, PROT3W rotates the low three
+// words (w0 <- w1, w1 <- w2, w2 <- w0) and keeps w3. The shuffles used to swap adjacent pairs and rotate all four.
+#define PS2_PEXEH(rs) _mm_shufflelo_epi16(_mm_shufflehi_epi16(rs, _MM_SHUFFLE(3, 0, 1, 2)), _MM_SHUFFLE(3, 0, 1, 2))
+#define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(3, 0, 1, 2))
+#define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(3, 0, 2, 1))
+
+// MKSM: PHMADH: rd word i = rs.h(2i+1) * rt.h(2i+1) + rs.h(2i) * rt.h(2i) (32-bit, wrapping). LO receives the
+// sums of words 0 and 2 in its words 0 and 2, HI those of words 1 and 3; the odd words of LO/HI hold the
+// product of the odd halfwords, as in PCSX2.
+static inline __m128i ps2_phmadh(__m128i rs, __m128i rt, uint64_t &lo, uint64_t &hi, uint64_t &lo1, uint64_t &hi1)
+{
+    alignas(16) int16_t a[8];
+    alignas(16) int16_t b[8];
+    _mm_store_si128(reinterpret_cast<__m128i *>(a), rs);
+    _mm_store_si128(reinterpret_cast<__m128i *>(b), rt);
+    uint32_t sums[4];
+    uint32_t odd[4];
+    for (int i = 0; i < 4; ++i)
+    {
+        odd[i] = static_cast<uint32_t>(static_cast<int32_t>(a[2 * i + 1]) * static_cast<int32_t>(b[2 * i + 1]));
+        const uint32_t even = static_cast<uint32_t>(static_cast<int32_t>(a[2 * i]) * static_cast<int32_t>(b[2 * i]));
+        sums[i] = odd[i] + even;
+    }
+    lo = static_cast<uint64_t>(sums[0]) | (static_cast<uint64_t>(odd[0]) << 32);
+    hi = static_cast<uint64_t>(sums[1]) | (static_cast<uint64_t>(odd[1]) << 32);
+    lo1 = static_cast<uint64_t>(sums[2]) | (static_cast<uint64_t>(odd[2]) << 32);
+    hi1 = static_cast<uint64_t>(sums[3]) | (static_cast<uint64_t>(odd[3]) << 32);
+    return _mm_setr_epi32(static_cast<int32_t>(sums[0]), static_cast<int32_t>(sums[1]),
+                          static_cast<int32_t>(sums[2]), static_cast<int32_t>(sums[3]));
+}
 
 // Additional VU0 operations
 #define PS2_VSQRT(x) sqrtf(x)

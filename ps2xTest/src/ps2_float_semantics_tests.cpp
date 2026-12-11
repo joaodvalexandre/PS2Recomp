@@ -120,6 +120,51 @@ void register_ps2_float_semantics_tests()
             }
         });
 
+        // MKSM: CVT.W.S truncates toward zero and saturates beyond 2^31, as on the EE.
+        tc.Run("CVT.W.S truncates toward zero and saturates", [](TestCase &t)
+        {
+            t.Equals(FPU_CVT_W_S(2.7f), 2, "2.7 truncates to 2");
+            t.Equals(FPU_CVT_W_S(-2.7f), -2, "-2.7 truncates to -2");
+            t.Equals(FPU_CVT_W_S(2.5f), 2, "2.5 truncates to 2 (no rounding to nearest)");
+            t.Equals(FPU_CVT_W_S(-0.5f), 0, "-0.5 truncates to 0");
+            t.Equals(FPU_CVT_W_S(2147483520.0f), 2147483520, "the largest float below 2^31 converts exactly");
+            t.Equals(FPU_CVT_W_S(1.0e10f), 0x7FFFFFFF, "positive overflow saturates");
+            t.Equals(FPU_CVT_W_S(-1.0e10f), static_cast<int32_t>(0x80000000u), "negative overflow saturates");
+        });
+
+        // MKSM: lane semantics of the MMI exchanges, rotation, absolute values and PHMADH.
+        tc.Run("MMI exchange, rotate, absolute value and PHMADH lanes match the EE", [](TestCase &t)
+        {
+            alignas(16) int32_t w[4];
+            _mm_store_si128(reinterpret_cast<__m128i *>(w), PS2_PEXEW(_mm_setr_epi32(10, 11, 12, 13)));
+            t.IsTrue(w[0] == 12 && w[1] == 11 && w[2] == 10 && w[3] == 13, "PEXEW exchanges words 0 and 2");
+            _mm_store_si128(reinterpret_cast<__m128i *>(w), PS2_PROT3W(_mm_setr_epi32(10, 11, 12, 13)));
+            t.IsTrue(w[0] == 11 && w[1] == 12 && w[2] == 10 && w[3] == 13, "PROT3W rotates the low three words");
+
+            alignas(16) int16_t h[8];
+            _mm_store_si128(reinterpret_cast<__m128i *>(h), PS2_PEXEH(_mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7)));
+            t.IsTrue(h[0] == 2 && h[1] == 1 && h[2] == 0 && h[3] == 3 && h[4] == 6 && h[5] == 5 && h[6] == 4 && h[7] == 7,
+                     "PEXEH exchanges halfwords 0 and 2 of each doubleword");
+
+            _mm_store_si128(reinterpret_cast<__m128i *>(w),
+                            PS2_PABSW(_mm_setr_epi32(-5, static_cast<int32_t>(0x80000000u), 7, 0)));
+            t.IsTrue(w[0] == 5 && w[1] == 0x7FFFFFFF && w[2] == 7 && w[3] == 0, "PABSW saturates 0x80000000");
+            _mm_store_si128(reinterpret_cast<__m128i *>(h),
+                            PS2_PABSH(_mm_setr_epi16(-5, static_cast<int16_t>(0x8000), 7, 0, -1, 1, 0, -32767)));
+            t.IsTrue(h[0] == 5 && h[1] == 0x7FFF && h[2] == 7 && h[4] == 1 && h[7] == 32767, "PABSH saturates 0x8000");
+
+            uint64_t lo = 0, hi = 0, lo1 = 0, hi1 = 0;
+            _mm_store_si128(reinterpret_cast<__m128i *>(w),
+                            ps2_phmadh(_mm_setr_epi16(1, 2, 3, 4, 5, 6, 7, 8),
+                                       _mm_setr_epi16(10, 20, 30, 40, -1, -1, 32767, 2), lo, hi, lo1, hi1));
+            t.IsTrue(w[0] == 50 && w[1] == 250 && w[2] == -11 && w[3] == 229385, "PHMADH sums the halfword pair products");
+            t.Equals(lo, 50ull | (40ull << 32), "LO word 0 = sum 0, word 1 = odd product 0");
+            t.Equals(hi, 250ull | (160ull << 32), "HI word 0 = sum 1, word 1 = odd product 1");
+            t.Equals(lo1, static_cast<uint64_t>(static_cast<uint32_t>(-11)) | (static_cast<uint64_t>(static_cast<uint32_t>(-6)) << 32),
+                     "LO word 2 = sum 2, word 3 = odd product 2");
+            t.Equals(hi1, 229385ull | (16ull << 32), "HI word 2 = sum 3, word 3 = odd product 3");
+        });
+
         tc.Run("exponent 255 is an ordinary exponent, not Inf or NaN", [](TestCase &t)
         {
             const float twoPow128 = floatOf(kTwoPow128);

@@ -1286,6 +1286,38 @@ void register_code_generator_tests()
                      "PCPYLD should use PS2_PCPYLD helper");
         });
 
+        // MKSM: MOVZ/MOVN move 64 bits and PHMADH goes through ps2_phmadh, which also sets HI/LO.
+        tc.Run("MOVZ and MOVN move 64 bits, PHMADH uses the halfword pair helper", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            Instruction movz{};
+            movz.opcode = OPCODE_SPECIAL;
+            movz.function = SPECIAL_MOVZ;
+            movz.rd = 3;
+            movz.rs = 4;
+            movz.rt = 5;
+            const std::string movzOut = gen.translateInstruction(movz);
+            t.IsTrue(movzOut.find("SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4))") != std::string::npos,
+                     "MOVZ should move the low 64 bits of rs");
+            t.IsTrue(movzOut.find("GPR_VEC") == std::string::npos, "MOVZ must not move 128 bits");
+            Instruction movn = movz;
+            movn.function = SPECIAL_MOVN;
+            const std::string movnOut = gen.translateInstruction(movn);
+            t.IsTrue(movnOut.find("SET_GPR_U64(ctx, 3, GPR_U64(ctx, 4))") != std::string::npos,
+                     "MOVN should move the low 64 bits of rs");
+
+            Instruction phmadh{};
+            phmadh.isMMI = true;
+            phmadh.opcode = OPCODE_MMI;
+            phmadh.function = MMI_MMI2;
+            phmadh.sa = MMI2_PHMADH;
+            phmadh.rd = 3;
+            phmadh.rs = 4;
+            phmadh.rt = 5;
+            const std::string phmadhOut = gen.translateInstruction(phmadh);
+            t.IsTrue(phmadhOut.find("ps2_phmadh(GPR_VEC(ctx, 4), GPR_VEC(ctx, 5), ctx->lo, ctx->hi, ctx->lo1, ctx->hi1)") != std::string::npos,
+                     "PHMADH should use ps2_phmadh with rs, rt and HI/LO");
+        });
+
         tc.Run("Unary MMI permutations read their source from rt", [](TestCase &t) {
             CodeGenerator gen({}, {});
 
@@ -1304,6 +1336,8 @@ void register_code_generator_tests()
                 {"PEXCH", MMI_MMI3, MMI3_PEXCH},
                 {"PCPYH", MMI_MMI3, MMI3_PCPYH},
                 {"PEXCW", MMI_MMI3, MMI3_PEXCW},
+                {"PABSW", MMI_MMI1, MMI1_PABSW}, // MKSM: rs is always 0 in these encodings
+                {"PABSH", MMI_MMI1, MMI1_PABSH},
             };
 
             for (const UnaryMmiCase &item : cases)
