@@ -7,6 +7,7 @@
 #include "runtime/gs/gs_frontend.h"
 #ifdef PS2X_GS_PARALLEL
 #include "runtime/gs/gs_parallel_backend.h"
+#include "runtime/gs/gs_threaded_backend.h" // MKSM
 #endif
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_dma_address.h"
@@ -878,9 +879,16 @@ bool PS2Runtime::initialize(const char *title)
             {
                 try
                 {
-                    m_gs.setRasterBackend(CreateParallelGSBackend(m_memory.gs()));
+                    // MKSM: on its own thread (PCSX2's MTGS) unless PS2X_GS_THREAD=0: paraLLEl-GS's work on the
+                    // packets took a fifth of the game thread in the first level.
+                    std::unique_ptr<GSRasterBackend> backend = CreateParallelGSBackend(m_memory.gs());
+                    const char *thread = std::getenv("PS2X_GS_THREAD");
+                    const bool threaded = !(thread && std::string(thread) == "0");
+                    if (threaded)
+                        backend = CreateThreadedGSBackend(std::move(backend));
+                    m_gs.setRasterBackend(std::move(backend));
                     m_memory.setGifPathsStateful(true);
-                    std::cerr << "[gs] GPU backend (paraLLEl-GS)" << std::endl;
+                    std::cerr << "[gs] GPU backend (paraLLEl-GS)" << (threaded ? ", on its own thread" : "") << std::endl;
                 }
                 catch (const std::exception &e)
                 {

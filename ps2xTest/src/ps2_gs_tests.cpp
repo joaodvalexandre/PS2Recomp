@@ -4,6 +4,7 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
@@ -13,6 +14,7 @@
 #include "Stubs/GS.h"
 #include "ps2_host_aspect.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -490,6 +492,54 @@ namespace
             gs.ReadVram(GS_PSM_Z32, kDepthBlock, 1u, 0u, 0u),
         };
     }
+}
+
+namespace
+{
+    // MKSM: a backend that records the commands it runs, for the threaded GS backend's tests.
+    class RecordingGsBackend final : public GSRasterBackend
+    {
+    public:
+        struct Event
+        {
+            int op = 0; // 1 GIF, 2 register, 3 vblank, 4 flush
+            uint32_t small = 0;
+            uint64_t arg = 0;
+            std::vector<uint8_t> data;
+            std::thread::id thread;
+        };
+
+        std::vector<Event> events; // read by the test only after a call that drains the queue
+        void Initialize(uint8_t *, uint32_t) override {}
+        void Reset() override {}
+        bool UsesRawCommands() const override { return true; }
+        void ProcessGIF(uint32_t path, const uint8_t *data, uint32_t size) override
+        {
+            events.push_back({1, path, 0u, std::vector<uint8_t>(data, data + size), std::this_thread::get_id()});
+        }
+        void WriteRegisterRaw(uint8_t addr, uint64_t value) override
+        {
+            events.push_back({2, addr, value, {}, std::this_thread::get_id()});
+        }
+        void Submit(const GSPrimitiveBatch &) override {}
+        void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+        void BeginTransfer(const GSTransferCommand &) override {}
+        void UploadImage(const uint8_t *, uint32_t) override {}
+        void Flush() override { events.push_back({4, 0u, 0u, {}, std::this_thread::get_id()}); }
+        void TextureFlush() override {}
+        void Sync(GSSyncReason) override {}
+        PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+        bool ClearFramebuffer(const GSContext &, uint32_t) override { return false; }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return static_cast<uint32_t>(events.size()); }
+        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+        void SnapshotVram(std::vector<uint8_t> &) const override {}
+        GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+        void VBlank(const GSPresentationRequest &request) override
+        {
+            events.push_back({3, request.field, request.vsyncTick, {}, std::this_thread::get_id()});
+        }
+    };
 }
 
 void register_ps2_gs_tests()
@@ -5340,6 +5390,83 @@ void register_ps2_gs_tests()
             }
             t.IsTrue(pattern2Ok,
                      "second T4HL transfer to a different DBP should be byte-correct, proving the discarded excess bytes from the first transfer did not leak into subsequent transfer state");
+        });
+        // MKSM: the GS on its own thread (patch 0047).
+        tc.Run("the threaded GS backend runs the queued commands in order on its own thread, with copies of their data",
+               [](TestCase &t)
+        {
+            auto recorder = std::make_unique<RecordingGsBackend>();
+            RecordingGsBackend &record = *recorder;
+            auto gs = CreateThreadedGSBackend(std::move(recorder), 4096u); // a small ring: it wraps and fills up
+            uint32_t expected = 0;
+            for (uint32_t i = 0; i < 2000u; ++i)
+            {
+                std::vector<uint8_t> packet(16u * (1u + i % 7u), static_cast<uint8_t>(i));
+                gs->ProcessGIF(1u + i % 3u, packet.data(), static_cast<uint32_t>(packet.size()));
+                std::fill(packet.begin(), packet.end(), uint8_t{0xFF}); // the queue holds its own copy
+                ++expected;
+                if (i % 10u == 0u)
+                {
+                    gs->WriteRegisterRaw(static_cast<uint8_t>(i & 0x7Fu), 0x1234500000000000ull | i);
+                    ++expected;
+                }
+                if (i % 100u == 0u)
+                {
+                    GSPresentationRequest request{};
+                    request.field = i & 1u;
+                    request.vsyncTick = i;
+                    gs->VBlank(request);
+                    gs->Flush();
+                    expected += 2u;
+                }
+            }
+            t.Equals(gs->ConsumeLocalToHostBytes(nullptr, 0u), expected,
+                     "a readback should wait until every command queued before it has run");
+            bool ordered = record.events.size() == expected;
+            bool copied = true;
+            bool otherThread = true;
+            size_t e = 0;
+            for (uint32_t i = 0; ordered && i < 2000u; ++i)
+            {
+                const auto &gif = record.events[e++];
+                ordered = ordered && gif.op == 1 && gif.small == 1u + i % 3u;
+                copied = copied && gif.data.size() == 16u * (1u + i % 7u) &&
+                         std::all_of(gif.data.begin(), gif.data.end(),
+                                     [&](uint8_t b) { return b == static_cast<uint8_t>(i); });
+                otherThread = otherThread && gif.thread != std::this_thread::get_id();
+                if (i % 10u == 0u)
+                {
+                    const auto &reg = record.events[e++];
+                    ordered = ordered && reg.op == 2 && reg.small == (i & 0x7Fu) &&
+                              reg.arg == (0x1234500000000000ull | i);
+                }
+                if (i % 100u == 0u)
+                {
+                    const auto &vblank = record.events[e++];
+                    ordered = ordered && vblank.op == 3 && vblank.small == (i & 1u) && vblank.arg == i;
+                    ordered = ordered && record.events[e++].op == 4;
+                }
+            }
+            t.IsTrue(ordered, "the commands should run in the order they were queued");
+            t.IsTrue(copied, "each GIF packet should run with the data it had when it was queued");
+            t.IsTrue(otherThread, "the commands should run on the GS thread, not the caller's");
+        });
+
+        tc.Run("the threaded GS backend runs a packet too large for its ring itself, after the ones before it",
+               [](TestCase &t)
+        {
+            auto recorder = std::make_unique<RecordingGsBackend>();
+            RecordingGsBackend &record = *recorder;
+            auto gs = CreateThreadedGSBackend(std::move(recorder), 4096u);
+            std::vector<uint8_t> small(64u, uint8_t{1});
+            std::vector<uint8_t> large(3072u, uint8_t{2});
+            gs->ProcessGIF(1u, small.data(), static_cast<uint32_t>(small.size()));
+            gs->ProcessGIF(2u, large.data(), static_cast<uint32_t>(large.size()));
+            gs->ProcessGIF(3u, small.data(), static_cast<uint32_t>(small.size()));
+            t.Equals(gs->ConsumeLocalToHostBytes(nullptr, 0u), 3u, "all three packets should have run");
+            t.IsTrue(record.events.size() == 3u && record.events[0].small == 1u && record.events[1].small == 2u &&
+                         record.events[1].data.size() == 3072u && record.events[2].small == 3u,
+                     "the large packet should run between the two small ones");
         });
     });
 }
