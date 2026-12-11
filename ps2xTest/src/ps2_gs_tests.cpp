@@ -4577,6 +4577,39 @@ void register_ps2_gs_tests()
         // MKSM: field rendering is shown as the TV picture: the displayed field and the one before it woven at twice the
         // height, in the order that combs least, each row blended with its neighbours. Shaolin Monks draws every other
         // field half a line lower in its own vertices; shown one after the other, the picture moved a line every frame.
+        // MKSM: a 2x field of paraLLEl-GS's field-aware scanout keeps its own rows (the even ones), which the weave
+        // then interleaves as at 1x: the woven high-resolution picture (PS2X_GS_RESOLUTION=2).
+        tc.Run("a 2x field keeps its own rows and the fields are woven as at 1x", [](TestCase &t)
+        {
+            const auto field = [](std::initializer_list<uint8_t> rows)
+            {
+                std::vector<uint8_t> pixels;
+                for (uint8_t value : rows)
+                    pixels.insert(pixels.end(), 8u, value); // two RGBA pixels per row
+                return pixels;
+            };
+            // a 2x5 field: its own rows 0, 2, 4, the other field's lines between them
+            const std::vector<uint8_t> top2x = field({0x10u, 0x99u, 0x30u, 0x99u, 0x50u});
+            const std::vector<uint8_t> bottom2x = field({0x20u, 0x99u, 0x40u, 0x99u, 0x60u});
+            std::vector<uint8_t> top, bottom;
+            uint32_t height = 5u;
+            GsFieldBlend::takeOwnRows(top, top2x.data(), 2u, height);
+            t.Equals(height, 3u, "rows 0, 2 and 4 are kept");
+            t.Equals(static_cast<uint32_t>(top[8u]), 0x30u, "the second row kept is row 2");
+            t.Equals(top.size(), static_cast<size_t>(2u * 3u * 4u), "two pixels a row, three rows");
+            height = 5u;
+            GsFieldBlend::takeOwnRows(bottom, bottom2x.data(), 2u, height);
+
+            GsFieldBlend blend;
+            height = 3u;
+            blend.apply(top, 2u, height, 0u, 512u);
+            height = 3u;
+            blend.apply(bottom, 2u, height, 80u, 512u);
+            t.Equals(height, 6u, "the woven picture is twice the kept rows");
+            for (uint32_t row = 1u; row < 5u; ++row) // the inner rows (the edges are blended with themselves)
+                t.Equals(static_cast<uint32_t>(bottom[row * 8u]), 0x10u * (row + 1u), "the rows of both fields interleave in order");
+        });
+
         tc.Run("field rendering is woven into the full-height picture", [](TestCase &t)
         {
             t.IsTrue(GsFieldBlend::applies(3u), "interlaced frame mode (SMODE2 INT and FFMD) should rebuild the picture");

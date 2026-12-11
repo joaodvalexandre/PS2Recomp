@@ -184,16 +184,17 @@ namespace
         }
     };
 
-    // MKSM: the picture's settings. By default a field-rendered game's fields (SMODE2 INT and FFMD) come raw and the
-    // frontend weaves them (gs_field_blend.h), as on the CPU backend. PS2X_GS_SSAA (1, 2, 4, 8 or 16 samples, 1 by
-    // default) super-samples the drawing; with 4 or more, PS2X_GS_PROGRESSIVE=1 scans out a progressive picture at
-    // twice the resolution instead, the fields drawn field-aware (each at twice the height, the other field's
-    // half-line offset turned into a whole line), which depends on the game's field parity (PS2X_GS_FIELD_PHASE=flip).
+    // MKSM: the picture's settings. A field-rendered game's fields (SMODE2 INT and FFMD) come raw and the frontend
+    // weaves them (gs_field_blend.h), as on the CPU backend. PS2X_GS_SSAA (1, 2, 4, 8 or 16 samples, 1 by default)
+    // super-samples the drawing. PS2X_GS_RESOLUTION=2 doubles the picture: the fields are drawn field-aware and
+    // scanned out at twice their size (4 samples or more), each at the same place (a constant phase: paraLLEl-GS
+    // moves a phase-0 field up a row, which shook whenever the phase was not the buffer's own, as on this game's late
+    // frames), and the frontend weaves each field's own rows (GsFieldBlend::takeOwnRows): a woven picture twice as wide
+    // and sharp, stable as the 1x one.
     struct PictureSettings
     {
         ParallelGS::SuperSampling samples = ParallelGS::SuperSampling::X1;
-        bool progressive = false;
-        bool flipPhase = false; // PS2X_GS_FIELD_PHASE=flip: the other field parity (for checking a game's field order)
+        bool highResolution = false; // PS2X_GS_RESOLUTION=2
 
         static ParallelGS::SuperSampling samplesOf(int count)
         {
@@ -211,12 +212,10 @@ namespace
         {
             if (const char *ssaa = std::getenv("PS2X_GS_SSAA"))
                 samples = samplesOf(std::atoi(ssaa));
-            if (const char *progressiveSetting = std::getenv("PS2X_GS_PROGRESSIVE"))
-                progressive = std::atoi(progressiveSetting) != 0;
-            if (const char *phase = std::getenv("PS2X_GS_FIELD_PHASE"))
-                flipPhase = std::string(phase) == "flip";
-            if (int(samples) < int(ParallelGS::SuperSampling::X4))
-                progressive = false; // high-resolution scanout needs 4 samples or more
+            if (const char *resolution = std::getenv("PS2X_GS_RESOLUTION"))
+                highResolution = std::atoi(resolution) >= 2;
+            if (highResolution && int(samples) < int(ParallelGS::SuperSampling::X4))
+                samples = ParallelGS::SuperSampling::X4; // the high-resolution scanout needs 4 samples or more
         }
     };
 
@@ -236,6 +235,7 @@ namespace
             uint32_t width = 0, height = 0;
             uint64_t sequence = 0;
             bool deinterlaced = false;
+            bool ownRowsOnly = false; // MKSM: a field-aware 2x field: the frontend gets its even rows (takeOwnRows)
             uint32_t parity = 0;
             uint64_t displayBuffer = 0; // the display buffer (DISPFB) it showed
         };
@@ -362,17 +362,18 @@ namespace
 
     public:
         // MKSM: a settings menu changes the picture while the game runs (GSOptions::dynamic_super_sampling); the
-        // progressive scanout is read at each vertical blank, and needs 4 samples or more
-        void SetPictureSettings(uint32_t samples, bool progressive) override
+        // resolution is read at each vertical blank, and 2x needs 4 samples or more
+        void SetPictureSettings(uint32_t samples, bool highResolution) override
         {
             std::lock_guard<std::recursive_mutex> lock(mutex);
-            const ParallelGS::SuperSampling rate = PictureSettings::samplesOf(int(samples));
+            const ParallelGS::SuperSampling rate =
+                PictureSettings::samplesOf(highResolution ? std::max(int(samples), 4) : int(samples));
             if (rate != settings.samples)
             {
                 gs.set_super_sampling_rate(rate, true, false); // as GSOptions' defaults: ordered grid, no textures
                 settings.samples = rate;
             }
-            settings.progressive = progressive && int(rate) >= int(ParallelGS::SuperSampling::X4);
+            settings.highResolution = highResolution;
         }
 
         explicit ParallelBackend(GSRegisters &registers) : priv(registers)
@@ -569,7 +570,10 @@ namespace
             p.qwords_lo[20] = display2;
             p.qwords_lo[28] = request.bgcolor;
             ParallelGS::VSyncInfo info{};
-            info.phase = request.field ^ (settings.flipPhase ? 1u : 0u);
+            const bool fieldRendered = !tallFrame && (request.smode2 & 3u) == 3u;
+            const bool highResolution = settings.highResolution && !tallFrame;
+            // MKSM: at 2x every field is scanned out at the same place (see PictureSettings); the weave places them
+            info.phase = highResolution && fieldRendered ? 1u : request.field;
             // MKSM: the library's own layout, which every scanout path ends in (upstream asked for TRANSFER_SRC, which
             // the interlaced and high-resolution paths leave in READ_ONLY_OPTIMAL); the copy below moves it on.
             info.dst_layout = VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
@@ -577,14 +581,12 @@ namespace
             info.dst_access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
             // MKSM: off: libgraph's PAL origin (DX 656) against paraLLEl-GS's (169 x 4) moved the picture 5 pixels left.
             info.crtc_offsets = false;
-            // MKSM: the progressive, super-sampled picture (PictureSettings); otherwise the raw fields of interlaced
-            // frame mode for the frontend's weave, and paraLLEl-GS's own deinterlacer for the other interlaced modes.
-            const bool fieldRendered = !tallFrame && (request.smode2 & 3u) == 3u;
-            const bool progressive = settings.progressive && request.deinterlace && !tallFrame;
-            info.force_progressive = progressive || tallFrame;
-            info.high_resolution_scanout = progressive;
-            info.anti_blur = progressive;
-            info.skip_deinterlace = !progressive && !tallFrame && (fieldRendered || !request.deinterlace);
+            // MKSM: the raw fields of interlaced frame mode for the frontend's weave, at 1x and at 2x (PictureSettings),
+            // and paraLLEl-GS's own deinterlacer for the other interlaced modes.
+            info.force_progressive = highResolution || tallFrame;
+            info.high_resolution_scanout = highResolution;
+            info.anti_blur = highResolution;
+            info.skip_deinterlace = !tallFrame && (fieldRendered || !request.deinterlace);
             const auto scanout = gs.vsync(info);
             if (!scanout.image)
             {
@@ -625,7 +627,9 @@ namespace
             vulkan.device.submit(cmd, &slot.fence);
             slot.sequence = ++scanouts;
             slot.deinterlaced = !info.skip_deinterlace;
-            slot.parity = info.phase;
+            // paraLLEl-GS may refuse the 2x scanout (its result says): then the field is a 1x one
+            slot.ownRowsOnly = fieldRendered && info.skip_deinterlace && scanout.high_resolution_scanout;
+            slot.parity = request.field;
             slot.displayBuffer = (request.pmode & 2u) != 0u ? request.dispfb2 : request.dispfb1;
             latest = next;
             next = (next + 1) % int(pictures.size());
@@ -671,10 +675,14 @@ namespace
                     vulkan.device.map_host_buffer(*slot.buffer, Vulkan::MEMORY_ACCESS_READ_BIT));
                 if (!mapped)
                     return {};
-                frame.pixels.assign(mapped, mapped + size_t(slot.width) * slot.height * 4u);
+                uint32_t height = slot.height;
+                if (slot.ownRowsOnly)
+                    GsFieldBlend::takeOwnRows(frame.pixels, mapped, slot.width, height);
+                else
+                    frame.pixels.assign(mapped, mapped + size_t(slot.width) * slot.height * 4u);
                 vulkan.device.unmap_host_buffer(*slot.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
                 frame.width = slot.width;
-                frame.height = slot.height;
+                frame.height = height;
                 frame.deinterlaced = slot.deinterlaced;
                 frame.fieldSequence = slot.sequence;
                 frame.fieldParity = slot.parity;
@@ -686,7 +694,11 @@ namespace
                         vulkan.device.map_host_buffer(*before.buffer, Vulkan::MEMORY_ACCESS_READ_BIT));
                     if (previous)
                     {
-                        frame.previousPixels.assign(previous, previous + size_t(before.width) * before.height * 4u);
+                        uint32_t previousHeight = before.height;
+                        if (before.ownRowsOnly)
+                            GsFieldBlend::takeOwnRows(frame.previousPixels, previous, before.width, previousHeight);
+                        else
+                            frame.previousPixels.assign(previous, previous + size_t(before.width) * before.height * 4u);
                         vulkan.device.unmap_host_buffer(*before.buffer, Vulkan::MEMORY_ACCESS_READ_BIT);
                         frame.previousParity = before.parity;
                         frame.previousBuffer = before.displayBuffer;

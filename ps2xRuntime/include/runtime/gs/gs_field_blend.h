@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 // MKSM: field rendering (SMODE2 INT and FFMD: interlaced, every line of the buffer read in each field). The game draws
@@ -46,4 +47,17 @@ struct GsFieldBlend
     // order then follows it instead of each pair's combing, so moving pictures cannot swap it from field to field.
     void apply(std::vector<uint8_t> &pixels, uint32_t frameWidth, uint32_t &frameHeight, uint64_t displayBuffer,
                uint32_t maxHeight, int parity = -1);
+
+    // MKSM: a field scanned out at twice the size by paraLLEl-GS's field-aware high-resolution scanout is already on
+    // the frame's line grid, the other field's lines between its own: its own lines are its even rows. Keeping only
+    // those makes it a field that apply() weaves as at 1x, at twice the width (the woven high-resolution picture).
+    static void takeOwnRows(std::vector<uint8_t> &out, const uint8_t *pixels, uint32_t width, uint32_t &height)
+    {
+        const size_t rowBytes = size_t(width) * 4u;
+        const uint32_t rows = (height + 1u) / 2u;
+        out.resize(rowBytes * rows);
+        for (uint32_t row = 0; row < rows; ++row)
+            std::memcpy(out.data() + row * rowBytes, pixels + size_t(row) * 2u * rowBytes, rowBytes);
+        height = rows;
+    }
 };
