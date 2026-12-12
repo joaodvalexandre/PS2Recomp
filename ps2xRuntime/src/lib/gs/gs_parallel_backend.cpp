@@ -516,11 +516,29 @@ namespace
         std::unordered_map<uint64_t, Hd *> results;      // texture key -> replacement, nullptr for none
         struct TagWrite
         {
+            enum Kind : uint8_t { Upload, Unknown, Drawn };
             size_t offset; // where it takes effect in the GIF data being sent
+            // Drawn: bitblt = base block | width << 16 | format << 24 | whole pages << 40, trxpos = x | y << 32,
+            // trxreg = w | h << 32 (the scissor's rectangle), hash = the drawing (TextureReplacer::targetEvents)
             uint64_t bitblt, trxpos, trxreg, hash;
-            bool known;
+            Kind kind;
+            std::vector<uint8_t> data; // Upload: its pixels, for the copy of GS memory
         };
         std::vector<TagWrite> tagWrites;
+        // MKSM: the copy of GS memory kept from the uploads (textures are named from it, not from the GPU), and the
+        // buffers the GPU draws into: FRAME, ZBUF and SCISSOR of each context, as last set.
+        GSTextureReplace::Shadow shadow;
+        uint64_t frameReg[2] = {}, zbufReg[2] = {}, scissorReg[2] = {}, testReg[2] = {};
+        bool targetSet[2] = {};
+        bool targetDirty[2] = {}; // set since the last drawing: marked when the next drawing starts
+        struct TargetEvent
+        {
+            uint64_t frame, zbuf, scissor;
+            unsigned ctx;
+        };
+        std::vector<TargetEvent> targetEvents; // diagnostic: the drawings that marked blocks Drawn (first 2^20)
+        uint64_t shadowNamed = 0, drawnSkips = 0, drawnInPack = 0, shadowChecked = 0, shadowMismatches = 0;
+        bool shadowCheck = false; // MKSM: diagnostic (PS2X_HD_SHADOW_CHECK): names from the copy compared with the GPU's
         std::vector<uint8_t> uploadData;
         size_t uploadExpected = 0;
         bool uploading = false;
@@ -558,6 +576,7 @@ namespace
             }
             enabled = true;
             trace = std::getenv("PS2X_HD_TRACE") != nullptr;
+            shadowCheck = std::getenv("PS2X_HD_SHADOW_CHECK") != nullptr;
             for (const auto &e : index.entries)
                 packTextures[e.first.texHash] = e.first.bits;
             worker = std::thread([this] { decodeLoop(); });
@@ -656,19 +675,16 @@ namespace
         {
             if (!enabled)
                 return false;
+            // the uploads are followed while replacements are off too (the copy of GS memory and the block tags stay
+            // right), so switched on, the textures already in GS memory are named again from the copy
             const bool on = g_textureReplacementsOn.load(std::memory_order_relaxed);
             if (on && !wasOn)
             {
-                blockTags.forget();
-                results.clear();
                 pending.clear();
                 cookies.clear();
-                tagWrites.clear();
-                uploadData.clear();
-                uploading = false;
             }
             wasOn = on;
-            return on;
+            return true;
         }
 
         // A transfer begins (TRXDIR): an upload is followed to its end; a local copy gives its blocks new tags.
@@ -676,11 +692,11 @@ namespace
                              size_t offset)
         {
             if (uploading && !uploadData.empty()) // the last upload was left unfinished
-                tagWrites.push_back({offset, upBitblt, upTrxpos, upTrxreg, 0, false});
+                tagWrites.push_back({offset, upBitblt, upTrxpos, upTrxreg, 0, TagWrite::Unknown, {}});
             uploading = false;
             uploadData.clear();
             if (direction == 2)
-                tagWrites.push_back({offset, bitblt, trxpos, trxreg, 0, false});
+                tagWrites.push_back({offset, bitblt, trxpos, trxreg, 0, TagWrite::Unknown, {}});
             else if (direction == 0 && bytes)
             {
                 uploading = true;
@@ -703,10 +719,123 @@ namespace
                 return false;
             const uint64_t where[3] = {upBitblt >> 32, upTrxpos >> 32, upTrxreg};
             const uint64_t hash = XXH3_64bits_withSeed(uploadData.data(), uploadData.size(), XXH3_64bits(where, sizeof where));
-            tagWrites.push_back({offset, upBitblt, upTrxpos, upTrxreg, hash, true});
+            tagWrites.push_back({offset, upBitblt, upTrxpos, upTrxreg, hash, TagWrite::Upload, std::move(uploadData)});
             uploading = false;
-            uploadData.clear();
+            uploadData = {};
             return true;
+        }
+
+        // MKSM: the height of a context's buffers: down to its scissor's last row (512 before a scissor is set)
+        uint32_t targetHeight(unsigned ctx) const
+        {
+            return scissorReg[ctx] ? (uint32_t(scissorReg[ctx] >> 48) & 0x7ff) + 1u : 512u;
+        }
+
+        // MKSM: FRAME, ZBUF or SCISSOR of a context set; its buffers are marked Drawn when the next drawing starts
+        // (flushTargets), with the registers as they are then: a FRAME set before its SCISSOR would otherwise mark
+        // the new buffer down to the old scissor's height, over the textures after it.
+        bool targetRegister(uint8_t addr, uint64_t value)
+        {
+            unsigned ctx;
+            if (addr == 0x4c || addr == 0x4d) // FRAME_1, FRAME_2
+                frameReg[ctx = addr - 0x4cu] = value;
+            else if (addr == 0x4e || addr == 0x4f) // ZBUF_1, ZBUF_2
+                zbufReg[ctx = addr - 0x4eu] = value;
+            else if (addr == 0x40 || addr == 0x41) // SCISSOR_1, SCISSOR_2
+                scissorReg[ctx = addr - 0x40u] = value;
+            else if (addr == 0x47 || addr == 0x48) // TEST_1, TEST_2 (ZTE: whether depth is written at all)
+            {
+                ctx = addr - 0x47u;
+                const bool was = (testReg[ctx] >> 16) & 1;
+                testReg[ctx] = value;
+                if (was == bool((value >> 16) & 1))
+                    return true; // the same buffers
+            }
+            else
+                return false;
+            targetSet[ctx] = true;
+            targetDirty[ctx] = true;
+            return true;
+        }
+
+        // MKSM: a drawing starts (a vertex, PRIM, or a GIF tag that is not A+D only): the buffers of each context set
+        // since the last one are Drawn from `offset` on, within their scissor.
+        void flushTargets(size_t offset)
+        {
+            for (unsigned ctx = 0; ctx < 2; ++ctx)
+            {
+                if (!targetDirty[ctx])
+                    continue;
+                targetDirty[ctx] = false;
+                const uint64_t frame = frameReg[ctx], zbuf = zbufReg[ctx], sc = scissorReg[ctx];
+                const uint32_t fbw = uint32_t(frame >> 16) & 0x3f;
+                uint32_t x0 = 0, x1 = std::max<uint32_t>(1u, fbw) * 64u - 1u, y0 = 0, y1 = 511u;
+                if (sc)
+                {
+                    x0 = uint32_t(sc) & 0x7ff;
+                    x1 = uint32_t(sc >> 16) & 0x7ff;
+                    y0 = uint32_t(sc >> 32) & 0x7ff;
+                    y1 = uint32_t(sc >> 48) & 0x7ff;
+                }
+                if (x1 < x0 || y1 < y0)
+                    continue; // nothing can be drawn
+                uint32_t event = 0;
+                if (targetEvents.size() < (size_t(1) << 20))
+                {
+                    targetEvents.push_back({frame, zbuf, sc, ctx});
+                    event = uint32_t(targetEvents.size());
+                }
+                const uint64_t rect = uint64_t(x0) | uint64_t(y0) << 32;
+                const uint64_t size = uint64_t(x1 - x0 + 1u) | uint64_t(y1 - y0 + 1u) << 32;
+                if (uint32_t(frame >> 32) != 0xffffffffu) // FBMSK: not every bit masked
+                {
+                    const uint32_t fbp = (uint32_t(frame) & 0x1ff) * 32u;
+                    uint32_t psm = uint32_t(frame >> 24) & 0x3f;
+                    uint64_t whole = 0;
+                    if ((psm & 0x30) == 0x30) // drawn as a depth format: whole pages of the colour format of its size
+                    {
+                        psm = (psm & 0xf) < 2 ? 0x00u : 0x02u;
+                        whole = 1;
+                    }
+                    tagWrites.push_back({offset, uint64_t(fbp) | uint64_t(fbw) << 16 | uint64_t(psm) << 24 | whole << 40,
+                                         rect, size, event, TagWrite::Drawn, {}});
+                }
+                // depth is written with the depth test on (ZTE; off, the GS reads and writes no depth, as PCSX2 does)
+                // and ZMSK clear
+                if (((testReg[ctx] >> 16) & 1) && !((zbuf >> 32) & 1))
+                {
+                    // whole pages of the colour format of its size (Z32, Z24: CT32; Z16, Z16S: CT16)
+                    const uint32_t zbp = (uint32_t(zbuf) & 0x1ff) * 32u, psm = (uint32_t(zbuf >> 24) & 0xf) < 2 ? 0x00u : 0x02u;
+                    tagWrites.push_back({offset, uint64_t(zbp) | uint64_t(fbw) << 16 | uint64_t(psm) << 24 | uint64_t(1) << 40,
+                                         rect, size, event, TagWrite::Drawn, {}});
+                }
+            }
+        }
+
+        // MKSM: whether a texture image reads a page of a buffer being drawn into now (its content may be newer than
+        // the copy of GS memory, whatever the tags say).
+        bool readsTarget(const GSTextureReplace::Created &c) const
+        {
+            bool hit = false;
+            GSTextureReplace::BlockTags::forEachKeyPage(c, [&](uint32_t page) {
+                page &= GSTextureReplace::BlockTags::kPages - 1;
+                for (unsigned ctx = 0; ctx < 2 && !hit; ++ctx)
+                {
+                    if (!targetSet[ctx])
+                        continue;
+                    const uint32_t fbw = std::max<uint32_t>(1u, uint32_t(frameReg[ctx] >> 16) & 0x3f);
+                    // whole rows of pages: 32 lines in a 32-bit buffer, 64 in a 16-bit one (counted as 32, wider)
+                    const uint32_t pages = fbw * ((targetHeight(ctx) + 31u) / 32u);
+                    const bool depth = ((testReg[ctx] >> 16) & 1) && !((zbufReg[ctx] >> 32) & 1);
+                    for (const uint64_t reg : {frameReg[ctx], depth ? zbufReg[ctx] : frameReg[ctx]})
+                    {
+                        const uint32_t first = uint32_t(reg) & 0x1ff;
+                        if (page >= first && page < first + pages)
+                            hit = true;
+                    }
+                }
+            });
+            return hit;
         }
 
         void applyTagWrites(size_t upTo)
@@ -719,9 +848,16 @@ namespace
                 const uint32_t dpsm = uint32_t(w.bitblt >> 56) & 0x3f;
                 const uint32_t x = uint32_t(w.trxpos >> 32) & 0x7ff, y = uint32_t(w.trxpos >> 48) & 0x7ff;
                 const uint32_t rw = uint32_t(w.trxreg) & 0xfff, rh = uint32_t(w.trxreg >> 32) & 0xfff;
-                if (w.known)
+                if (w.kind == TagWrite::Drawn)
+                {
+                    const uint32_t bw = std::max<uint32_t>(1u, uint32_t(w.bitblt >> 16) & 0xff);
+                    blockTags.drawn(uint32_t(w.bitblt) & 0xffff, bw, uint32_t(w.bitblt >> 24) & 0xff, uint32_t(w.trxpos),
+                                    uint32_t(w.trxpos >> 32), uint32_t(w.trxreg), uint32_t(w.trxreg >> 32),
+                                    ((w.bitblt >> 40) & 1) != 0, uint32_t(w.hash));
+                }
+                else if (w.kind == TagWrite::Upload && shadow.write(w.bitblt, w.trxpos, w.trxreg, w.data.data(), w.data.size(), &blockTags))
                     blockTags.upload(dbp, dbw, dpsm, x, y, rw, rh, w.hash);
-                else
+                else // a local copy, an upload left unfinished, or one of a format the copy does not write
                     blockTags.unknown(dbp, dbw, dpsm, x, y, rw, rh);
             }
             tagWrites.erase(tagWrites.begin(), tagWrites.begin() + ptrdiff_t(i));
@@ -746,8 +882,17 @@ namespace
         {
             if (pending.empty())
                 return;
-            const auto *vram = static_cast<const uint8_t *>(gs.map_vram_read(0, GSTextureHash::kVramSize));
-            ++vramReads;
+            // MKSM: named from the copy of GS memory when every page it reads was written by uploads only; from GS
+            // memory read back from the GPU (one read for all) only when a page's content is not known
+            const uint8_t *gpuVram = nullptr;
+            auto readGpu = [&]() {
+                if (!gpuVram)
+                {
+                    gpuVram = static_cast<const uint8_t *>(gs.map_vram_read(0, GSTextureHash::kVramSize));
+                    ++vramReads;
+                }
+                return gpuVram;
+            };
             if (results.size() > (size_t(1) << 20))
                 results.clear();
             for (const Pending &p : pending)
@@ -759,9 +904,55 @@ namespace
                     hd = known->second;
                 else
                 {
+                    const uint8_t state = blockTags.state(c);
+                    const bool drawn = state == GSTextureReplace::BlockTags::Drawn || readsTarget(c);
+                    const uint8_t *vram = nullptr;
+                    if (drawn)
+                    {
+                        ++drawnSkips; // drawn by the GPU: not a texture of the pack
+                        GSTexturePack::Key theirs;
+                        if (shadowCheck && GSTextureReplace::keyOf(readGpu(), c, theirs) && index.find(theirs))
+                        {
+                            ++drawnInPack; // diagnostic: set aside, but the GPU's content is a texture of the pack
+                            if (drawnInPack <= 20)
+                            {
+                                const uint32_t evp = blockTags.drawnEvent(c), ev = evp & 0x7fffffffu;
+                                const TargetEvent e = ev && ev <= targetEvents.size() ? targetEvents[ev - 1] : TargetEvent{};
+                                std::printf("[mksm-hd] drawn but in the pack: tex0 %llx clut-load %llx state %u target %d; "
+                                            "marked (%s) by drawing %u (of %zu): ctx %u frame %llx zbuf %llx scissor %llx\n",
+                                            (unsigned long long)c.regs[0], (unsigned long long)c.regs[6], unsigned(state),
+                                            int(readsTarget(c)), evp >> 31 ? "palette" : "texture", ev, targetEvents.size(), e.ctx,
+                                            (unsigned long long)e.frame, (unsigned long long)e.zbuf,
+                                            (unsigned long long)e.scissor);
+                            }
+                        }
+                    }
+                    else if (state == GSTextureReplace::BlockTags::Valid)
+                    {
+                        vram = shadow.vram.data();
+                        ++shadowNamed;
+                        if (shadowCheck)
+                        {
+                            GSTexturePack::Key mine, theirs;
+                            const bool a = GSTextureReplace::keyOf(vram, c, mine);
+                            const bool b = GSTextureReplace::keyOf(readGpu(), c, theirs);
+                            ++shadowChecked;
+                            if (a != b || (a && (mine.texHash != theirs.texHash || mine.clutHash != theirs.clutHash)))
+                            {
+                                if (++shadowMismatches <= 20)
+                                    std::printf("[mksm-hd] copy differs: tex0 %llx clut-load %llx: copy %llx-%llx, "
+                                                "GPU %llx-%llx\n",
+                                                (unsigned long long)c.regs[0], (unsigned long long)c.regs[6],
+                                                (unsigned long long)mine.texHash, (unsigned long long)mine.clutHash,
+                                                (unsigned long long)theirs.texHash, (unsigned long long)theirs.clutHash);
+                            }
+                        }
+                    }
+                    else
+                        vram = readGpu();
                     GSTexturePack::Key key;
                     const GSTexturePack::Entry *entry = nullptr;
-                    if (GSTextureReplace::keyOf(vram, c, key))
+                    if (vram && GSTextureReplace::keyOf(vram, c, key))
                     {
                         ++named;
                         entry = index.find(key);
@@ -778,7 +969,7 @@ namespace
                                             c.rect[1], c.rect[2], c.rect[3], c.rect[4]);
                         }
                     }
-                    else
+                    else if (vram)
                         ++unnamed;
                     if (entry && !entry->dds)
                     {
@@ -865,11 +1056,14 @@ namespace
                 return;
             lastReport = now;
             std::printf("[mksm-hd] images: replaceable %llu (named %llu, unnamed %llu, in the pack %llu), loaded %llu "
-                        "(%llu MB), failed %llu, bound %llu, GS memory reads %llu, known %llu, new %llu; skipped:",
+                        "(%llu MB), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
+                        "%llu, differing %llu), drawn %llu (in the pack %llu), known %llu, new %llu; skipped:",
                         (unsigned long long)skips[0], (unsigned long long)named, (unsigned long long)unnamed,
                         (unsigned long long)matched, (unsigned long long)loaded,
                         (unsigned long long)(loadedBytes >> 20), (unsigned long long)failed,
-                        (unsigned long long)bound, (unsigned long long)vramReads, (unsigned long long)hits,
+                        (unsigned long long)bound, (unsigned long long)vramReads, (unsigned long long)shadowNamed,
+                        (unsigned long long)shadowChecked, (unsigned long long)shadowMismatches,
+                        (unsigned long long)drawnSkips, (unsigned long long)drawnInPack, (unsigned long long)hits,
                         (unsigned long long)misses);
             for (size_t i = 1; i < size_t(GSTextureReplace::Skip::Count); ++i)
                 if (skips[i])
@@ -964,6 +1158,16 @@ namespace
                 }
             }
 
+            // MKSM: the buffers drawn into, marked when a drawing starts (a vertex or PRIM given with A+D here); their
+            // marks take effect at the next split of the GIF data (splitting a packet at these registers breaks
+            // paraLLEl-GS's picture), and readsTarget covers the buffers set now
+            if (replacing)
+            {
+                if (addr <= 0x05 || addr == 0x0c || addr == 0x0d) // PRIM, RGBAQ, ST, UV, XYZF2, XYZ2, XYZF3, XYZ3
+                    replacer.flushTargets(gifOffset);
+                else
+                    replacer.targetRegister(addr, value);
+            }
             if (addr == GS_REG_HWREG)
             {
                 observeImage(8);
@@ -1008,6 +1212,16 @@ namespace
                 {
                     std::memcpy(&state.tag, data + offset, 16);
                     state.reg = state.loop = 0;
+                    if (replacing && state.tag.FLG < 2) // MKSM: a tag that draws (PRIM, REGLIST, or not A+D only)
+                    {
+                        bool draws = state.tag.PRE || state.tag.FLG == 1;
+                        const uint64_t descriptors = word(data + offset + 8);
+                        const unsigned n = state.tag.NREG ? state.tag.NREG : 16;
+                        for (unsigned r = 0; r < n && !draws; ++r)
+                            draws = ((descriptors >> (r * 4)) & 15) != 14;
+                        if (draws && state.tag.NLOOP)
+                            replacer.flushTargets(offset);
+                    }
                     offset += 16;
                     continue;
                 }

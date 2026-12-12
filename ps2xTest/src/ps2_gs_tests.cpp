@@ -21,6 +21,7 @@
 #include "ps2_host_pacing.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -5346,6 +5347,133 @@ void register_ps2_gs_tests()
             t.IsTrue(tags.key(c, k5) && k5 == k1, "uploaded whole again, the first key");
             tags.forget();
             t.IsTrue(tags.key(c, k6) && k6 != k1, "forgotten (replacements switched off and on), another key");
+        });
+
+        // MKSM: patch 0089: the states of the blocks (where a texture is named from) and the copy of GS memory
+        tc.Run("textures are named from a copy of GS memory written from the uploads, never from drawn buffers", [](TestCase &t)
+        {
+            using namespace GSTextureHash;
+            using GSTextureReplace::BlockTags;
+            using GSTextureReplace::Created;
+            const uint64_t tex0 = (uint64_t(PSM_T8) << 20) | (uint64_t(2) << 14) | 1000 | (uint64_t(7) << 26) |
+                                  (uint64_t(6) << 30) | (uint64_t(3000) << 37);
+            Created c;
+            c.regs[0] = tex0 & ~(uint64_t(0x3FFF) << 37);
+            c.regs[6] = tex0 | (uint64_t(1) << 61);
+            BlockTags tags;
+            t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Valid), "GS memory starts cleared, as the copy");
+            tags.unknown(1000, 2, PSM_T8, 32, 0, 16, 16);
+            t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Unknown), "a local copy into the texture: unknown");
+            tags.upload(1000, 2, PSM_T8, 0, 0, 128, 64, 0x1111);
+            t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Valid), "uploaded whole: known again");
+            tags.unknown(3000, 1, PSM_CT32, 0, 0, 16, 16);
+            t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Unknown), "the palette's page counts too");
+            tags.upload(3000, 1, PSM_CT32, 0, 0, 16, 16, 0x2222);
+            uint64_t k1 = 0, k2 = 0;
+            t.IsTrue(tags.key(c, k1), "keyed");
+            tags.drawn(992, 2, PSM_CT32, 0, 0, 128, 64, false, 5); // a buffer over the texture's page
+            t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Drawn), "drawn into by the GPU");
+            t.IsTrue(tags.key(c, k2) && k2 != k1, "drawn, another key (a name found before does not hold)");
+            tags.upload(1000, 2, PSM_T8, 0, 0, 128, 64, 0x1111);
+            t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Valid), "its blocks uploaded whole again: known (by block, not page)");
+            tags.drawn(992, 2, PSM_CT32, 0, 32, 128, 32, false, 6); // the buffer's second row of pages only (its scissor)
+            t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Valid), "drawn below the texture (scissor): still known");
+            tags.drawn(2976, 1, PSM_CT32, 0, 0, 64, 32, false, 7); // the palette's page (blocks 2976-3007)
+            t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Drawn), "the palette drawn over: drawn");
+            tags.upload(3000, 1, PSM_CT32, 0, 0, 16, 16, 0x2222);
+            tags.upload(1000, 2, PSM_T8, 0, 0, 128, 64, 0x1111);
+            // a depth buffer's corner (as the backend gives it: the colour format of its size, whole pages)
+            tags.drawn(992, 2, PSM_CT32, 0, 0, 16, 8, true, 8);
+            t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Drawn), "a depth buffer marks whole pages");
+            t.Equals(tags.drawnEvent(c), 8u, "the drawing that marked it");
+            {
+                // a 16-colour palette uploaded into a block drawn into before: 64 bytes of it, known from the upload
+                const uint64_t tex4 = (uint64_t(PSM_T4) << 20) | (uint64_t(2) << 14) | 4000 | (uint64_t(7) << 26) |
+                                      (uint64_t(7) << 30) | (uint64_t(3000) << 37);
+                Created c4;
+                c4.regs[0] = tex4 & ~(uint64_t(0x3FFF) << 37);
+                c4.regs[6] = tex4 | (uint64_t(1) << 61);
+                tags.upload(4000, 2, PSM_T4, 0, 0, 128, 128, 0x4444);
+                tags.drawn(2976, 1, PSM_CT32, 0, 0, 64, 32, false, 9);
+                t.Equals(unsigned(tags.state(c4)), unsigned(BlockTags::Drawn), "its palette's block drawn over: drawn");
+                GSTextureReplace::Shadow copy;
+                const std::vector<uint8_t> colours(64, 0x5a);
+                t.IsTrue(copy.write((uint64_t(PSM_CT32) << 56) | (uint64_t(1) << 48) | (uint64_t(3000) << 32), 0,
+                                    (uint64_t(2) << 32) | 8u, colours.data(), colours.size(), &tags),
+                         "the palette written into the copy");
+                tags.upload(3000, 1, PSM_CT32, 0, 0, 8, 2, 0x5555);
+                t.Equals(unsigned(tags.state(c4)), unsigned(BlockTags::Valid),
+                         "the 16 colours uploaded since: known, though the rest of the block is not");
+                t.Equals(unsigned(tags.state(c)), unsigned(BlockTags::Drawn), "a 256-colour palette there: still drawn");
+            }
+
+            // the copy holds what the GS holds: texels read back at the addresses the hashes read
+            GSTextureReplace::Shadow shadow;
+            auto upload = [](uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+                return std::array<uint64_t, 3>{(uint64_t(psm) << 56) | (uint64_t(bw) << 48) | (uint64_t(bp) << 32),
+                                               (uint64_t(y) << 48) | (uint64_t(x) << 32),
+                                               (uint64_t(h) << 32) | w};
+            };
+            auto pattern = [](size_t n) {
+                std::vector<uint8_t> d(n);
+                for (size_t i = 0; i < n; ++i)
+                    d[i] = uint8_t((i * 2654435761u) >> 11);
+                return d;
+            };
+            {
+                const auto r = upload(PSM_T8, 1000, 2, 0, 0, 128, 64);
+                const auto d = pattern(128 * 64);
+                t.IsTrue(shadow.write(r[0], r[1], r[2], d.data(), d.size()), "T8 written");
+                Layout l{};
+                layoutOf(PSM_T8, l);
+                Tex0 tt = Tex0::decode(tex0);
+                bool same = true;
+                for (uint32_t y = 0; y < 64; ++y)
+                    for (uint32_t x = 0; x < 128; ++x)
+                        same = same && readIndex(shadow.vram.data(), l, tt, x, y) == d[y * 128 + x];
+                t.IsTrue(same, "T8: every index where the GS puts it");
+            }
+            {
+                const uint64_t t4 = (uint64_t(PSM_T4) << 20) | (uint64_t(2) << 14) | 2000 | (uint64_t(7) << 26) | (uint64_t(6) << 30);
+                const auto r = upload(PSM_T4, 2000, 2, 0, 0, 128, 64);
+                const auto d = pattern(128 * 64 / 2);
+                t.IsTrue(shadow.write(r[0], r[1], r[2], d.data(), d.size()), "T4 written");
+                Layout l{};
+                layoutOf(PSM_T4, l);
+                const Tex0 tt = Tex0::decode(t4);
+                bool same = true;
+                for (uint32_t y = 0; y < 64; ++y)
+                    for (uint32_t x = 0; x < 128; ++x)
+                    {
+                        const size_t i = size_t(y) * 128 + x;
+                        const uint8_t want = (i & 1) ? uint8_t(d[i / 2] >> 4) : uint8_t(d[i / 2] & 15);
+                        same = same && readIndex(shadow.vram.data(), l, tt, x, y) == want;
+                    }
+                t.IsTrue(same, "T4: every nibble where the GS puts it");
+            }
+            for (const uint32_t psm : {PSM_CT32, PSM_CT16})
+            {
+                const uint64_t ct = (uint64_t(psm) << 20) | (uint64_t(1) << 14) | 3200 | (uint64_t(4) << 26) | (uint64_t(4) << 30);
+                const auto r = upload(psm, 3200, 1, 0, 0, 16, 16);
+                const size_t bytes = psm == PSM_CT32 ? 4 : 2;
+                const auto d = pattern(16 * 16 * bytes);
+                t.IsTrue(shadow.write(r[0], r[1], r[2], d.data(), d.size()), "written");
+                Layout l{};
+                layoutOf(psm, l);
+                const Tex0 tt = Tex0::decode(ct);
+                bool same = true;
+                for (uint32_t y = 0; y < 16; ++y)
+                    for (uint32_t x = 0; x < 16; ++x)
+                    {
+                        const uint32_t at = psm == PSM_CT32 ? addressCT32(l, tt.tbp0, tt.tbw, x, y) : addressCT16(l, tt.tbp0, tt.tbw, x, y);
+                        for (size_t k = 0; k < bytes; ++k)
+                            same = same && shadow.vram[at + k] == d[(y * 16 + x) * bytes + k];
+                    }
+                t.IsTrue(same, psm == PSM_CT32 ? "CT32: every texel where the GS puts it" : "CT16: every texel where the GS puts it");
+            }
+            const auto z = upload(0x30, 4000, 1, 0, 0, 8, 8);
+            std::vector<uint8_t> d(8 * 8 * 4);
+            t.IsTrue(!shadow.write(z[0], z[1], z[2], d.data(), d.size()), "a depth format is not written (named from the GPU)");
         });
 
         tc.Run("a 2x field keeps its own rows and the fields are woven as at 1x", [](TestCase &t)
