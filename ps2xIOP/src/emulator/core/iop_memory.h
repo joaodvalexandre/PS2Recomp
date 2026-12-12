@@ -7,6 +7,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ps2x::iop::detail
@@ -111,6 +112,15 @@ namespace ps2x::iop::detail
         void setInterruptMask(uint32_t value) noexcept { m_interruptMask = value; }
         void setInterruptControl(uint32_t value) noexcept { m_interruptControl = value & 1u; }
 
+        // MKSM: writes the IOP's code made to the SPU2's registers (0x1F900000..): the native libsd never makes any, so
+        // a count above zero means a driver or a LIBSD.IRX export that has no native form (sceSdProcBatch) ran past
+        // the sound core. The first 32 are kept (physical address, value).
+        [[nodiscard]] uint64_t spu2RegisterWrites() const noexcept { return m_spu2RegisterWrites; }
+        [[nodiscard]] const std::vector<std::pair<uint32_t, uint32_t>> &spu2RegisterWriteLog() const noexcept
+        {
+            return m_spu2WriteLog;
+        }
+
         [[nodiscard]] std::optional<DmaStart> takeDmaStart() noexcept;
         [[nodiscard]] bool dmaStartPending() const noexcept { return m_dmaStart.has_value(); } // MKSM
         [[nodiscard]] std::span<const uint8_t> ram() const noexcept { return m_ram; }
@@ -132,6 +142,8 @@ namespace ps2x::iop::detail
         std::vector<uint8_t> m_owned;
         std::vector<uint8_t> m_scratch;
         std::unordered_map<uint32_t, uint32_t> m_hardware;
+        uint64_t m_spu2RegisterWrites = 0;                      // MKSM
+        std::vector<std::pair<uint32_t, uint32_t>> m_spu2WriteLog; // MKSM
         std::vector<Allocation> m_allocations;
         uint32_t m_heapCursor = HeapBase;
         uint32_t m_interruptStatus = 0;

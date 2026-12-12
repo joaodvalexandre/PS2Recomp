@@ -3,6 +3,8 @@
 #include "iop_memory.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 // MKSM: native SPU2 core (see iop_spu2.h). The DSP (ADPCM, ADSR, pitch, mixing) follows psx-spx and PCSX2's SPU2.
 namespace ps2x::iop::detail
@@ -77,6 +79,18 @@ namespace ps2x::iop::detail
             return (value & 0x2000u) != 0u ? 0 : 0x3FFF;
         }
 
+        // MKSM: a fixed volume as a level (0x7FFF = 1.0); a sweep register read as the old "applied at once" value
+        int32_t levelOfFixed(uint16_t value) noexcept
+        {
+            return std::clamp(volumeOf(value) * 2, -0x8000, 0x7FFF); // SignExtend16(value << 1), as PCSX2
+        }
+
+        bool envFlag(const char *name, bool fallback) noexcept
+        {
+            const char *text = std::getenv(name);
+            return text && *text ? *text != '0' : fallback;
+        }
+
         uint32_t idOf(uint32_t entry) noexcept { return (entry >> 8u) & 0xFFu; }
         uint32_t coreOf(uint32_t entry) noexcept { return entry & 1u; }
         uint32_t voiceOf(uint32_t entry) noexcept { return (entry >> 1u) & 0x1Fu; }
@@ -92,6 +106,8 @@ namespace ps2x::iop::detail
 
     IopSpu2::IopSpu2(const IopMemory &memory) : m_memory(memory), m_ram(RamHalfwords)
     {
+        m_sweeps = envFlag("PS2X_SPU2_SWEEP", true);
+        m_wetAsDry = envFlag("PS2X_SPU2_WET_AS_DRY", false);
         m_output.reserve(2u * 4096u);
         reset();
     }
@@ -106,6 +122,7 @@ namespace ps2x::iop::detail
         m_framesProduced = 0;
         m_blocksFetched = 0;
         m_repeatedBlocks = 0;
+        m_traceLines = 0;
     }
 
     void IopSpu2::initCore(uint32_t core)
@@ -122,8 +139,24 @@ namespace ps2x::iop::detail
         const uint32_t voice = voiceOf(entry);
         switch (idOf(entry))
         {
-        case IdVolL: if (voice < VoicesPerCore) c.voices[voice].volL = value; break;
-        case IdVolR: if (voice < VoicesPerCore) c.voices[voice].volR = value; break;
+        case IdVolL:
+            if (voice < VoicesPerCore)
+            {
+                Voice &v = c.voices[voice];
+                v.volL = value;
+                if ((value & 0x8000u) == 0u || !m_sweeps)
+                    v.slideL.level = levelOfFixed(value); // a sweep starts from where the volume is
+            }
+            break;
+        case IdVolR:
+            if (voice < VoicesPerCore)
+            {
+                Voice &v = c.voices[voice];
+                v.volR = value;
+                if ((value & 0x8000u) == 0u || !m_sweeps)
+                    v.slideR.level = levelOfFixed(value);
+            }
+            break;
         case IdPitch: if (voice < VoicesPerCore) c.voices[voice].pitch = value; break;
         case IdAdsr1: if (voice < VoicesPerCore) c.voices[voice].adsr1 = value; break;
         case IdAdsr2: if (voice < VoicesPerCore) c.voices[voice].adsr2 = value; break;
@@ -153,8 +186,8 @@ namespace ps2x::iop::detail
         case IdAdsr1: return v.adsr1;
         case IdAdsr2: return v.adsr2;
         case IdEnvx: return static_cast<uint16_t>(v.envelope);
-        case IdVolXL: return static_cast<uint16_t>(volumeOf(v.volL) << 1);
-        case IdVolXR: return static_cast<uint16_t>(volumeOf(v.volR) << 1);
+        case IdVolXL: return static_cast<uint16_t>(v.slideL.level);
+        case IdVolXR: return static_cast<uint16_t>(v.slideR.level);
         case IdMmix: return c.mmix;
         case IdMvolL: return c.mvolL;
         case IdMvolR: return c.mvolR;
@@ -470,7 +503,12 @@ namespace ps2x::iop::detail
             if ((mask & (1u << index)) == 0u)
                 continue;
             Voice &v = c.voices[index];
+            const uint32_t coreIndex = static_cast<uint32_t>(&c - m_cores.data());
+            if (m_trace && v.active && !v.heard)
+                traceUnheard(coreIndex, index, v, "key-on again before it was heard");
             Voice fresh{};
+            fresh.slideL = v.slideL;
+            fresh.slideR = v.slideR;
             fresh.volL = v.volL;
             fresh.volR = v.volR;
             fresh.pitch = v.pitch;
@@ -484,6 +522,8 @@ namespace ps2x::iop::detail
             fresh.phase = Voice::Phase::Attack;
             v = fresh;
             c.endx &= ~(1u << index);
+            if (m_trace)
+                traceKeyOn(coreIndex, index, c, v);
         }
     }
 
@@ -586,7 +626,7 @@ namespace ps2x::iop::detail
         if (exponential && increase && v.envelope > 0x6000)
             cycles *= 4u;
         if (exponential && !increase)
-            step = step * v.envelope / 0x8000;
+            step = (step * v.envelope) >> 15; // MKSM: rounds down (PCSX2): an exponential release ends
 
         if (++v.envelopeCounter >= cycles)
         {
@@ -621,6 +661,75 @@ namespace ps2x::iop::detail
         default:
             break;
         }
+    }
+
+    // MKSM: one frame of a volume sweep (psx-spx, "SPU Volume Registers"): the register's bit 14 is exponential, bit 13
+    // decrease, bit 12 negative phase, bits 0-6 the rate (shift in bits 2-6, step in bits 0-1), as the ADSR's rates; the
+    // magnitude moves toward 0x7FFF (increase) or 0 (decrease) and the phase gives its sign.
+    void IopSpu2::stepSlide(Voice::Slide &slide, uint16_t reg) noexcept
+    {
+        const uint32_t rate = reg & 0x7Fu;
+        const bool exponential = (reg & 0x4000u) != 0u;
+        const bool decrease = (reg & 0x2000u) != 0u;
+        const bool negative = (reg & 0x1000u) != 0u;
+        const int32_t shiftValue = static_cast<int32_t>(rate >> 2u);
+        const int32_t stepValue = static_cast<int32_t>(rate & 3u);
+        int32_t step = decrease ? -8 + stepValue : 7 - stepValue;
+        uint32_t cycles = 1u << static_cast<uint32_t>(std::max(0, shiftValue - 11));
+        step <<= std::max(0, 11 - shiftValue);
+        int32_t magnitude = std::abs(slide.level);
+        if (exponential && !decrease && magnitude > 0x6000)
+            cycles *= 4u;
+        if (exponential && decrease)
+            step = (step * magnitude) >> 15; // MKSM: rounds down, as PCSX2: the level reaches 0
+        if (++slide.counter >= cycles)
+        {
+            slide.counter = 0u;
+            magnitude = std::clamp(magnitude + step, 0, 0x7FFF);
+        }
+        slide.level = negative ? -magnitude : magnitude;
+    }
+
+    int32_t IopSpu2::volumeNow(const Voice::Slide &slide, uint16_t) const noexcept
+    {
+        return slide.level >> 1; // the mix's scale: 0x4000 = 1.0
+    }
+
+    void IopSpu2::traceKeyOn(uint32_t coreIndex, uint32_t index, const Core &c, const Voice &v)
+    {
+        if (!m_trace || m_traceLines >= 3000u)
+            return;
+        ++m_traceLines;
+        const uint32_t bit = 1u << index;
+        bool empty = true;
+        for (uint32_t i = 0; i < 8u; ++i)
+            empty = empty && m_ram[(v.ssa + i) & (RamHalfwords - 1u)] == 0u;
+        char text[400];
+        std::snprintf(text, sizeof(text),
+                      "[mksm-spu2] KON c%u v%u ssa=0x%x%s vol=0x%04x/0x%04x%s pitch=0x%x adsr=0x%04x/0x%04x dry=%c%c wet=%c%c "
+                      "non=%u pmon=%u mmix=0x%04x mvol=0x%04x/0x%04x",
+                      coreIndex, index, v.ssa << 1u, empty ? " (the block there is all zero: bank not loaded?)" : "",
+                      v.volL, v.volR, ((v.volL | v.volR) & 0x8000u) != 0u ? " (sweep)" : "", v.pitch, v.adsr1, v.adsr2,
+                      (c.vmixL & bit) != 0u ? 'L' : '-', (c.vmixR & bit) != 0u ? 'R' : '-',
+                      (c.vmixEL & bit) != 0u ? 'L' : '-', (c.vmixER & bit) != 0u ? 'R' : '-', (c.non & bit) != 0u ? 1u : 0u,
+                      (c.pmon & bit) != 0u ? 1u : 0u, c.mmix, c.mvolL, c.mvolR);
+        m_trace(text);
+    }
+
+    void IopSpu2::traceUnheard(uint32_t coreIndex, uint32_t index, const Voice &v, const char *why)
+    {
+        if (!m_trace || m_traceLines >= 3000u)
+            return;
+        ++m_traceLines;
+        char text[300];
+        std::snprintf(text, sizeof(text),
+                      "[mksm-spu2] UNHEARD c%u v%u (%s) after %u frames: sample %s, routed dry %s, wet only %s, "
+                      "volume now 0x%04x/0x%04x, envelope 0x%x",
+                      coreIndex, index, why, v.lifeFrames, v.sawSample ? "non-zero" : "always zero",
+                      v.wasRoutedDry ? "yes" : "no", v.wasWetOnly ? "yes" : "no",
+                      static_cast<unsigned>(v.slideL.level & 0xFFFF), static_cast<unsigned>(v.slideR.level & 0xFFFF),
+                      static_cast<unsigned>(v.envelope));
+        m_trace(text);
     }
 
     int32_t IopSpu2::stepVoice(Core &c, uint32_t index)
@@ -664,13 +773,52 @@ namespace ps2x::iop::detail
             int32_t left = 0, right = 0;
             for (uint32_t index = 0; index < VoicesPerCore; ++index)
             {
+                Voice &v = c.voices[index];
+                if (m_sweeps)
+                {
+                    if ((v.volL & 0x8000u) != 0u)
+                        stepSlide(v.slideL, v.volL);
+                    if ((v.volR & 0x8000u) != 0u)
+                        stepSlide(v.slideR, v.volR);
+                }
+                const bool wasActive = v.active;
                 const int32_t sample = stepVoice(c, index);
+                if (m_trace && wasActive)
+                {
+                    ++v.lifeFrames;
+                    v.sawSample = v.sawSample || sample != 0;
+                    if (!v.active && !v.heard)
+                        traceUnheard(core, index, v, "ended");
+                }
                 if (sample == 0)
                     continue;
-                if ((c.vmixL & (1u << index)) != 0u)
-                    left += (sample * volumeOf(c.voices[index].volL)) >> 14;
-                if ((c.vmixR & (1u << index)) != 0u)
-                    right += (sample * volumeOf(c.voices[index].volR)) >> 14;
+                const uint32_t bit = 1u << index;
+                bool dryL = (c.vmixL & bit) != 0u, dryR = (c.vmixR & bit) != 0u;
+                const bool wetL = (c.vmixEL & bit) != 0u, wetR = (c.vmixER & bit) != 0u;
+                if (m_trace)
+                {
+                    v.wasRoutedDry = v.wasRoutedDry || dryL || dryR;
+                    v.wasWetOnly = v.wasWetOnly || (!dryL && !dryR && (wetL || wetR));
+                }
+                if (m_wetAsDry) // diagnostic: no reverb is made, so a voice sent to the effect bus only is silent
+                {
+                    dryL = dryL || wetL;
+                    dryR = dryR || wetR;
+                }
+                bool contributed = false;
+                if (dryL)
+                {
+                    const int32_t part = (sample * volumeNow(v.slideL, v.volL)) >> 14;
+                    left += part;
+                    contributed = contributed || part != 0;
+                }
+                if (dryR)
+                {
+                    const int32_t part = (sample * volumeNow(v.slideR, v.volR)) >> 14;
+                    right += part;
+                    contributed = contributed || part != 0;
+                }
+                v.heard = v.heard || contributed;
             }
             inputSample(core, left, right);
             coreOut[core][0] = left;

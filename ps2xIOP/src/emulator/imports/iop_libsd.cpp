@@ -68,6 +68,12 @@ namespace ps2x::iop::detail
             return ordinal < std::size(kNames) ? kNames[ordinal] : "?";
         }
 
+        bool voiceTraceEnabled()
+        {
+            const char *flag = std::getenv("MKSM_TRACE_SPU2_VOICES");
+            return flag && *flag && *flag != '0';
+        }
+
         bool traceEnabled()
         {
             const char *flag = std::getenv("MKSM_TRACE_LIBSD");
@@ -78,6 +84,9 @@ namespace ps2x::iop::detail
     IopLibsd::IopLibsd(IopHost &host, IopMemory &memory, IopSpu2 &spu2)
         : m_host(host), m_memory(memory), m_spu2(spu2), m_trace(traceEnabled())
     {
+        m_traceVoices = voiceTraceEnabled();
+        if (m_traceVoices)
+            m_spu2.setTrace([&host](const std::string &line) { host.log(LogLevel::Info, line); });
         reset();
     }
 
@@ -129,8 +138,36 @@ namespace ps2x::iop::detail
             noteFallback(ordinal);
         if (m_trace)
             trace(ordinal, arguments, cpu, handled, cycle);
+        if (m_traceVoices)
+            traceSpu2Writes(cycle);
         refreshDue();
         return handled;
+    }
+
+    // MKSM_TRACE_SPU2_VOICES: writes to the SPU2's registers made by IOP code (LIBSD.IRX's exports that have no native
+    // form, or a driver that does not use libsd). They never reach the native sound core: whatever they set is lost.
+    void IopLibsd::traceSpu2Writes(uint64_t cycle)
+    {
+        const uint64_t writes = m_memory.spu2RegisterWrites();
+        if (writes == m_spu2WritesReported || cycle < m_spu2WriteReportCycle)
+            return;
+        const bool first = m_spu2WritesReported == 0u;
+        m_spu2WritesReported = writes;
+        m_spu2WriteReportCycle = cycle + kTraceSummaryCycles;
+        std::string line = "[mksm-spu2] " + std::to_string(writes) +
+                           " writes to the SPU2 registers by IOP code (lost: the native sound core has no register file)";
+        if (first)
+        {
+            char entry[48];
+            for (const auto &[address, value] : m_memory.spu2RegisterWriteLog())
+            {
+                std::snprintf(entry, sizeof(entry), " 0x%08x=0x%x", address, value);
+                line += entry;
+                if (line.size() > 600u)
+                    break;
+            }
+        }
+        m_host.log(LogLevel::Info, line);
     }
 
     bool IopLibsd::dispatch(uint16_t ordinal, IopCpuState &cpu, uint64_t cycle)

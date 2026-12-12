@@ -90,6 +90,7 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool interruptPending() const noexcept;
         void refreshDue() noexcept;
         void noteFallback(uint16_t ordinal);
+        void traceSpu2Writes(uint64_t cycle);
         void trace(uint16_t ordinal, const uint32_t (&arguments)[5], const IopCpuState &cpu, bool handled, uint64_t cycle);
         void traceInterrupt(uint32_t channel, uint32_t function, uint32_t argument, uint64_t cycle);
 
@@ -122,6 +123,9 @@ namespace ps2x::iop::detail
 
         // MKSM_TRACE_LIBSD=1: the first calls and transfer interrupts, then per-ordinal counts every 5 s of IOP time
         bool m_trace = false;
+        bool m_traceVoices = false;            // MKSM_TRACE_SPU2_VOICES: the sound core's voice trace (core/iop_spu2.h)
+        uint64_t m_spu2WritesReported = 0u;    // register writes counted when last reported
+        uint64_t m_spu2WriteReportCycle = 0u;
         uint32_t m_traceLines = 0u;
         uint32_t m_traceInterruptLines = 0u;
         std::array<uint64_t, 64> m_traceCounts{};

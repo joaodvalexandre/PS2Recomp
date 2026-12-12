@@ -10,12 +10,17 @@
 //   (one-shot) is complete when its last block has been fetched, as on the hardware.
 // - One stereo frame per 768 IOP cycles (36.864 MHz / 48 kHz). The frames go into a plain buffer the owner takes;
 //   nothing in this class is shared between threads.
-// Not modelled yet: volume sweeps (the target is applied at once), reverb (its parameters are stored), noise, pitch
-// modulation, the gaussian interpolation and IRQA.
+// Voice volumes in sweep mode slide toward their target as psx-spx describes (MKSM, patches/0085; PS2X_SPU2_SWEEP=0
+// applies the target at once as before). Not modelled yet: reverb (its parameters are stored; PS2X_SPU2_WET_AS_DRY=1
+// plays a voice sent to the effect bus only through the dry mix, a diagnostic), noise, pitch modulation and IRQA.
+// MKSM_TRACE_SPU2_VOICES=1 (read by IopLibsd) logs each key-on and each voice that ends without having been heard.
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace ps2x::iop::detail
@@ -52,6 +57,14 @@ namespace ps2x::iop::detail
             enum class Phase : uint8_t { Off, Attack, Decay, Sustain, Release } phase = Phase::Off;
             int32_t envelope = 0;
             uint32_t envelopeCounter = 0;
+            // MKSM: the volume as it is now (-0x7FFF..0x7FFF, 0x7FFF = 1.0): the fixed value, or where a sweep has got to
+            struct Slide { int32_t level = 0; uint32_t counter = 0; };
+            Slide slideL, slideR;
+            // diagnostics (MKSM_TRACE_SPU2_VOICES)
+            uint32_t lifeFrames = 0;
+            bool sawSample = false; // the ADPCM and envelope gave a non-zero sample at some frame
+            bool heard = false;     // the sample reached the dry mix with a non-zero volume
+            bool wasRoutedDry = false, wasWetOnly = false;
         };
 
         explicit IopSpu2(const IopMemory &memory);
@@ -102,6 +115,12 @@ namespace ps2x::iop::detail
         void clearOutput() noexcept { m_output.clear(); }
         void trimOutput(size_t maxFrames); // drops the oldest frames beyond maxFrames
 
+        // ---- MKSM: switches (the defaults are the ones of the game; the environment sets them in the constructor)
+        void setSweepsEnabled(bool enabled) noexcept { m_sweeps = enabled; }
+        void setWetAsDry(bool enabled) noexcept { m_wetAsDry = enabled; }
+        // a trace line sink (null: no trace): a key-on and an unheard voice's end are logged through it
+        void setTrace(std::function<void(const std::string &)> sink) { m_trace = std::move(sink); }
+
         // ---- diagnostics
         [[nodiscard]] uint64_t framesProduced() const noexcept { return m_framesProduced; }
         [[nodiscard]] uint64_t blocksFetched() const noexcept { return m_blocksFetched; }
@@ -150,6 +169,10 @@ namespace ps2x::iop::detail
         void fetchInputBlock(Input &input);
         void inputSample(uint32_t core, int32_t &left, int32_t &right);
         void step();
+        void traceKeyOn(uint32_t coreIndex, uint32_t index, const Core &core, const Voice &v);
+        void traceUnheard(uint32_t coreIndex, uint32_t index, const Voice &v, const char *why);
+        static void stepSlide(Voice::Slide &slide, uint16_t reg) noexcept;
+        int32_t volumeNow(const Voice::Slide &slide, uint16_t reg) const noexcept;
 
         const IopMemory &m_memory;
         std::vector<uint16_t> m_ram;
@@ -160,5 +183,9 @@ namespace ps2x::iop::detail
         uint64_t m_framesProduced = 0;
         uint64_t m_blocksFetched = 0;
         uint64_t m_repeatedBlocks = 0;
+        bool m_sweeps = true;
+        bool m_wetAsDry = false;
+        std::function<void(const std::string &)> m_trace;
+        uint32_t m_traceLines = 0;
     };
 }

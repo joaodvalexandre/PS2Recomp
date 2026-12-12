@@ -226,6 +226,12 @@ namespace ps2x::iop::detail
 
     void IopMemory::writeHardware32(uint32_t address, uint32_t value)
     {
+        if (address >= Spu2Base && address < Spu2End) // MKSM: see spu2RegisterWrites()
+        {
+            ++m_spu2RegisterWrites;
+            if (m_spu2WriteLog.size() < 32u)
+                m_spu2WriteLog.emplace_back(address, value);
+        }
         switch (address)
         {
         case 0x1F801070u:

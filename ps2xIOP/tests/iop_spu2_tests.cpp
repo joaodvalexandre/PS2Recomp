@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace
@@ -381,6 +382,157 @@ namespace
         spu.setAddr(nax, 0xA000u);
         require(spu.getAddr(nax) == 0xA002u, "a NAX set by the driver reads back inside that block");
     }
+
+    // MKSM (patches/0085): a constant voice (every sample 0x3000, shift 0), routed dry to both sides, for the sweep and wet tests
+    void constantVoice(IopSpu2 &spu, uint32_t voice, uint32_t ssa)
+    {
+        writeBlock(spu, ssa, 0u, 0u, 0x03u, std::vector<uint8_t>(28u, 3u));
+        setupVoice(spu, 0u, voice, ssa, 0x1000u);
+        setMasters(spu, 0x3FFFu, 0x3FFFu);
+    }
+
+    void volumeSweeps()
+    {
+        // a decreasing sweep (bit 13) at shift 6, step 0: -8 << 5 = -256 a frame, from the fixed level it starts at
+        {
+            IopMemory memory;
+            IopSpu2 spu(memory);
+            spu.setSweepsEnabled(true); // not the environment's PS2X_SPU2_SWEEP
+            spu.setWetAsDry(false);
+            constantVoice(spu, 0u, 0xC000u);
+            spu.setSwitch(voiceEntry(kVmixL, 0u, 0u), 1u);
+            spu.setSwitch(voiceEntry(kVmixR, 0u, 0u), 1u);
+            spu.setSwitch(voiceEntry(kKon, 0u, 0u), 1u);
+            spu.advanceTo(40u * kFrame);
+            const int16_t full = lastFrame(spu, 0u);
+            require(full > 0, "the fixed volume should be heard");
+            spu.setParam(voiceEntry(kVolL, 0u, 0u), 0xA000u | (6u << 2u)); // sweep, decrease, shift 6
+            require(spu.getParam(voiceEntry(0x06u, 0u, 0u)) == 0x7FFEu, "VOLXL should keep the level a sweep starts from");
+            spu.advanceTo(40u * kFrame + 40u * kFrame);
+            const int16_t half = lastFrame(spu, 0u);
+            require(half > 0 && half < full, "a decreasing sweep should lower the volume step by step, not at once");
+            require(lastFrame(spu, 1u) == full || lastFrame(spu, 1u) > half, "the other side has no sweep");
+            spu.advanceTo(40u * kFrame + 200u * kFrame);
+            require(lastFrame(spu, 0u) == 0, "the sweep should reach silence");
+            require(spu.getParam(voiceEntry(0x06u, 0u, 0u)) == 0u, "VOLXL should read the level the sweep has reached");
+        }
+        // an increasing sweep from silence: step 7 << 11 a frame reaches the top in a few frames
+        {
+            IopMemory memory;
+            IopSpu2 spu(memory);
+            spu.setSweepsEnabled(true); // not the environment's PS2X_SPU2_SWEEP
+            spu.setWetAsDry(false);
+            constantVoice(spu, 0u, 0xC000u);
+            spu.setParam(voiceEntry(kVolL, 0u, 0u), 0u);
+            spu.setSwitch(voiceEntry(kVmixL, 0u, 0u), 1u);
+            spu.setSwitch(voiceEntry(kKon, 0u, 0u), 1u);
+            spu.advanceTo(30u * kFrame);
+            require(lastFrame(spu, 0u) == 0, "a zero volume is silent");
+            spu.setParam(voiceEntry(kVolL, 0u, 0u), 0x8000u); // sweep, increase, shift 0 step 0
+            spu.advanceTo(31u * kFrame);
+            const int16_t first = lastFrame(spu, 0u);
+            require(first > 0, "an increasing sweep should be heard from its first frame");
+            spu.advanceTo(40u * kFrame);
+            require(spu.getParam(voiceEntry(0x06u, 0u, 0u)) == 0x7FFFu, "the sweep should end at the maximum level");
+            require(lastFrame(spu, 0u) > first, "the volume should have grown");
+        }
+        // negative phase (bit 12): the swept magnitude is heard with the opposite sign
+        {
+            IopMemory memory;
+            IopSpu2 spu(memory);
+            spu.setSweepsEnabled(true); // not the environment's PS2X_SPU2_SWEEP
+            spu.setWetAsDry(false);
+            constantVoice(spu, 0u, 0xC000u);
+            spu.setParam(voiceEntry(kVolL, 0u, 0u), 0u);
+            spu.setSwitch(voiceEntry(kVmixL, 0u, 0u), 1u);
+            spu.setSwitch(voiceEntry(kKon, 0u, 0u), 1u);
+            spu.setParam(voiceEntry(kVolL, 0u, 0u), 0x9000u); // sweep, increase, negative phase
+            spu.advanceTo(30u * kFrame);
+            require(lastFrame(spu, 0u) < 0, "a negative-phase sweep should invert the voice");
+        }
+        // an exponential decrease (bit 14) rounds its step down, as PCSX2, so the level reaches 0 and does not stall
+        {
+            IopMemory memory;
+            IopSpu2 spu(memory);
+            spu.setSweepsEnabled(true);
+            spu.setWetAsDry(false);
+            constantVoice(spu, 0u, 0xC000u);
+            spu.setSwitch(voiceEntry(kVmixL, 0u, 0u), 1u);
+            spu.setSwitch(voiceEntry(kKon, 0u, 0u), 1u);
+            spu.advanceTo(10u * kFrame);
+            spu.setParam(voiceEntry(kVolL, 0u, 0u), 0xE000u | (6u << 2u)); // sweep, exponential, decrease, shift 6 (about 840 frames)
+            spu.advanceTo(10u * kFrame + 4000u * kFrame);
+            require(spu.getParam(voiceEntry(0x06u, 0u, 0u)) == 0u, "an exponential decrease should end at 0");
+            require(lastFrame(spu, 0u) == 0, "and be silent");
+        }
+        // the old behaviour is one switch away: the target applies at once (increase = full, decrease = silent)
+        {
+            IopMemory memory;
+            IopSpu2 spu(memory);
+            spu.setSweepsEnabled(true); // not the environment's PS2X_SPU2_SWEEP
+            spu.setWetAsDry(false);
+            spu.setSweepsEnabled(false);
+            constantVoice(spu, 0u, 0xC000u);
+            spu.setParam(voiceEntry(kVolL, 0u, 0u), 0xA000u | (6u << 2u));
+            spu.setSwitch(voiceEntry(kVmixL, 0u, 0u), 1u);
+            spu.setSwitch(voiceEntry(kKon, 0u, 0u), 1u);
+            spu.advanceTo(30u * kFrame);
+            require(lastFrame(spu, 0u) == 0, "with sweeps off a decreasing sweep is silent at once");
+        }
+    }
+
+    void wetOnlyVoice()
+    {
+        IopMemory memory;
+        IopSpu2 spu(memory);
+        spu.setSweepsEnabled(true); // not the environment's PS2X_SPU2_SWEEP
+        spu.setWetAsDry(false);
+        constantVoice(spu, 0u, 0xC000u);
+        spu.setSwitch(voiceEntry(0x19u, 0u, 0u), 1u); // VMIXEL
+        spu.setSwitch(voiceEntry(0x1Bu, 0u, 0u), 1u); // VMIXER
+        spu.setSwitch(voiceEntry(kKon, 0u, 0u), 1u);
+        spu.advanceTo(40u * kFrame);
+        require(lastFrame(spu, 0u) == 0 && lastFrame(spu, 1u) == 0,
+                "a voice sent to the effect bus only is silent: no reverb is made");
+        spu.setWetAsDry(true);
+        spu.advanceTo(41u * kFrame);
+        require(lastFrame(spu, 0u) > 0 && lastFrame(spu, 1u) > 0, "the diagnostic should play it through the dry mix");
+    }
+
+    void voiceTrace()
+    {
+        IopMemory memory;
+        IopSpu2 spu(memory);
+        std::vector<std::string> lines;
+        spu.setTrace([&lines](const std::string &line) { lines.push_back(line); });
+        // a voice that never reaches a mix bit, and ends: logged at the key-on and as unheard when it stops
+        writeBlock(spu, 0xC000u, 0u, 0u, 0x01u, std::vector<uint8_t>(28u, 3u)); // end, no repeat
+        setupVoice(spu, 0u, 3u, 0xC000u, 0x1000u);
+        setMasters(spu, 0x3FFFu, 0x3FFFu);
+        spu.setSwitch(0x19u << 8u, 1u << 3u); // wet only on the left
+        spu.setSwitch(voiceEntry(kKon, 0u, 0u), 1u << 3u);
+        spu.advanceTo(80u * kFrame);
+        require(!spu.voice(0u, 3u).active, "the voice should have ended");
+        bool keyOn = false, unheard = false;
+        for (const std::string &line : lines)
+        {
+            keyOn = keyOn || (line.find("KON c0 v3 ssa=0x") != std::string::npos && line.find("wet=L-") != std::string::npos);
+            unheard = unheard || (line.find("UNHEARD c0 v3") != std::string::npos &&
+                                  line.find("wet only yes") != std::string::npos && line.find("non-zero") != std::string::npos);
+        }
+        require(keyOn, "a key-on should be logged with the voice's registers and mix bits");
+        require(unheard, "a voice that ended with its sound never mixed should be logged as unheard, wet only");
+
+        // a heard voice is not reported
+        lines.clear();
+        writeBlock(spu, 0xD000u, 0u, 0u, 0x01u, std::vector<uint8_t>(28u, 3u));
+        setupVoice(spu, 0u, 4u, 0xD000u, 0x1000u);
+        spu.setSwitch(voiceEntry(kVmixL, 0u, 0u), 1u << 4u);
+        spu.setSwitch(voiceEntry(kKon, 0u, 0u), 1u << 4u);
+        spu.advanceTo(160u * kFrame);
+        for (const std::string &line : lines)
+            require(line.find("UNHEARD c0 v4") == std::string::npos, "a voice that reached the output is not unheard");
+    }
 }
 
 int main()
@@ -396,6 +548,9 @@ int main()
         {"the ADMA input copies a block one block ahead and keeps it", inputReadsAhead},
         {"a half completes when its last block is fetched", halfCompletesAtLastFetch},
         {"NAX reads back inside the block being played", naxInsidePlayedBlock},
+        {"voice volume sweeps slide toward their target", volumeSweeps},
+        {"a voice sent to the effect bus only is silent without reverb", wetOnlyVoice},
+        {"the voice trace logs key-ons and voices that ended unheard", voiceTrace},
     };
     return iop_test::run(tests);
 }
