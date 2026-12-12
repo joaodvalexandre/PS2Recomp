@@ -1,4 +1,5 @@
 // MKSM: the GS on its own thread (see gs_threaded_backend.h). Patch 0047.
+#include "ThreadNaming.h"
 #include "runtime/gs/gs_threaded_backend.h"
 
 #include <atomic>
@@ -52,7 +53,10 @@ namespace
         {
             if (!m_inner)
                 throw std::invalid_argument("threaded GS backend: no backend to wrap");
-            m_worker = std::thread([this] { workerLoop(); });
+            m_worker = std::thread([this] {
+                ThreadNaming::SetCurrentThreadName("GsThread"); // MKSM: named for the frame panel
+                workerLoop();
+            });
         }
 
         ~ThreadedGSBackend() override

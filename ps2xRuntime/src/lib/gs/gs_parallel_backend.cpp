@@ -619,7 +619,12 @@ namespace
             shadowCheck = std::getenv("PS2X_HD_SHADOW_CHECK") != nullptr;
             for (const auto &e : index.entries)
                 packTextures[e.first.texHash] = e.first.bits;
-            worker = std::thread([this] { decodeLoop(); });
+            worker = std::thread([this] {
+#ifdef _WIN32
+                SetThreadDescription(GetCurrentThread(), L"HdTextureLoader"); // MKSM: named for the frame panel
+#endif
+                decodeLoop();
+            });
             ParallelGS::textureReplacementHook.user = this;
             ParallelGS::textureReplacementHook.created = &TextureReplacer::onCreated;
             ParallelGS::textureReplacementHook.replacement = &TextureReplacer::onReplacement;

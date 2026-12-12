@@ -850,6 +850,7 @@ void PS2Runtime::startIopThread()
     }
     m_iopThread = std::thread([this]()
                               {
+                                  ThreadNaming::SetCurrentThreadName("IopThread"); // MKSM: named for the frame panel
                                   t_onIopThread = true;
                                   iopThreadLoop();
                               });
@@ -2865,6 +2866,7 @@ void PS2Runtime::run()
     std::atomic<bool> gameThreadFinished{false};
     ps2_frame_counter::reset(); // MKSM: the EE scheduler counts the displayed frames from here on
 
+    ThreadNaming::SetCurrentThreadName("WindowThread"); // MKSM: the window, the host side of the frame (frame panel)
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");

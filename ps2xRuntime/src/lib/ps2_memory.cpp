@@ -1,3 +1,4 @@
+#include "ThreadNaming.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/ps2_dma_address.h"
@@ -2054,7 +2055,10 @@ void PS2Memory::startVif1Worker()
     if (m_vif1Worker.joinable())
         return;
     m_vif1WorkerStop = false;
-    m_vif1Worker = std::thread([this] { vif1WorkerLoop(); });
+    m_vif1Worker = std::thread([this] {
+        ThreadNaming::SetCurrentThreadName("Vif1Thread"); // MKSM: named for the frame panel
+        vif1WorkerLoop();
+    });
     m_vif1WorkerId = m_vif1Worker.get_id();
 }
 
