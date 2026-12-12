@@ -2,9 +2,11 @@
 #include "ps2_runtime.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "runtime/cd_disc_map.h"
 
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -741,6 +743,67 @@ void register_ps2_runtime_io_tests()
             t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRead should succeed when cdImage is configured");
             t.Equals(std::memcmp(test.rdram.data() + bufAddr, "cd-image", 8), 0,
                      "sceCdRead should copy sector data from the configured image");
+        });
+
+        // MKSM: patch 0094: the disc map, so that the disc's own sectors are read without the image
+        tc.Run("a disc map serves the disc's own sectors from the extracted files, stored sectors and zeros", [](TestCase &t)
+        {
+            using PS2DiscMap::kSector;
+            TestContext test;
+            // a disc of 40 sectors: a descriptor at 16, A.BIN (3000 bytes) at 20, DIR/B.BIN (one sector) at 30
+            std::vector<uint8_t> disc(40 * kSector, 0);
+            std::memcpy(disc.data() + 16 * kSector, "\x01" "CD001", 6);
+            std::vector<uint8_t> a(3000), b(kSector);
+            for (size_t i = 0; i < a.size(); ++i)
+                a[i] = uint8_t(i * 7 + 1);
+            for (size_t i = 0; i < b.size(); ++i)
+                b[i] = uint8_t(255 - i % 200);
+            std::memcpy(disc.data() + 20 * kSector, a.data(), a.size());
+            std::memcpy(disc.data() + 30 * kSector, b.data(), b.size());
+            const std::vector<PS2DiscMap::FileOnDisc> files = {
+                {"DIR/B.BIN", 30, b.size()}, {"A.BIN", 20, a.size()}, {"SAME.BIN", 20, a.size()}, {"EMPTY", 25, 0}};
+            PS2DiscMap::Map map;
+            std::ostringstream blob;
+            t.IsTrue(PS2DiscMap::build(files, 40, [&](uint32_t lbn, uint8_t *out) {
+                std::memcpy(out, disc.data() + size_t(lbn) * kSector, kSector);
+                return true;
+            }, map, blob), "built");
+            t.Equals(blob.str().size(), size_t(kSector), "one stored sector: the descriptor");
+            t.Equals(map.ranges.size(), size_t(7), "Z S Z F Z F Z");
+            t.IsTrue(map.find(16) && map.find(16)->kind == PS2DiscMap::Range::Stored, "the descriptor stored");
+            t.IsTrue(map.find(21) && map.find(21)->path == "A.BIN" && map.find(22)->kind == PS2DiscMap::Range::Zero,
+                     "a file's sectors, the first of two files sharing them");
+            std::stringstream text;
+            map.write(text);
+            PS2DiscMap::Map read;
+            t.IsTrue(read.read(text) && read.ranges.size() == 7 && read.totalSectors == 40, "written and read back");
+            std::istringstream overlapping("disc-map 1 10\nZ 0 6\nZ 5 5\n");
+            t.IsTrue(!PS2DiscMap::Map().read(overlapping), "overlapping ranges refused");
+
+            // the extracted files in the cd root, the map beside them
+            std::filesystem::create_directories(test.paths.cdRoot / "DIR");
+            {
+                std::ofstream(test.paths.cdRoot / "A.BIN", std::ios::binary).write(reinterpret_cast<const char *>(a.data()), std::streamsize(a.size()));
+                std::ofstream(test.paths.cdRoot / "DIR" / "B.BIN", std::ios::binary).write(reinterpret_cast<const char *>(b.data()), std::streamsize(b.size()));
+                std::ofstream(PS2DiscMap::Map::sectorsFor(test.paths.cdRoot), std::ios::binary) << blob.str();
+                std::ofstream out(PS2DiscMap::Map::pathFor(test.paths.cdRoot), std::ios::binary);
+                map.write(out);
+            }
+            std::vector<uint8_t> got(16 * kSector, 0xEE);
+            t.IsTrue(map.readSectors(test.paths.cdRoot, 15, 16, got.data()), "read across every kind of range");
+            t.IsTrue(std::memcmp(got.data(), disc.data() + 15 * kSector, got.size()) == 0, "the sectors as on the disc");
+            t.IsTrue(!map.readSectors(test.paths.cdRoot, 39, 2, got.data()), "past the end: refused");
+
+            // through sceCdRead, no image configured
+            constexpr uint32_t bufAddr = GUEST_BUFFER_AREA_START + 0x1C80;
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, 16u);
+            setRegU32(test.ctx, 5, 6u);
+            setRegU32(test.ctx, 6, bufAddr);
+            ps2_stubs::sceCdRead(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(getRegS32(&test.ctx, 2), 1, "sceCdRead of real sectors succeeds with the disc map");
+            t.Equals(std::memcmp(test.rdram.data() + bufAddr, disc.data() + 16 * kSector, 6 * kSector), 0,
+                     "sceCdRead copies the disc's sectors from the map");
         });
     });
 }

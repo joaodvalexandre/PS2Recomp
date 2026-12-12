@@ -2,6 +2,7 @@
 #include <cctype>
 
 #include "runtime/ps2_dma_address.h"
+#include "runtime/cd_disc_map.h" // MKSM
 
 namespace
 {
@@ -207,6 +208,54 @@ namespace
         return true;
     }
 
+    // MKSM: the disc map (runtime/cd_disc_map.h): <cd root>/disc.map, or the file PS2X_CD_MAP names, written by an
+    // installer from the image; serves the reads of the disc's own sectors when no image is configured.
+    struct CdDiscMapState
+    {
+        bool loaded = false, valid = false;
+        PS2DiscMap::Map map;
+        std::filesystem::path file, root;
+        uint64_t reads = 0;
+    };
+    CdDiscMapState g_cdDiscMap;
+
+    const PS2DiscMap::Map *cdDiscMap()
+    {
+        const char *named = std::getenv("PS2X_CD_MAP");
+        const std::filesystem::path file = named && *named ? std::filesystem::path(named)
+                                                           : PS2DiscMap::Map::pathFor(getCdRootPath());
+        if (!g_cdDiscMap.loaded || g_cdDiscMap.file != file) // read again when the cd root changes
+        {
+            g_cdDiscMap = CdDiscMapState{};
+            g_cdDiscMap.loaded = true;
+            g_cdDiscMap.file = file;
+            g_cdDiscMap.root = file.parent_path();
+            std::ifstream in(file);
+            if (in)
+            {
+                g_cdDiscMap.valid = g_cdDiscMap.map.read(in);
+                std::cerr << "[cd] disc map " << file.string() << ": "
+                          << (g_cdDiscMap.valid ? std::to_string(g_cdDiscMap.map.totalSectors) + " sectors"
+                                                : std::string("not readable, left out"))
+                          << std::endl;
+            }
+        }
+        return g_cdDiscMap.valid ? &g_cdDiscMap.map : nullptr;
+    }
+
+    // MKSM: the first sector past the disc's own (the image's or the map's), rounded up: the pseudo LBNs given to the
+    // files found by name start there, so that a read of a real sector is never taken for a file's (a DVD's sectors
+    // reach past 0x100000).
+    uint32_t cdRealSectorsEnd()
+    {
+        uint64_t total = 0;
+        tryGetCdImageTotalSectors(total);
+        if (const PS2DiscMap::Map *map = cdDiscMap())
+            total = std::max<uint64_t>(total, map->totalSectors);
+        total = (total + 0xFFFFu) & ~uint64_t(0xFFFFu);
+        return uint32_t(std::min<uint64_t>(total, 0x7FFF0000u));
+    }
+
     uint32_t sectorsForBytes(uint64_t byteCount)
     {
         const uint64_t sectors = (byteCount + (kCdSectorSize - 1)) / kCdSectorSize;
@@ -388,6 +437,8 @@ namespace
             return false;
         }
 
+        g_nextPseudoLbn = std::max(g_nextPseudoLbn, cdRealSectorsEnd()); // MKSM
+
         CdFileEntry entry;
         entry.hostPath = path;
         entry.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(sizeBytes, 0xFFFFFFFFu));
@@ -450,7 +501,9 @@ namespace
         }
 
         const std::filesystem::path cdImage = getCdImagePath();
-        if (!cdImage.empty())
+        uint64_t imageSectors = 0;
+        // MKSM: an image that is gone (deleted after the install) leaves the reads to the disc map
+        if (!cdImage.empty() && (tryGetCdImageTotalSectors(imageSectors) || !cdDiscMap()))
         {
             uint64_t totalSectors = 0;
             if (tryGetCdImageTotalSectors(totalSectors))
@@ -468,9 +521,26 @@ namespace
             return readHostRange(cdImage, offset, dst, byteCount);
         }
 
+        // MKSM: the disc's own sectors from the disc map: the extracted files, the stored sectors, zeros
+        if (const PS2DiscMap::Map *map = cdDiscMap())
+        {
+            std::vector<uint8_t> buffer(size_t(std::max<uint32_t>(sectors, 1)) * kCdSectorSize);
+            if (map->readSectors(g_cdDiscMap.root, lbn, std::max<uint32_t>(sectors, 1), buffer.data()))
+            {
+                std::memcpy(dst, buffer.data(), std::min(byteCount, buffer.size()));
+                if (byteCount > buffer.size())
+                    std::memset(dst + buffer.size(), 0, byteCount - buffer.size());
+                if (++g_cdDiscMap.reads <= 8)
+                    std::cerr << "[cd] LBN 0x" << std::hex << lbn << std::dec << " sectors=" << sectors
+                              << " read from the disc map" << std::endl;
+                g_lastCdError = 0;
+                return true;
+            }
+        }
+
         std::cerr << "sceCdRead unresolved LBN 0x" << std::hex << lbn
                   << " sectors=" << std::dec << sectors
-                  << " (no mapped file and no configured CD image)" << std::endl;
+                  << " (no mapped file, no configured CD image and no disc map)" << std::endl;
         g_lastCdError = -1;
         return false;
     }
@@ -487,9 +557,13 @@ namespace
         }
 
         uint64_t totalSectors = 0;
-        if (tryGetCdImageTotalSectors(totalSectors))
+        if (tryGetCdImageTotalSectors(totalSectors) && static_cast<uint64_t>(lbn) < totalSectors)
         {
-            return static_cast<uint64_t>(lbn) < totalSectors;
+            return true;
+        }
+        if (const PS2DiscMap::Map *map = cdDiscMap()) // MKSM
+        {
+            return lbn < map->totalSectors;
         }
 
         return false;
