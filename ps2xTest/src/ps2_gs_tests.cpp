@@ -12,6 +12,7 @@
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "runtime/gs/gs_texture_hash.h"
+#include "runtime/gs/gs_texture_pack_index.h"
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 #include "ps2_host_aspect.h"
@@ -19,6 +20,9 @@
 #include "ps2_host_pacing.h"
 
 #include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -5030,6 +5034,220 @@ void register_ps2_gs_tests()
             read0.csa = 3;
             t.IsTrue(paletteFull(vram.data(), c32, read0, texa, tcl, entries), "a texture with a CSA above the load's");
             t.Equals(entries[0], loaded[48], "group 0 reads the loaded group 3");
+        });
+
+        tc.Run("a texture pack is indexed by the names PCSX2 gives its replacement files", [](TestCase &t)
+        {
+            std::string err;
+            using namespace GSTexturePack;
+            auto parse = [](const char *n, ReplacementName &r) { return parseReplacementName(n, r); };
+            ReplacementName n;
+
+            // palette texture, whole texture
+            t.IsTrue(parse("b0533312bc9afd02-aa96aed0cd5ca2ce-00001994.png", n), "palette name parses");
+            t.Equals(n.texHash, uint64_t(0xb0533312bc9afd02ull), "tex hash");
+            t.Equals(n.clutHash, uint64_t(0xaa96aed0cd5ca2ceull), "clut hash");
+            t.Equals(n.bits, uint32_t(0x1994), "bits");
+            t.Equals(n.psm(), uint32_t(0x14), "psm");
+            t.Equals(n.tw(), uint32_t(6), "tw");
+            t.Equals(n.th(), uint32_t(6), "th");
+            t.IsTrue(n.hasPalette && !n.hasRegion && !n.dds, "palette, no region, png");
+
+            // direct colour: no clut field, the clut hash is 0
+            t.IsTrue(parse("1f-00000d80.dds", n), "direct-colour name parses");
+            t.IsTrue(!n.hasPalette && n.clutHash == 0 && n.dds && n.texHash == 0x1f, "direct colour fields");
+
+            // regions: W x H with and without palette
+            t.IsTrue(parse("b0533312bc9afd02-aa96aed0cd5ca2ce-r641x201-00001994.png", n), "region with palette");
+            t.IsTrue(n.hasRegion && !n.oldRegionEncoding && n.regionWidth == 641 && n.regionHeight == 201 && n.hasPalette,
+                     "region fields");
+            t.IsTrue(parse("abc-r16x8-00000000.png", n), "region without palette");
+            t.IsTrue(n.hasRegion && n.regionWidth == 16 && n.regionHeight == 8 && !n.hasPalette, "region no palette fields");
+
+            // the old encoding is kept raw
+            t.IsTrue(parse("abc-def-r0000000800000010-00000001.png", n), "old region with palette");
+            t.IsTrue(n.oldRegionEncoding && n.hasRegion && n.hasPalette && n.oldRegionRaw == 0x0000000800000010ull, "old raw");
+            t.IsTrue(parse("abc-r10-00000001.png", n), "old region without palette");
+            t.IsTrue(n.oldRegionEncoding && !n.hasPalette && n.oldRegionRaw == 0x10, "old raw, no palette");
+            // its size, as PCSX2's SourceRegion: min x, max x, min y, max y in 16-bit fields from the low end
+            t.IsTrue(parse("abc-def-r0020000000400000-00000013.png", n), "old region 64x32");
+            t.IsTrue(n.regionWidth == 64 && n.regionHeight == 32, "old region size from the max/min fields");
+            // bit 14 (the old TCC) is dropped, as PCSX2's RemoveUnusedBits
+            t.IsTrue(parse("abc-def-00005994.png", n) && n.bits == 0x1994u, "bit 14 cleared");
+
+            // upper-case extension and hex digits are accepted
+            t.IsTrue(parse("ABC-DEF-0000ABCD.PNG", n) && n.texHash == 0xabc && n.bits == 0xabcd, "upper case");
+            t.IsTrue(parse("dir/sub\\ABC-0001.DdS", n) && n.dds, "path and mixed-case extension");
+
+            // names that do not parse
+            const char *bad[] = {"abc-00000001-mip1.png", "abc-00000001.jpg", "abc.png", "-00000001.png", "abc--00000001.png",
+                                 "abc-zz-00000001.png", "abc-def-r5-r6-00000001.png", "abc-r16x-00000001.png",
+                                 "abc-def-rzz-00000001.png", "abc-000000001.png", "00000000000000001-1.png",
+                                 "abc-def-ghi-jkl-00000001.png", "abc-def-r1x1-00000001-mip1.png", "readme", ".png"};
+            for (const char *b : bad)
+                t.IsTrue(!parse(b, n), std::string("does not parse: ") + b);
+
+            // the index: names, duplicates, ignored files, the unparsed ones counted
+            PackIndex idx;
+            Entry e;
+            e.size = 100;
+            t.IsTrue(idx.addFile("a/1-2-00000013.png", e), "add");
+            t.IsTrue(!idx.addFile("b/1-2-00000013.png", e), "duplicate is not added");
+            t.IsTrue(idx.addFile("1-r4x4-00000013.png", e), "region entry");
+            t.IsTrue(idx.addFile("1-00000013.dds", e), "no palette entry");
+            t.IsTrue(!idx.addFile("1-2-00000013-mip1.png", e), "unparsed");
+            t.IsTrue(!idx.addFile("notes.txt", e), "ignored");
+            t.Equals(idx.entries.size(), size_t(3), "entries");
+            t.Equals(idx.filesSeen, size_t(6), "files seen");
+            t.Equals(idx.duplicates, size_t(1), "duplicates");
+            t.Equals(idx.unparsed, size_t(1), "unparsed");
+            t.Equals(idx.ignored, size_t(1), "ignored");
+            t.Equals(idx.unparsedNames.size(), size_t(1), "unparsed names");
+            t.Equals(idx.unparsedNames[0], std::string("1-2-00000013-mip1.png"), "unparsed name");
+            const Entry *f = idx.find(Key{1, 2, 0x13, 0, 0});
+            t.IsTrue(f && f->path == "a/1-2-00000013.png" && f->hasPalette, "the first file is kept");
+            t.IsTrue(idx.find(Key{1, 0, 0x13, 4, 4}) != nullptr, "region key");
+            t.IsTrue(idx.find(Key{1, 0, 0x13, 0, 0}) != nullptr && idx.find(Key{1, 0, 0x13, 0, 0})->dds, "dds key");
+            t.IsTrue(idx.find(Key{9, 0, 0x13, 0, 0}) == nullptr, "missing key");
+
+            // a folder
+            namespace fs = std::filesystem;
+            const fs::path dir = fs::temp_directory_path() / "mksm_pack_index_test";
+            fs::remove_all(dir);
+            fs::create_directories(dir / "deep" / "er");
+            auto touch = [&](const fs::path &p, size_t n)
+            {
+                std::ofstream o(p, std::ios::binary);
+                o << std::string(n, 'x');
+            };
+            touch(dir / "5-6-00000014.png", 10);
+            touch(dir / "deep" / "er" / "7-00000000.PNG", 20);
+            touch(dir / "deep" / "bad-name.png", 1);
+            touch(dir / "deep" / "x.txt", 1);
+            PackIndex fi;
+            t.IsTrue(scanPack(dir, fi, err), "folder scan");
+            t.Equals(fi.entries.size(), size_t(2), "folder entries");
+            t.Equals(fi.unparsed, size_t(1), "folder unparsed");
+            t.Equals(fi.ignored, size_t(1), "folder ignored");
+            const Entry *d = fi.find(Key{7, 0, 0, 0, 0});
+            t.IsTrue(d && d->size == 20 && !d->inZip && d->path == "deep/er/7-00000000.PNG", "folder entry");
+            fs::remove_all(dir);
+            t.IsTrue(!scanPack(dir / "missing", fi, err), "missing path fails");
+
+            // a zip written as Python's zipfile lays it out: local headers, central directory, end record (stored and
+            // deflated entries, a directory entry, a comment); only names and sizes are read
+            struct ZE { std::string name; uint16_t method; uint32_t csize, usize; };
+            auto le16 = [](std::vector<uint8_t> &v, uint32_t x) { v.push_back(uint8_t(x)); v.push_back(uint8_t(x >> 8)); };
+            auto le32 = [&](std::vector<uint8_t> &v, uint32_t x) { le16(v, x & 0xffff); le16(v, x >> 16); };
+            auto le64 = [&](std::vector<uint8_t> &v, uint64_t x) { le32(v, uint32_t(x)); le32(v, uint32_t(x >> 32)); };
+            auto makeZip = [&](const std::vector<ZE> &list, bool zip64, const std::string &comment)
+            {
+                std::vector<uint8_t> z;
+                std::vector<uint32_t> offs;
+                for (const ZE &x : list)
+                {
+                    offs.push_back(uint32_t(z.size()));
+                    le32(z, 0x04034b50);
+                    le16(z, 20); le16(z, 0); le16(z, x.method); le16(z, 0); le16(z, 0x21);
+                    le32(z, 0); le32(z, x.csize); le32(z, x.usize);
+                    le16(z, uint32_t(x.name.size())); le16(z, 0);
+                    z.insert(z.end(), x.name.begin(), x.name.end());
+                    z.insert(z.end(), x.csize, 0xAB);
+                }
+                const uint32_t cdStart = uint32_t(z.size());
+                for (size_t i = 0; i < list.size(); ++i)
+                {
+                    const ZE &x = list[i];
+                    le32(z, 0x02014b50);
+                    le16(z, 20); le16(z, 20); le16(z, 0); le16(z, x.method); le16(z, 0); le16(z, 0x21);
+                    le32(z, 0);
+                    le32(z, zip64 ? 0xffffffffu : x.csize);
+                    le32(z, zip64 ? 0xffffffffu : x.usize);
+                    le16(z, uint32_t(x.name.size()));
+                    le16(z, zip64 ? 28 : 0); // extra: id 1, 24 bytes of sizes and offset
+                    le16(z, 0); le16(z, 0); le16(z, 0); le32(z, 0);
+                    le32(z, zip64 ? 0xffffffffu : offs[i]);
+                    z.insert(z.end(), x.name.begin(), x.name.end());
+                    if (zip64)
+                    {
+                        le16(z, 1); le16(z, 24);
+                        le64(z, x.usize); le64(z, x.csize); le64(z, offs[i]);
+                    }
+                }
+                const uint32_t cdSize = uint32_t(z.size()) - cdStart;
+                if (zip64)
+                {
+                    const uint32_t z64 = uint32_t(z.size());
+                    le32(z, 0x06064b50); le64(z, 44); le16(z, 45); le16(z, 45); le32(z, 0); le32(z, 0);
+                    le64(z, list.size()); le64(z, list.size()); le64(z, cdSize); le64(z, cdStart);
+                    le32(z, 0x07064b50); le32(z, 0); le64(z, z64); le32(z, 1);
+                }
+                le32(z, 0x06054b50);
+                le16(z, 0); le16(z, 0);
+                le16(z, zip64 ? 0xffff : uint32_t(list.size())); le16(z, zip64 ? 0xffff : uint32_t(list.size()));
+                le32(z, zip64 ? 0xffffffffu : cdSize); le32(z, zip64 ? 0xffffffffu : cdStart);
+                le16(z, uint32_t(comment.size()));
+                z.insert(z.end(), comment.begin(), comment.end());
+                return z;
+            };
+            const std::vector<ZE> names = {{"pack/", 0, 0, 0},
+                                           {"pack/1-2-00000013.png", 0, 5, 5},
+                                           {"pack/sub/3-r8x8-00000014.PNG", 8, 7, 90},
+                                           {"pack/sub/readme.txt", 8, 3, 9},
+                                           {"pack/sub/4-00000000.dds", 0, 4, 4},
+                                           {"pack/sub/5-6-00000014-mip1.png", 0, 2, 2}};
+            for (int variant = 0; variant < 4; ++variant)
+            {
+                const std::vector<uint8_t> z = makeZip(names, (variant & 1) != 0, (variant & 2) ? std::string(300, 'c') : std::string());
+                const ZipReader rd = [&z](uint64_t o, void *b, size_t n2)
+                {
+                    if (o > z.size() || n2 > z.size() - o)
+                        return false;
+                    std::memcpy(b, z.data() + o, n2);
+                    return true;
+                };
+                std::vector<ZipEntryInfo> list;
+                t.IsTrue(readZipDirectory(rd, z.size(), list, err), "zip directory reads");
+                t.Equals(list.size(), size_t(5), "zip entries, the directory left out");
+                t.IsTrue(list[1].name == "pack/sub/3-r8x8-00000014.PNG" && list[1].method == 8 && list[1].size == 90 &&
+                             list[1].compressedSize == 7 && list[1].localHeaderOffset > 0,
+                         "zip entry fields");
+                PackIndex zi;
+                for (const ZipEntryInfo &x : list)
+                {
+                    Entry info;
+                    info.inZip = true;
+                    info.size = x.size;
+                    info.method = x.method;
+                    info.localHeaderOffset = x.localHeaderOffset;
+                    zi.addFile(x.name, info);
+                }
+                t.Equals(zi.entries.size(), size_t(3), "zip index entries");
+                t.Equals(zi.unparsed, size_t(1), "zip unparsed");
+                t.Equals(zi.ignored, size_t(1), "zip ignored");
+                const Entry *r = zi.find(Key{3, 0, 0x14, 8, 8});
+                t.IsTrue(r && r->inZip && r->method == 8 && r->size == 90, "zip region entry");
+            }
+            // damaged zips fail without crashing
+            {
+                std::vector<uint8_t> z = makeZip(names, false, "");
+                std::vector<ZipEntryInfo> list;
+                const ZipReader rd = [&z](uint64_t o, void *b, size_t n2)
+                {
+                    if (o > z.size() || n2 > z.size() - o)
+                        return false;
+                    std::memcpy(b, z.data() + o, n2);
+                    return true;
+                };
+                t.IsTrue(!readZipDirectory(rd, 10, list, err), "too small");
+                std::vector<uint8_t> junk(500, 0x41);
+                z = junk;
+                t.IsTrue(!readZipDirectory(rd, z.size(), list, err), "no end record");
+                z = makeZip(names, false, "");
+                z[z.size() - 22 + 16] = 0xff; // central directory offset out of range
+                z[z.size() - 22 + 17] = 0xff;
+                t.IsTrue(!readZipDirectory(rd, z.size(), list, err), "directory out of range");
+            }
         });
 
         tc.Run("a 2x field keeps its own rows and the fields are woven as at 1x", [](TestCase &t)
