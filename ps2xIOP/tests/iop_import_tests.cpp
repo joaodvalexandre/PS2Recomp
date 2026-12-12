@@ -98,6 +98,39 @@ namespace
         return false;
     }
 
+    // MKSM: a block freed on the IOP heap is used again (MKSM loads every sound bank through a 32 KB transfer buffer
+    // it allocates and frees; with a bump allocator the heap ran out after a few room changes)
+    bool testHeapReusesFreedBlocks()
+    {
+        IopMemory memory;
+        const uint32_t total = memory.maxFreeMemory();
+        if (!expect(total == IopMemory::HeapLimit - IopMemory::HeapBase, "a new heap should be free as a whole"))
+            return false;
+        const uint32_t resident = memory.allocate(0x1000u, 64u);
+        uint32_t first = 0u;
+        for (uint32_t i = 0; i < 4u * (total / 0x8000u); ++i)
+        {
+            const uint32_t buffer = memory.allocate(0x8000u, 64u);
+            if (!expect(buffer != 0u, "an allocated and freed buffer could not be allocated again"))
+                return false;
+            if (i == 0u)
+                first = buffer;
+            if (!expect(buffer == first, "a freed buffer should be used again at the same address") ||
+                !expect(memory.freeAllocation(buffer), "the buffer could not be freed"))
+                return false;
+        }
+        // a hole below a live block is used first, and the largest free block is reported
+        const uint32_t a = memory.allocate(0x2000u, 64u);
+        const uint32_t b = memory.allocate(0x2000u, 64u);
+        if (!expect(a != 0u && b == a + 0x2000u, "consecutive blocks should be adjacent") ||
+            !expect(memory.freeAllocation(a), "the first block could not be freed") ||
+            !expect(memory.allocate(0x1000u, 64u) == a, "the hole below a live block should be used first") ||
+            !expect(memory.maxFreeMemory() == IopMemory::HeapLimit - (b + 0x2000u),
+                    "the largest free block should be the space above the last block"))
+            return false;
+        return expect(resident == IopMemory::HeapBase, "the first block should start at the heap's base");
+    }
+
     bool testLoadcoreRebootLibraryMode()
     {
         IopMemory memory;
@@ -354,7 +387,7 @@ namespace
 
 int main()
 {
-    if (!testMemoryAccessPaths() || !testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
+    if (!testMemoryAccessPaths() || !testHeapReusesFreedBlocks() || !testLoadcoreRebootLibraryMode() || !testCdvdSpecialControl() || !testCdvdSearchFile() ||
         !testTimrmanPeriodicCallback())
         return 1;
     std::cout << "ps2xIOP import tests passed\n";

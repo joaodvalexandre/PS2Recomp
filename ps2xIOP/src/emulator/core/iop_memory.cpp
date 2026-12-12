@@ -300,7 +300,10 @@ namespace ps2x::iop::detail
             return address;
         }
 
-        uint32_t candidate = alignUp(m_heapCursor, alignment);
+        // MKSM: first fit from the heap's base, as the IOP's sysmem does, so that freed blocks are used again. The cursor
+        // (the highest end so far) made a bump allocator: a game that allocates and frees a transfer buffer for every
+        // sound bank it loads ran out of heap after a few room changes, and the banks of the later rooms never loaded.
+        uint32_t candidate = alignUp(HeapBase, alignment);
         for (;;)
         {
             bool overlap = false;
@@ -340,7 +343,25 @@ namespace ps2x::iop::detail
 
     uint32_t IopMemory::maxFreeMemory() const
     {
-        return m_heapCursor < HeapLimit ? HeapLimit - m_heapCursor : 0u;
+        // MKSM: the largest free block of the heap (QueryMaxFreeMemSize), now that freed blocks are used again
+        std::vector<Allocation> blocks;
+        blocks.reserve(m_allocations.size());
+        for (const auto &block : m_allocations)
+            if (block.address < HeapLimit && block.address + block.size > HeapBase)
+                blocks.push_back(block);
+        std::sort(blocks.begin(), blocks.end(),
+                  [](const Allocation &a, const Allocation &b) { return a.address < b.address; });
+        uint32_t largest = 0u;
+        uint32_t cursor = HeapBase;
+        for (const auto &block : blocks)
+        {
+            if (block.address > cursor)
+                largest = std::max(largest, block.address - cursor);
+            cursor = std::max(cursor, block.address + block.size);
+        }
+        if (cursor < HeapLimit)
+            largest = std::max(largest, HeapLimit - cursor);
+        return largest;
     }
 
     std::optional<IopMemory::Allocation> IopMemory::allocationContaining(uint32_t address) const
