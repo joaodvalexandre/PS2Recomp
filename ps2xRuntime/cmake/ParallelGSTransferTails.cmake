@@ -14,6 +14,8 @@ patch_gs_transfer("get_bits_per_pixel(transfer_state.copy.bitbltbuf.desc.SPSM)) 
 patch_gs_transfer("transfer_state.fifo_readback.reserve(required_bytes);" "transfer_state.fifo_readback.reserve((required_bytes + 15) & ~15u);\n\t\tif (required_bytes) memset(transfer_state.fifo_readback.data(), 0, (required_bytes + 15) & ~15u);")
 patch_gs_transfer("transfer_state.fifo_readback_128b_size = required_bytes / 16;" "transfer_state.fifo_readback_128b_size = (required_bytes + 15) / 16;")
 
+include("${CMAKE_CURRENT_LIST_DIR}/ParallelGSTextureHook.cmake") # MKSM: texture replacement hook (patch 0087)
+
 set(patched_interface "${parallel_gs_BINARY_DIR}/gs_interface_transfer_tails.cpp")
 file(CONFIGURE OUTPUT "${patched_interface}" CONTENT "${gs_interface_source}" @ONLY)
 

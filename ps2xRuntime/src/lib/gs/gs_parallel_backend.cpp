@@ -2,6 +2,10 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/gs_texture_hash.h"
+#include "runtime/gs/gs_texture_pack_index.h"
+#include "runtime/gs/gs_texture_replacement_hook.h"
+#include "runtime/gs/gs_texture_replacer.h"
+#include "runtime/gs/gs_texture_replacements.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_log.h"
 #include "context.hpp"
@@ -20,6 +24,10 @@
 #include <chrono>
 #include <filesystem>
 #include <map>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -99,6 +107,26 @@ namespace
     void installCrashTrace() {}
 }
 #endif
+
+// MKSM: gs_png_decode.cpp (texture replacements)
+// MKSM: texture replacements on or off (gs_texture_replacements.h)
+namespace
+{
+    std::atomic<bool> g_textureReplacementsOn{true};
+    std::atomic<bool> g_textureReplacementsAvailable{false};
+}
+
+void ps2xSetTextureReplacements(bool on)
+{
+    g_textureReplacementsOn.store(on, std::memory_order_relaxed);
+}
+
+bool ps2xTextureReplacementsAvailable()
+{
+    return g_textureReplacementsAvailable.load(std::memory_order_relaxed);
+}
+
+bool ps2xDecodePngRgba8(const std::string &path, std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height);
 
 namespace
 {
@@ -441,6 +469,429 @@ namespace
         }
     };
 
+    // MKSM: texture replacements (PS2X_HD_TEXTURES=<folder of a PCSX2 replacement pack>). paraLLEl-GS reports each
+    // cached texture image it makes (gs_texture_replacement_hook.h); the replaceable ones are named as PCSX2 names them
+    // from GS memory, read back before the next upload can change it (ProcessGIF), and a pack picture with that name is
+    // decoded on a worker thread, made a GPU image on the GS thread, and bound instead of the cached image from then on.
+    // The original is shown until the picture is ready. Tagged [mksm-hd].
+    struct TextureReplacer
+    {
+        struct Hd
+        {
+            enum State : uint8_t { Loading, Ready, Failed } state = Loading;
+            Vulkan::ImageHandle image;
+            uint32_t width = 0, height = 0;
+            std::string name;      // diagnostic (PS2X_HD_TRACE)
+            uint64_t binds = 0, cookies = 0;
+        };
+        struct Job
+        {
+            Hd *hd;
+            std::string path;
+        };
+        struct Decoded
+        {
+            Hd *hd;
+            std::vector<uint8_t> pixels;
+            uint32_t width = 0, height = 0;
+            bool ok = false;
+        };
+
+        bool enabled = false;
+        std::filesystem::path root;
+        GSTexturePack::PackIndex index;
+        std::map<GSTexturePack::Key, Hd> images;         // node addresses are stable: the cookie map points at them
+        std::unordered_map<uint64_t, Hd *> cookies;      // cached image -> its replacement
+        struct Pending
+        {
+            GSTextureReplace::Created created;
+            uint64_t key = 0;
+            bool keyed = false;
+        };
+        std::vector<Pending> pending;                    // made since the last read of GS memory, not in `results`
+        // The block tags of GS memory and what the textures they name were found to be: after the first time a
+        // texture is seen, its replacement is found without reading GS memory (the game uploads its textures again
+        // every frame, and paraLLEl-GS makes a new image each time).
+        GSTextureReplace::BlockTags blockTags;
+        std::unordered_map<uint64_t, Hd *> results;      // texture key -> replacement, nullptr for none
+        struct TagWrite
+        {
+            size_t offset; // where it takes effect in the GIF data being sent
+            uint64_t bitblt, trxpos, trxreg, hash;
+            bool known;
+        };
+        std::vector<TagWrite> tagWrites;
+        std::vector<uint8_t> uploadData;
+        size_t uploadExpected = 0;
+        bool uploading = false;
+        uint64_t upBitblt = 0, upTrxpos = 0, upTrxreg = 0;
+        uint64_t hits = 0, misses = 0;
+        bool wasOn = true;
+        // MKSM: diagnostic (PS2X_HD_TRACE): textures not in the pack whose texture hash is (another palette), by format
+        bool trace = false;
+        std::unordered_map<uint64_t, uint32_t> packTextures; // texture hash -> bits
+        uint64_t textureOnly = 0, neither = 0, traced = 0;
+        std::map<uint32_t, uint64_t> missesBySize; // bits (psm, TW, TH) -> count
+        std::unordered_set<uint64_t> skipSeen;
+        std::mutex queueMutex;
+        std::condition_variable queueReady;
+        std::deque<Job> jobs;
+        std::vector<Decoded> decoded;
+        bool stopping = false;
+        std::thread worker;
+        uint64_t skips[size_t(GSTextureReplace::Skip::Count)] = {};
+        uint64_t named = 0, unnamed = 0, matched = 0, loaded = 0, failed = 0, bound = 0, vramReads = 0;
+        static constexpr size_t kNow = SIZE_MAX; // a tag write outside GIF data
+        uint64_t loadedBytes = 0;
+        std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+
+        void open()
+        {
+            const char *folder = std::getenv("PS2X_HD_TEXTURES");
+            if (!folder || !*folder)
+                return;
+            root = std::filesystem::path(folder);
+            if (!GSTexturePack::scanFolder(root, index) || index.entries.empty())
+            {
+                std::printf("[mksm-hd] no replacement pictures in %s\n", folder);
+                return;
+            }
+            enabled = true;
+            trace = std::getenv("PS2X_HD_TRACE") != nullptr;
+            for (const auto &e : index.entries)
+                packTextures[e.first.texHash] = e.first.bits;
+            worker = std::thread([this] { decodeLoop(); });
+            ParallelGS::textureReplacementHook.user = this;
+            ParallelGS::textureReplacementHook.created = &TextureReplacer::onCreated;
+            ParallelGS::textureReplacementHook.replacement = &TextureReplacer::onReplacement;
+            g_textureReplacementsAvailable.store(true, std::memory_order_relaxed);
+            std::printf("[mksm-hd] replacements: %zu pictures in %s (%zu files, %zu not named as PCSX2 names)\n",
+                        index.entries.size(), folder, index.filesSeen, index.unparsed);
+        }
+
+        void close()
+        {
+            if (!enabled)
+                return;
+            ParallelGS::textureReplacementHook = {};
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                stopping = true;
+            }
+            queueReady.notify_all();
+            if (worker.joinable())
+                worker.join();
+            enabled = false;
+        }
+
+        void decodeLoop()
+        {
+            for (;;)
+            {
+                Job job;
+                {
+                    std::unique_lock<std::mutex> lock(queueMutex);
+                    queueReady.wait(lock, [this] { return stopping || !jobs.empty(); });
+                    if (stopping)
+                        return;
+                    job = std::move(jobs.front());
+                    jobs.pop_front();
+                }
+                Decoded d;
+                d.hd = job.hd;
+                d.ok = ps2xDecodePngRgba8(job.path, d.pixels, d.width, d.height);
+                std::lock_guard<std::mutex> lock(queueMutex);
+                decoded.push_back(std::move(d));
+            }
+        }
+
+        static void onCreated(void *user, uint64_t cookie, const uint64_t *regs, const uint32_t *rect, uint32_t samples,
+                              bool longTerm)
+        {
+            auto &self = *static_cast<TextureReplacer *>(user);
+            self.cookies.erase(cookie); // a pooled image made again for another texture
+            if (!self.wasOn)
+                return;
+            GSTextureReplace::Created c;
+            c.cookie = cookie;
+            std::copy(regs, regs + 7, c.regs);
+            std::copy(rect, rect + 5, c.rect);
+            c.samples = samples;
+            c.longTerm = longTerm;
+            const GSTextureReplace::Skip skip = GSTextureReplace::eligibility(c);
+            ++self.skips[size_t(skip)];
+            if (skip != GSTextureReplace::Skip::None)
+            {
+                if (self.trace)
+                {
+                    const uint64_t what = (uint64_t(skip) << 56) | (c.regs[0] & 0x3fffffffffull);
+                    if (self.skipSeen.insert(what).second && self.skipSeen.size() <= 60)
+                        std::printf("[mksm-hd] skip %s: tex0 %llx rect %u,%u %ux%u levels %u clamp %llx\n",
+                                    GSTextureReplace::skipName(skip), (unsigned long long)c.regs[0], c.rect[0],
+                                    c.rect[1], c.rect[2], c.rect[3], c.rect[4], (unsigned long long)c.regs[3]);
+                }
+                return;
+            }
+            Pending p;
+            p.created = c;
+            p.keyed = self.blockTags.key(c, p.key);
+            if (p.keyed)
+            {
+                const auto it = self.results.find(p.key);
+                if (it != self.results.end())
+                {
+                    ++self.hits;
+                    if (it->second && it->second->state != Hd::Failed)
+                        { self.cookies[cookie] = it->second; ++it->second->cookies; }
+                    return;
+                }
+            }
+            ++self.misses;
+            self.pending.push_back(p);
+        }
+
+        // Whether replacements are on for the GIF data being sent (GS thread). Switched on again, what was followed
+        // before is forgotten: the uploads made while off were not seen.
+        bool active()
+        {
+            if (!enabled)
+                return false;
+            const bool on = g_textureReplacementsOn.load(std::memory_order_relaxed);
+            if (on && !wasOn)
+            {
+                blockTags.forget();
+                results.clear();
+                pending.clear();
+                cookies.clear();
+                tagWrites.clear();
+                uploadData.clear();
+                uploading = false;
+            }
+            wasOn = on;
+            return on;
+        }
+
+        // A transfer begins (TRXDIR): an upload is followed to its end; a local copy gives its blocks new tags.
+        void transferStarted(uint64_t bitblt, uint64_t trxpos, uint64_t trxreg, uint32_t direction, size_t bytes,
+                             size_t offset)
+        {
+            if (uploading && !uploadData.empty()) // the last upload was left unfinished
+                tagWrites.push_back({offset, upBitblt, upTrxpos, upTrxreg, 0, false});
+            uploading = false;
+            uploadData.clear();
+            if (direction == 2)
+                tagWrites.push_back({offset, bitblt, trxpos, trxreg, 0, false});
+            else if (direction == 0 && bytes)
+            {
+                uploading = true;
+                uploadExpected = bytes;
+                upBitblt = bitblt;
+                upTrxpos = trxpos;
+                upTrxreg = trxreg;
+                uploadData.reserve(bytes);
+            }
+        }
+
+        // Upload data; true when it completed the upload (its tag write takes effect at `offset`).
+        bool uploaded(const uint8_t *data, size_t size, size_t offset)
+        {
+            if (!uploading)
+                return false;
+            const size_t n = std::min(size, uploadExpected - uploadData.size());
+            uploadData.insert(uploadData.end(), data, data + n);
+            if (uploadData.size() < uploadExpected)
+                return false;
+            const uint64_t where[3] = {upBitblt >> 32, upTrxpos >> 32, upTrxreg};
+            const uint64_t hash = XXH3_64bits_withSeed(uploadData.data(), uploadData.size(), XXH3_64bits(where, sizeof where));
+            tagWrites.push_back({offset, upBitblt, upTrxpos, upTrxreg, hash, true});
+            uploading = false;
+            uploadData.clear();
+            return true;
+        }
+
+        void applyTagWrites(size_t upTo)
+        {
+            size_t i = 0;
+            for (; i < tagWrites.size() && tagWrites[i].offset <= upTo; ++i)
+            {
+                const TagWrite &w = tagWrites[i];
+                const uint32_t dbp = uint32_t(w.bitblt >> 32) & 0x3fff, dbw = uint32_t(w.bitblt >> 48) & 0x3f;
+                const uint32_t dpsm = uint32_t(w.bitblt >> 56) & 0x3f;
+                const uint32_t x = uint32_t(w.trxpos >> 32) & 0x7ff, y = uint32_t(w.trxpos >> 48) & 0x7ff;
+                const uint32_t rw = uint32_t(w.trxreg) & 0xfff, rh = uint32_t(w.trxreg >> 32) & 0xfff;
+                if (w.known)
+                    blockTags.upload(dbp, dbw, dpsm, x, y, rw, rh, w.hash);
+                else
+                    blockTags.unknown(dbp, dbw, dpsm, x, y, rw, rh);
+            }
+            tagWrites.erase(tagWrites.begin(), tagWrites.begin() + ptrdiff_t(i));
+        }
+
+        static Vulkan::ImageHandle onReplacement(void *user, uint64_t cookie)
+        {
+            auto &self = *static_cast<TextureReplacer *>(user);
+            if (!self.wasOn)
+                return {};
+            const auto it = self.cookies.find(cookie);
+            if (it == self.cookies.end() || it->second->state != Hd::Ready)
+                return {};
+            ++self.bound;
+            ++it->second->binds;
+            return it->second->image;
+        }
+
+        // Names the images made since the last call from GS memory as it is now (before any later upload).
+        template <typename Gs>
+        void resolve(Gs &gs)
+        {
+            if (pending.empty())
+                return;
+            const auto *vram = static_cast<const uint8_t *>(gs.map_vram_read(0, GSTextureHash::kVramSize));
+            ++vramReads;
+            if (results.size() > (size_t(1) << 20))
+                results.clear();
+            for (const Pending &p : pending)
+            {
+                const GSTextureReplace::Created &c = p.created;
+                Hd *hd = nullptr;
+                const auto known = p.keyed ? results.find(p.key) : results.end();
+                if (known != results.end())
+                    hd = known->second;
+                else
+                {
+                    GSTexturePack::Key key;
+                    const GSTexturePack::Entry *entry = nullptr;
+                    if (GSTextureReplace::keyOf(vram, c, key))
+                    {
+                        ++named;
+                        entry = index.find(key);
+                        if (trace && !entry)
+                        {
+                            const bool texOnly = packTextures.count(key.texHash) != 0;
+                            ++(texOnly ? textureOnly : neither);
+                            ++missesBySize[key.bits];
+                            if (++traced <= 40)
+                                std::printf("[mksm-hd] miss %s: %llx-%llx-%08x tex0 %llx clut-load %llx rect %u,%u %ux%u "
+                                            "levels %u\n", texOnly ? "texture-only" : "neither",
+                                            (unsigned long long)key.texHash, (unsigned long long)key.clutHash, key.bits,
+                                            (unsigned long long)c.regs[0], (unsigned long long)c.regs[6], c.rect[0],
+                                            c.rect[1], c.rect[2], c.rect[3], c.rect[4]);
+                        }
+                    }
+                    else
+                        ++unnamed;
+                    if (entry && !entry->dds)
+                    {
+                        ++matched;
+                        const auto r = images.try_emplace(key);
+                        hd = &r.first->second;
+                        if (r.second)
+                        {
+                            std::lock_guard<std::mutex> lock(queueMutex);
+                            jobs.push_back({hd, (root / entry->path).string()});
+                            hd->name = entry->path;
+                            if (trace)
+                                std::printf("[mksm-hd] match %s tex0 %llx rect %u,%u %ux%u levels %u\n",
+                                            entry->path.c_str(), (unsigned long long)c.regs[0], c.rect[0], c.rect[1],
+                                            c.rect[2], c.rect[3], c.rect[4]);
+                            queueReady.notify_one();
+                        }
+                    }
+                    if (p.keyed)
+                        results[p.key] = hd;
+                }
+                if (hd && hd->state != Hd::Failed)
+                {
+                    cookies[c.cookie] = hd;
+                    ++hd->cookies;
+                }
+            }
+            pending.clear();
+        }
+
+        // Makes the decoded pictures GPU images (GS thread).
+        void upload(Vulkan::Device &device)
+        {
+            std::vector<Decoded> ready;
+            {
+                std::lock_guard<std::mutex> lock(queueMutex);
+                ready.swap(decoded);
+            }
+            for (Decoded &d : ready)
+            {
+                if (!d.ok)
+                {
+                    d.hd->state = Hd::Failed;
+                    ++failed;
+                    continue;
+                }
+                if (std::getenv("PS2X_HD_SOLID")) // MKSM: diagnostic, every replacement flat magenta (alpha 128)
+                    for (size_t i = 0; i + 3 < d.pixels.size(); i += 4)
+                    {
+                        d.pixels[i] = 255;
+                        d.pixels[i + 1] = 0;
+                        d.pixels[i + 2] = 255;
+                        d.pixels[i + 3] = 128;
+                    }
+                // with a mip chain: a mipmapped draw samples level LOD of the replacement (4x of GS level LOD)
+                const auto info = Vulkan::ImageCreateInfo::immutable_2d_image(d.width, d.height, VK_FORMAT_R8G8B8A8_UNORM, true);
+                Vulkan::ImageInitialData initial = {d.pixels.data(), 0, 0};
+                d.hd->image = device.create_image(info, &initial);
+                if (!d.hd->image)
+                {
+                    d.hd->state = Hd::Failed;
+                    ++failed;
+                    continue;
+                }
+                d.hd->width = d.width;
+                d.hd->height = d.height;
+                d.hd->state = Hd::Ready;
+                loadedBytes += d.pixels.size();
+                if (++loaded <= 5)
+                {
+                    uint8_t alphaMax = 0;
+                    for (size_t i = 3; i < d.pixels.size(); i += 4)
+                        alphaMax = std::max(alphaMax, d.pixels[i]);
+                    std::printf("[mksm-hd] loaded %ux%u (alpha up to %u)\n", d.width, d.height, unsigned(alphaMax));
+                }
+            }
+            report();
+        }
+
+        void report()
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastReport < std::chrono::seconds(10))
+                return;
+            lastReport = now;
+            std::printf("[mksm-hd] images: replaceable %llu (named %llu, unnamed %llu, in the pack %llu), loaded %llu "
+                        "(%llu MB), failed %llu, bound %llu, GS memory reads %llu, known %llu, new %llu; skipped:",
+                        (unsigned long long)skips[0], (unsigned long long)named, (unsigned long long)unnamed,
+                        (unsigned long long)matched, (unsigned long long)loaded,
+                        (unsigned long long)(loadedBytes >> 20), (unsigned long long)failed,
+                        (unsigned long long)bound, (unsigned long long)vramReads, (unsigned long long)hits,
+                        (unsigned long long)misses);
+            for (size_t i = 1; i < size_t(GSTextureReplace::Skip::Count); ++i)
+                if (skips[i])
+                    std::printf(" %s %llu,", GSTextureReplace::skipName(GSTextureReplace::Skip(i)),
+                                (unsigned long long)skips[i]);
+            std::printf("\n");
+            if (trace)
+            {
+                std::printf("[mksm-hd] misses: texture-only %llu, neither %llu; by bits:", (unsigned long long)textureOnly,
+                            (unsigned long long)neither);
+                for (const auto &m : missesBySize)
+                    std::printf(" %x:%llu", m.first, (unsigned long long)m.second);
+                std::printf("\n");
+                for (const auto &im : images)
+                    std::printf("[mksm-hd] picture %s: %ux%u, %llu images named, %llu binds\n", im.second.name.c_str(),
+                                im.second.width, im.second.height, (unsigned long long)im.second.cookies,
+                                (unsigned long long)im.second.binds);
+            }
+            std::fflush(stdout);
+        }
+    };
+
     class ParallelBackend final : public GSRasterBackend, private ParallelGS::SignalInterface
     {
         // All GSInterface/Device entry points are serialized, including presentation.
@@ -470,7 +921,8 @@ namespace
             std::lock_guard<std::recursive_mutex> guard;
             explicit Lock(std::recursive_mutex &m) : guard(m) { Util::register_thread_index(0); }
         };
-        uint64_t bitblt = 0, trxreg = 0;
+        uint64_t bitblt = 0, trxreg = 0, trxpos = 0;
+        size_t gifOffset = TextureReplacer::kNow; // MKSM: where the register being observed ends in the GIF data
         GSTransferSnapshot transfer;
         size_t transferBytes = 0, uploadedBytes = 0;
         std::array<uint8_t, 8> uploadTail{};
@@ -479,6 +931,9 @@ namespace
         size_t fifoOffset = 16;
         mutable uint64_t readbacks = 0;
         TextureProbe probe; // MKSM: diagnostic (PS2X_HD_PROBE)
+        TextureReplacer replacer; // MKSM: texture replacements (PS2X_HD_TEXTURES)
+        bool replacing = false;   // MKSM: replacements on for the data being sent (TextureReplacer::active)
+        std::vector<size_t> imageStarts; // MKSM: where IMAGE data begins in the GIF data being sent (replacer)
 
         void observeRegister(uint8_t addr, uint64_t value)
         {
@@ -486,6 +941,8 @@ namespace
                 bitblt = value;
             if (addr == GS_REG_TRXREG)
                 trxreg = value;
+            if (addr == GS_REG_TRXPOS)
+                trxpos = value;
             if (addr == GS_REG_TRXDIR)
             {
                 transfer = {};
@@ -499,10 +956,22 @@ namespace
                 transfer.copiedPixels = transfer.direction == 2 ? transfer.totalPixels : 0;
                 uploadedBytes = uploadTailSize = 0;
                 fifoOffset = fifoTail.size();
+                if (replacing)
+                {
+                    replacer.transferStarted(bitblt, trxpos, trxreg, transfer.direction, transferBytes, gifOffset);
+                    if (gifOffset != TextureReplacer::kNow)
+                        imageStarts.push_back(gifOffset);
+                }
             }
 
             if (addr == GS_REG_HWREG)
+            {
                 observeImage(8);
+                uint8_t bytes[8];
+                std::memcpy(bytes, &value, 8);
+                if (replacing && replacer.uploaded(bytes, 8, gifOffset) && gifOffset != TextureReplacer::kNow)
+                    imageStarts.push_back(gifOffset);
+            }
             if (probe.enabled)
             {
                 if (addr == 0x06 || addr == 0x07) // TEX0_1, TEX0_2
@@ -546,6 +1015,11 @@ namespace
                 if (state.tag.FLG >= 2)
                 {
                     size_t count = std::min<size_t>(state.tag.NLOOP - state.loop, (size - offset) / 16);
+                    if (replacing)
+                    {
+                        imageStarts.push_back(offset); // MKSM: name the textures made so far before this upload
+                        replacer.uploaded(data + offset, count * 16, offset);
+                    }
                     observeImage(count * 16);
                     state.loop += uint32_t(count);
                     offset += count * 16;
@@ -555,7 +1029,11 @@ namespace
                     // Only packed A+D can address the transfer registers (>= 0x50).
                     const uint64_t descriptors = word(reinterpret_cast<const uint8_t *>(&state.tag) + 8);
                     if (state.tag.FLG == 0 && ((descriptors >> (state.reg * 4)) & 15) == 14)
+                    {
+                        gifOffset = offset + 16;
                         observeRegister(uint8_t(word(data + offset + 8) & 127), word(data + offset));
+                        gifOffset = TextureReplacer::kNow;
+                    }
                     unsigned count = state.tag.FLG == 0 ? 1 : 2;
                     for (unsigned half = 0; probe.enabled && half < count; ++half)
                     {
@@ -635,6 +1113,7 @@ namespace
             gs.set_debug_mode(debug);
             gs.set_signal_interface(this);
             probe.open();
+            replacer.open();
         }
 
         ~ParallelBackend() override
@@ -642,6 +1121,7 @@ namespace
             Lock lock(mutex);
             gs.flush();
             vulkan.device.wait_idle();
+            replacer.close(); // MKSM
         }
 
         bool UsesRawCommands() const override
@@ -682,8 +1162,29 @@ namespace
                 throw std::invalid_argument("parallel-gs: invalid GIF path or size");
             if (!data || !size)
                 return;
+            imageStarts.clear();
+            replacing = replacer.active(); // MKSM
             observeGIF(path, data, size);
-            gs.gif_transfer(path, data, size);
+            if (replacing)
+            {
+                // MKSM: the textures a draw makes are named from GS memory before the next upload can change it
+                replacer.upload(vulkan.device);
+                size_t from = 0;
+                for (size_t start : imageStarts)
+                {
+                    if (start > from)
+                        gs.gif_transfer(path, data + from, uint32_t(start - from));
+                    from = std::max(from, start);
+                    replacer.resolve(gs);
+                    replacer.applyTagWrites(start);
+                }
+                if (size > from)
+                    gs.gif_transfer(path, data + from, uint32_t(size - from));
+                replacer.resolve(gs);
+                replacer.applyTagWrites(TextureReplacer::kNow);
+            }
+            else
+                gs.gif_transfer(path, data, size);
             if (probe.enabled)
                 probe.process(gs);
         }
@@ -693,7 +1194,10 @@ namespace
             Lock lock(mutex);
             if (addr >= 128)
                 return; // Reserved addresses never index upstream's 128-entry table.
+            replacing = replacer.active(); // MKSM
             observeRegister(addr, value);
+            if (replacing)
+                replacer.applyTagWrites(TextureReplacer::kNow); // MKSM
             // Compatibility aliases used by native stubs, not actual GIF registers.
             switch (addr)
             {
@@ -739,6 +1243,9 @@ namespace
                 return;
             size = uint32_t(std::min<size_t>(size, transferBytes - uploadedBytes));
             observeImage(size);
+            replacing = replacer.active(); // MKSM
+            if (replacing && replacer.uploaded(data, size, TextureReplacer::kNow))
+                replacer.applyTagWrites(TextureReplacer::kNow); // MKSM
             while (size)
             {
                 auto n = std::min<size_t>(size, 8 - uploadTailSize);

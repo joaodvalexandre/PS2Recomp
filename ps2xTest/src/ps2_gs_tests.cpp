@@ -13,6 +13,7 @@
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "runtime/gs/gs_texture_hash.h"
 #include "runtime/gs/gs_texture_pack_index.h"
+#include "runtime/gs/gs_texture_replacer.h"
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 #include "ps2_host_aspect.h"
@@ -5248,6 +5249,103 @@ void register_ps2_gs_tests()
                 z[z.size() - 22 + 17] = 0xff;
                 t.IsTrue(!readZipDirectory(rd, z.size(), list, err), "directory out of range");
             }
+        });
+
+        // MKSM: texture replacements (patch 0087): which cached images take a replacement, and their pack key.
+        tc.Run("a cached texture image takes a replacement only when it is the whole long-term texture", [](TestCase &t)
+        {
+            using namespace GSTextureHash;
+            using GSTextureReplace::Created;
+            using GSTextureReplace::Skip;
+            const uint64_t tex0 = (uint64_t(PSM_T8) << 20) | (uint64_t(2) << 14) | 1000 | (uint64_t(7) << 26) |
+                                  (uint64_t(6) << 30) | (uint64_t(3000) << 37);
+            Created c;
+            // paraLLEl-GS's descriptor has no CBP, CSM or CLD: the palette comes from the TEX0 of the last CLUT load
+            c.regs[0] = tex0 & ~(uint64_t(0x3FFF) << 37);
+            c.regs[6] = tex0 | (uint64_t(1) << 61);
+            c.rect[2] = 128;
+            c.rect[3] = 64;
+            c.rect[4] = 1;
+            c.longTerm = true;
+            t.IsTrue(GSTextureReplace::eligibility(c) == Skip::None, "a whole T8 texture");
+            Created s = c;
+            s.longTerm = false;
+            t.IsTrue(GSTextureReplace::eligibility(s) == Skip::ShortTerm, "short-term (feedback) images are left alone");
+            s = c;
+            s.samples = 4;
+            t.IsTrue(GSTextureReplace::eligibility(s) == Skip::SuperSampled, "super-sampled");
+            s = c;
+            s.rect[4] = 3;
+            t.IsTrue(GSTextureReplace::eligibility(s) == Skip::None, "mipmapped, named by its level 0");
+            s = c;
+            s.rect[0] = 16;
+            s.rect[2] = 64;
+            t.IsTrue(GSTextureReplace::eligibility(s) == Skip::None, "an image of part of the texture, inside it");
+            s.rect[0] = 80;
+            t.IsTrue(GSTextureReplace::eligibility(s) == Skip::Part, "a part reaching past the texture");
+            s = c;
+            s.regs[3] = 3u << 2; // WMT REGION_REPEAT
+            t.IsTrue(GSTextureReplace::eligibility(s) == Skip::RegionRepeat, "region repeat");
+            s = c;
+            s.regs[3] = 2u; // WMS REGION_CLAMP: clamped when sampled, the image is whole
+            t.IsTrue(GSTextureReplace::eligibility(s) == Skip::None, "region clamp is fine");
+            s = c;
+            s.regs[0] = (tex0 & ~(uint64_t(63) << 20)) | (uint64_t(0x31) << 20); // PSMZ24
+            t.IsTrue(GSTextureReplace::eligibility(s) == Skip::Format, "a depth buffer read as a texture");
+
+            // the key is the name PCSX2 gives: texture hash, palette hash (from the CBP of the CLUT load), bits
+            std::vector<uint8_t> vram(kVramSize);
+            for (size_t i = 0; i < vram.size(); ++i)
+                vram[i] = uint8_t((i * 2654435761u) >> 13);
+            GSTexturePack::Key key;
+            t.IsTrue(GSTextureReplace::keyOf(vram.data(), c, key), "a T8 texture with a CT32 palette is named");
+            const Tex0 t8 = Tex0::decode(tex0);
+            std::vector<uint32_t> entries;
+            t.IsTrue(palette(vram.data(), t8, t8, entries), "the palette at its CBP");
+            t.Equals(key.texHash, textureHash(vram.data(), t8), "texture hash");
+            t.Equals(key.clutHash, paletteHash(entries), "palette hash");
+            t.Equals(key.bits, bits(t8), "bits");
+            t.Equals(key.regionWidth, 0u, "no region");
+            GSTexturePack::PackIndex index;
+            const std::string name = GSTextureHash::name(key.texHash, key.clutHash, key.bits, true) + ".png";
+            t.IsTrue(index.addFile("sub/" + name, GSTexturePack::Entry()), "the name parses");
+            t.IsTrue(index.find(key) != nullptr, "and the pack finds the texture by its key");
+
+            // block tags: the same uploads give the same key, another texture or palette upload another
+            GSTextureReplace::BlockTags tags;
+            uint32_t blocks = 0, whole = 0;
+            GSTextureReplace::BlockTags::forEachBlock(1000, 2, PSM_T8, 0, 0, 128, 64, [&](uint32_t, bool w) {
+                ++blocks;
+                whole += w ? 1u : 0u;
+            });
+            t.Equals(blocks, 32u, "a 128x64 T8 texture is one page, 32 blocks");
+            t.Equals(whole, 32u, "all of them whole");
+            blocks = 0;
+            GSTextureReplace::BlockTags::forEachBlock(3000, 1, PSM_CT32, 0, 0, 8, 2, [&](uint32_t b, bool w) {
+                ++blocks;
+                t.IsTrue(b == 3000u && !w, "a 16-colour palette is part of its first block");
+            });
+            t.Equals(blocks, 1u, "one block");
+            uint64_t k1 = 0, k2 = 0, k3 = 0, k4 = 0;
+            tags.upload(1000, 2, PSM_T8, 0, 0, 128, 64, 0x1111);
+            tags.upload(3000, 1, PSM_CT32, 0, 0, 16, 16, 0x2222);
+            t.IsTrue(tags.key(c, k1), "a keyed texture");
+            tags.upload(1000, 2, PSM_T8, 0, 0, 128, 64, 0x1111);
+            tags.upload(3000, 1, PSM_CT32, 0, 0, 16, 16, 0x2222);
+            t.IsTrue(tags.key(c, k2) && k1 == k2, "uploaded again, the same key");
+            tags.upload(1000, 2, PSM_T8, 0, 0, 128, 64, 0x3333);
+            t.IsTrue(tags.key(c, k3) && k3 != k1, "another texture, another key");
+            tags.upload(1000, 2, PSM_T8, 0, 0, 128, 64, 0x1111);
+            tags.upload(3000, 1, PSM_CT32, 0, 0, 16, 16, 0x4444);
+            t.IsTrue(tags.key(c, k4) && k4 != k1, "another palette, another key");
+            tags.upload(3000, 1, PSM_CT32, 0, 0, 16, 16, 0x2222);
+            tags.unknown(1000, 2, PSM_T8, 32, 0, 16, 16);
+            t.IsTrue(tags.key(c, k4) && k4 != k1, "a local copy into the texture, another key");
+            uint64_t k5 = 0, k6 = 0;
+            tags.upload(1000, 2, PSM_T8, 0, 0, 128, 64, 0x1111);
+            t.IsTrue(tags.key(c, k5) && k5 == k1, "uploaded whole again, the first key");
+            tags.forget();
+            t.IsTrue(tags.key(c, k6) && k6 != k1, "forgotten (replacements switched off and on), another key");
         });
 
         tc.Run("a 2x field keeps its own rows and the fields are woven as at 1x", [](TestCase &t)

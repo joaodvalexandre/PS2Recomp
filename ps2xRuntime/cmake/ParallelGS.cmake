@@ -38,6 +38,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/ParallelGSTransferTails.cmake")
 # MKSM: no gs_gl_interop.cpp: the backend reads its frames back to host memory (gs_parallel_backend.cpp, Present).
 target_sources(ps2_runtime PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/../src/lib/gs/gs_parallel_backend.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../src/lib/gs/gs_png_decode.cpp" # MKSM: texture replacements (patch 0087)
 )
 target_link_libraries(ps2_runtime PRIVATE parallel-gs)
 # MKSM: PRIVATE (upstream: PUBLIC): only the runtime's own sources test it, and a PUBLIC definition would rebuild the
