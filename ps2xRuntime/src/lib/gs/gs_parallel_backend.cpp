@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_parallel_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/gs_texture_hash.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_log.h"
 #include "context.hpp"
@@ -16,6 +17,11 @@
 #include <mutex>
 #include <stdexcept>
 #include <cstdio>
+#include <chrono>
+#include <filesystem>
+#include <map>
+#include <unordered_map>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -219,6 +225,222 @@ namespace
         }
     };
 
+    // MKSM: diagnostic (PS2X_HD_PROBE=<folder of a PCSX2 replacement pack>): names every texture the game selects
+    // (TEX0) as PCSX2 would (gs_texture_hash.h) and counts how many of them the pack has, to prove the hashing before
+    // any texture is replaced. Reads GS memory back after each upload (slow). Tagged [mksm-hd].
+    struct TextureProbe
+    {
+        bool enabled = false;
+        std::unordered_set<std::string> names;     // the pack's names, without extension
+        std::unordered_set<std::string> textures;  // their texture hash field
+        std::vector<uint8_t> vram;
+        bool vramDirty = true;
+        uint64_t generation = 0;
+        uint64_t clutSource = 0;                   // the last TEX0 that loaded a palette (CLD)
+        struct Context
+        {
+            uint64_t tex1 = 0, mip1 = 0, mip2 = 0;
+        };
+        struct Selected
+        {
+            uint64_t tex0;
+            uint32_t context;
+            Context state;
+        };
+        std::array<Context, 2> contexts{};
+        std::vector<Selected> pending;
+        uint64_t mipFull = 0;
+        std::map<std::pair<uint32_t, uint32_t>, uint64_t> mipVariants; // (first level, last level) -> matches
+        std::unordered_map<uint32_t, uint32_t> namesPerTbp;
+        std::map<uint32_t, uint64_t> unhandledFormats;                 // psm -> selections not handled            // tbp0 | psm << 16 -> distinct missed names
+        std::unordered_set<uint64_t> seenKeys;
+        std::unordered_set<std::string> seenNames;
+        uint64_t full = 0, textureOnly = 0, none = 0, unhandled = 0, unhandledPalette = 0;
+        std::chrono::steady_clock::time_point lastReport = std::chrono::steady_clock::now();
+
+        void open()
+        {
+            const char *folder = std::getenv("PS2X_HD_PROBE");
+            if (!folder || !*folder)
+                return;
+            std::error_code ec;
+            for (auto it = std::filesystem::recursive_directory_iterator(folder, ec);
+                 !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+            {
+                if (!it->is_regular_file())
+                    continue;
+                const std::string stem = it->path().stem().string();
+                names.insert(stem);
+                textures.insert(stem.substr(0, stem.find('-')));
+            }
+            enabled = true;
+            std::printf("[mksm-hd] probe: %zu names in %s\n", names.size(), folder);
+        }
+
+        void tex0(uint64_t value, uint32_t c)
+        {
+            if ((value >> 61) & 7) // CLD: this TEX0 loads the palette
+                clutSource = value;
+            Context &ctx = contexts[c];
+            // GSState::GIFRegHandlerTEX0: with TEX1.MTBA a TEX0 write sets MIPTBP1 from the texture's width
+            const uint32_t tw = std::min<uint32_t>(uint32_t(value >> 26) & 15, 15), psm = uint32_t(value >> 20) & 63;
+            const uint32_t psmBits = psm == 0x13 || psm == 0x1b ? 8 : psm == 0x14 || psm == 0x24 || psm == 0x2c ? 4
+                                     : (psm == 0x02 || psm == 0x0a || psm == 0x32 || psm == 0x3a) ? 16 : 32;
+            const uint32_t maxTex = psmBits < 32 ? 10 : 9;
+            if (((ctx.tex1 >> 9) & 1) && tw >= 5 && tw <= maxTex && (psm & 0x30) != 0x30)
+            {
+                uint32_t bp = uint32_t(value & 0x3fff), bw = std::max(1u, (1u << tw) >> 6);
+                uint32_t size = ((1u << tw) * (1u << tw) * (psmBits >> 2)) >> 9;
+                uint64_t mip1 = 0;
+                for (uint32_t k = 0; k < 3; ++k)
+                {
+                    bp += size;
+                    bw = std::max<uint32_t>(bw >> 1, 1);
+                    size = std::max<uint32_t>(size >> 2, 1);
+                    mip1 |= (uint64_t(bp & 0x3fff) | (uint64_t(bw & 0x3f) << 14)) << (20 * k);
+                }
+                ctx.mip1 = mip1;
+            }
+            pending.push_back({value, c, ctx});
+        }
+
+        // TEX1, MIPTBP1, MIPTBP2 of a context: also given to the TEX0 just selected in that context (the game may write
+        // them after TEX0, before the draw)
+        void reg(uint8_t addr, uint64_t value)
+        {
+            const uint32_t c = addr & 1;
+            Context &ctx = contexts[c];
+            uint64_t Context::*field = addr <= 0x15 ? &Context::tex1 : addr <= 0x35 ? &Context::mip1 : &Context::mip2;
+            ctx.*field = value;
+            for (auto it = pending.rbegin(); it != pending.rend(); ++it)
+                if (it->context == c)
+                {
+                    it->state.*field = value;
+                    break;
+                }
+        }
+
+        template <typename Gs>
+        void process(Gs &gs)
+        {
+            if (pending.empty())
+                return;
+            for (const Selected &selected : pending)
+            {
+                using namespace GSTextureHash;
+                const uint64_t value = selected.tex0;
+                const Tex0 t = Tex0::decode(value);
+                const Tex0 clut = Tex0::decode(((value >> 61) & 7) ? value : clutSource);
+                if (vramDirty)
+                {
+                    const auto *mapped = static_cast<const uint8_t *>(gs.map_vram_read(0, kVramSize));
+                    vram.assign(mapped, mapped + kVramSize);
+                    vramDirty = false;
+                    ++generation;
+                }
+                const uint64_t tex1 = selected.state.tex1;
+                const uint32_t mxl = std::min<uint32_t>(uint32_t(tex1 >> 2) & 7, 6), mmin = uint32_t(tex1 >> 6) & 7;
+                const bool mipmapped = mxl > 0 && mmin >= 2 && mmin <= 5;
+                const uint64_t keyParts[6] = {value & ~(7ull << 61), isPalette(t.psm) ? clutSource & 0x00FFFFE000000000ull : 0,
+                                              generation, mipmapped ? tex1 & 0x1c : 0, mipmapped ? selected.state.mip1 : 0,
+                                              mipmapped ? selected.state.mip2 : 0};
+                if (!seenKeys.insert(XXH3_64bits(keyParts, sizeof keyParts)).second)
+                    continue;
+                if (!handled(t.psm))
+                {
+                    ++unhandled;
+                    ++unhandledFormats[t.psm];
+                    continue;
+                }
+                uint64_t clutHash = 0;
+                if (isPalette(t.psm))
+                {
+                    std::vector<uint32_t> entries;
+                    if (!palette(vram.data(), clut, t, entries))
+                    {
+                        ++unhandledPalette;
+                        continue;
+                    }
+                    clutHash = paletteHash(entries);
+                }
+                const uint64_t textureHashValue = textureHash(vram.data(), t);
+                const std::string n = name(textureHashValue, clutHash, bits(t), isPalette(t.psm));
+                if (!seenNames.insert(n).second)
+                    continue;
+                char textureField[24];
+                std::snprintf(textureField, sizeof textureField, "%llx", (unsigned long long)textureHashValue);
+                bool mipMatch = false;
+                if (!names.count(n) && mipmapped)
+                {
+                    // PCSX2 names a mipmapped draw's texture from its first level used (lod.x, its TEX0) and, with its
+                    // hardware mipmapping, hashes the levels from there to MXL (HashCacheKey::Create)
+                    Tex0 levels[7];
+                    for (uint32_t i = 0; i <= mxl; ++i)
+                        levels[i] = mipLevelTex0(t, selected.state.mip1, selected.state.mip2, i);
+                    for (uint32_t first = 0; first <= mxl && !mipMatch; ++first)
+                        for (uint32_t last : {mxl, first})
+                        {
+                            if (!handled(levels[first].psm))
+                                break;
+                            const uint64_t h = textureHashMips(vram.data(), levels + first, last - first + 1, Texa(), Region());
+                            const std::string m = name(h, clutHash, bits(levels[first]), isPalette(t.psm));
+                            if (names.count(m))
+                            {
+                                mipMatch = true;
+                                ++mipVariants[{first, last}];
+                                if (++mipFull <= 20)
+                                    std::printf("[mksm-hd] mip match %s (levels %u-%u of %u, tbp %u)\n", m.c_str(), first,
+                                                last, mxl, levels[first].tbp0);
+                                break;
+                            }
+                        }
+                }
+                if (mipMatch)
+                    continue;
+                if (names.count(n))
+                {
+                    if (++full <= 20 || isPalette(t.psm))
+                        std::printf("[mksm-hd] match %s (tbp %u tbw %u psm %02x)\n", n.c_str(), t.tbp0, t.tbw, t.psm);
+                }
+                else if (textures.count(textureField))
+                {
+                    if (++textureOnly <= 20)
+                        std::printf("[mksm-hd] texture only %s (cbp %u cpsm %u csm %u csa %u)\n", n.c_str(), clut.cbp,
+                                    clut.cpsm, clut.csm, t.csa);
+                }
+                else
+                {
+                    ++namesPerTbp[t.tbp0 | (t.psm << 16)];
+                    if (++none <= 10 || isPalette(t.psm))
+                        std::printf("[mksm-hd] no match %s (tbp %u tbw %u psm %02x %ux%u, tex1 %llx mip1 %llx)\n", n.c_str(),
+                                    t.tbp0, t.tbw, t.psm, 1u << t.tw, 1u << t.th, (unsigned long long)tex1,
+                                    (unsigned long long)selected.state.mip1);
+                }
+            }
+            pending.clear();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastReport >= std::chrono::seconds(10))
+            {
+                lastReport = now;
+                std::printf("[mksm-hd] names %zu: full %llu, texture only %llu, none %llu; not handled %llu textures, "
+                            "%llu palettes; mip matches %llu\n", seenNames.size(), (unsigned long long)full,
+                            (unsigned long long)textureOnly, (unsigned long long)none, (unsigned long long)unhandled,
+                            (unsigned long long)unhandledPalette, (unsigned long long)mipFull);
+                for (const auto &f : unhandledFormats)
+                    std::printf("[mksm-hd]   not handled psm %02x: %llu\n", f.first, (unsigned long long)f.second);
+                for (const auto &v : mipVariants)
+                    std::printf("[mksm-hd]   mip levels %u-%u: %llu\n", v.first.first, v.first.second,
+                                (unsigned long long)v.second);
+                std::vector<std::pair<uint32_t, uint32_t>> top(namesPerTbp.begin(), namesPerTbp.end());
+                std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+                for (size_t i = 0; i < top.size() && i < 6; ++i)
+                    std::printf("[mksm-hd]   missed names at tbp %u psm %02x: %u\n", top[i].first & 0xffff,
+                                top[i].first >> 16, top[i].second);
+                std::fflush(stdout);
+            }
+        }
+    };
+
     class ParallelBackend final : public GSRasterBackend, private ParallelGS::SignalInterface
     {
         // All GSInterface/Device entry points are serialized, including presentation.
@@ -256,6 +478,7 @@ namespace
         std::array<uint8_t, 16> fifoTail{};
         size_t fifoOffset = 16;
         mutable uint64_t readbacks = 0;
+        TextureProbe probe; // MKSM: diagnostic (PS2X_HD_PROBE)
 
         void observeRegister(uint8_t addr, uint64_t value)
         {
@@ -280,11 +503,21 @@ namespace
 
             if (addr == GS_REG_HWREG)
                 observeImage(8);
+            if (probe.enabled)
+            {
+                if (addr == 0x06 || addr == 0x07) // TEX0_1, TEX0_2
+                    probe.tex0(value, addr & 1);
+                if (addr == 0x14 || addr == 0x15 || (addr >= 0x34 && addr <= 0x37)) // TEX1, MIPTBP1, MIPTBP2
+                    probe.reg(addr, value);
+                if (addr == GS_REG_TRXDIR)
+                    probe.vramDirty = true;
+            }
         }
         void observeImage(size_t bytes)
         {
             if (transfer.direction != 0)
                 return;
+            probe.vramDirty = true;
             uploadedBytes = std::min(transferBytes, uploadedBytes + bytes);
             transfer.copiedPixels = std::min<size_t>(transfer.totalPixels, uploadedBytes * 8 / bitsPerPixel(unsigned(bitblt >> 56)));
             auto width = uint32_t(trxreg & 0xfff);
@@ -324,6 +557,14 @@ namespace
                     if (state.tag.FLG == 0 && ((descriptors >> (state.reg * 4)) & 15) == 14)
                         observeRegister(uint8_t(word(data + offset + 8) & 127), word(data + offset));
                     unsigned count = state.tag.FLG == 0 ? 1 : 2;
+                    for (unsigned half = 0; probe.enabled && half < count; ++half)
+                    {
+                        // MKSM: TEX0 given by a PACKED or REGLIST descriptor (diagnostic, PS2X_HD_PROBE)
+                        const unsigned r = (state.reg + half) % nreg;
+                        const unsigned desc = unsigned(descriptors >> (r * 4)) & 15;
+                        if ((desc == 6 || desc == 7) && (state.tag.FLG == 1 || half == 0))
+                            probe.tex0(word(data + offset + half * 8), desc & 1);
+                    }
                     while (count-- && state.loop < state.tag.NLOOP)
                         if (++state.reg == nreg)
                         {
@@ -393,6 +634,7 @@ namespace
             debug.disable_sampler_feedback = true;
             gs.set_debug_mode(debug);
             gs.set_signal_interface(this);
+            probe.open();
         }
 
         ~ParallelBackend() override
@@ -442,6 +684,8 @@ namespace
                 return;
             observeGIF(path, data, size);
             gs.gif_transfer(path, data, size);
+            if (probe.enabled)
+                probe.process(gs);
         }
 
         void WriteRegisterRaw(uint8_t addr, uint64_t value) override
@@ -470,6 +714,8 @@ namespace
                 return;
             }
             gs.write_register(static_cast<ParallelGS::RegisterAddr>(addr), value);
+            if (probe.enabled)
+                probe.process(gs);
         }
 
         void Submit(const GSPrimitiveBatch &) override

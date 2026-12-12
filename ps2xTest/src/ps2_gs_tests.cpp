@@ -7,9 +7,11 @@
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
+#include "runtime/gs/gs_texture_hash.h"
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 #include "ps2_host_aspect.h"
@@ -4579,6 +4581,457 @@ void register_ps2_gs_tests()
         // field half a line lower in its own vertices; shown one after the other, the picture moved a line every frame.
         // MKSM: a 2x field of paraLLEl-GS's field-aware scanout keeps its own rows (the even ones), which the weave
         // then interleaves as at 1x: the woven high-resolution picture (PS2X_GS_RESOLUTION=2).
+        tc.Run("texture names are made as PCSX2's replacement packs name them", [](TestCase &t)
+        {
+            using namespace GSTextureHash;
+            std::vector<uint8_t> vram(kVramSize);
+            for (size_t i = 0; i < vram.size(); ++i)
+                vram[i] = uint8_t((i * 2654435761u) >> 13);
+
+            // The block order and the texel addresses agree with the runtime's swizzle helpers.
+            Layout l32{}, l8{}, l4{};
+            t.IsTrue(layoutOf(PSM_CT32, l32) && layoutOf(PSM_T8, l8) && layoutOf(PSM_T4, l4), "layouts");
+            for (uint32_t y = 0; y < 96; y += 3)
+                for (uint32_t x = 0; x < 200; x += 5)
+                {
+                    t.Equals(addressCT32(l32, 64, 4, x, y), GSPSMCT32::addrPSMCT32(64, 4, x, y), "CT32 address");
+                    const Tex0 t8{96, 4, PSM_T8, 8, 7, 0, 0, 0, 0, 0};
+                    t.Equals(uint32_t(readIndex(vram.data(), l8, t8, x, y)),
+                             uint32_t(vram[GSPSMT8::addrPSMT8(96, 4, x, y)]), "T8 index");
+                    const Tex0 t4{128, 4, PSM_T4, 8, 8, 0, 0, 0, 0, 0};
+                    const uint32_t nibble = GSPSMT4::addrPSMT4(128, 4, x, y);
+                    t.Equals(uint32_t(readIndex(vram.data(), l4, t4, x, y)),
+                             uint32_t((vram[nibble / 2] >> ((nibble & 1) * 4)) & 15), "T4 index");
+                }
+
+            // A T8 texture of whole blocks hashes its 256-byte blocks in block-row order.
+            const Tex0 tex = Tex0::decode((uint64_t(PSM_T8) << 20) | (uint64_t(2) << 14) | 32 |
+                                          (uint64_t(6) << 26) | (uint64_t(6) << 30));
+            std::vector<uint8_t> blocks;
+            for (uint32_t by = 0; by < 4; ++by)
+                for (uint32_t bx = 0; bx < 4; ++bx)
+                {
+                    const uint32_t at = GSPSMT8::addrPSMT8(32, 2, bx * 16, by * 16) & ~255u;
+                    blocks.insert(blocks.end(), vram.begin() + at, vram.begin() + at + 256);
+                }
+            t.Equals(textureHash(vram.data(), tex), XXH3_64bits(blocks.data(), blocks.size()), "T8 block hash");
+
+            // A T8 palette in CSM1: entry i is stored at the picture position with bits 3 and 4 swapped.
+            const Tex0 clut = Tex0::decode(uint64_t(PSM_T8) << 20 | uint64_t(500) << 37 | uint64_t(1) << 61);
+            for (uint32_t p = 0; p < 256; ++p)
+                std::memcpy(vram.data() + GSPSMCT32::addrPSMCT32(500, 1, p & 15, p >> 4), &p, 4);
+            std::vector<uint32_t> entries;
+            t.IsTrue(palette(vram.data(), clut, clut, entries) && entries.size() == 256, "T8 palette");
+            t.Equals(entries[8], 16u, "entry 8 is stored at 16");
+            t.Equals(entries[16], 8u, "entry 16 is stored at 8");
+            t.Equals(entries[0x4A], 0x52u, "entry 0x4A is stored at 0x52");
+
+            t.Equals(name(0x09f11a50d23392b3ull, 0, 0x2a80, false), std::string("9f11a50d23392b3-00002a80"),
+                     "name without palette");
+            t.Equals(name(0x1057799f073a653bull, 0x81654b014d87c68aull, 0x2653, true),
+                     std::string("1057799f073a653b-81654b014d87c68a-00002653"), "name with palette");
+        });
+
+        // MKSM: more of the texture names' cases, as PCSX2 reads them (HashTextureLevel: whole blocks are hashed raw,
+        // a texture smaller than a block is unswizzled first; GSClut: CSA, the T4 palette, CT24 palettes keep all 32 bits).
+        tc.Run("texture hashes: CT32 and T4 blocks, small textures, palettes with CSA", [](TestCase &t)
+        {
+            using namespace GSTextureHash;
+            std::vector<uint8_t> vram(kVramSize);
+            for (size_t i = 0; i < vram.size(); ++i)
+                vram[i] = uint8_t((i * 2654435761u) >> 11);
+
+            // CT32 64x32 (a whole page, 8x4 blocks), TBW 1: the blocks in block-row order, from the swizzle helpers
+            const Tex0 ct32 = Tex0::decode((uint64_t(PSM_CT32) << 20) | (uint64_t(1) << 14) | 64 | (uint64_t(6) << 26) |
+                                           (uint64_t(5) << 30));
+            std::vector<uint8_t> blocks;
+            for (uint32_t by = 0; by < 4; ++by)
+                for (uint32_t bx = 0; bx < 8; ++bx)
+                {
+                    const uint32_t at = GSPSMCT32::addrPSMCT32(64, 1, bx * 8, by * 8) & ~255u;
+                    blocks.insert(blocks.end(), vram.begin() + at, vram.begin() + at + 256);
+                }
+            t.Equals(textureHash(vram.data(), ct32), XXH3_64bits(blocks.data(), blocks.size()), "CT32 block hash");
+
+            // T4 128x64, TBW 2 (one page wide of 128): the 32x16 blocks, 4 by 4
+            const Tex0 t4 = Tex0::decode((uint64_t(PSM_T4) << 20) | (uint64_t(2) << 14) | 128 | (uint64_t(7) << 26) |
+                                         (uint64_t(6) << 30));
+            blocks.clear();
+            for (uint32_t by = 0; by < 4; ++by)
+                for (uint32_t bx = 0; bx < 4; ++bx)
+                {
+                    const uint32_t nibble = GSPSMT4::addrPSMT4(128, 2, bx * 32, by * 16);
+                    const uint32_t at = (nibble / 2) & ~255u;
+                    blocks.insert(blocks.end(), vram.begin() + at, vram.begin() + at + 256);
+                }
+            t.Equals(textureHash(vram.data(), t4), XXH3_64bits(blocks.data(), blocks.size()), "T4 block hash");
+
+            // T8 8x8 (smaller than a 16x16 block): the indices row by row, one byte each, not the block's 256 bytes
+            const Tex0 small8 = Tex0::decode((uint64_t(PSM_T8) << 20) | (uint64_t(1) << 14) | 160 | (uint64_t(3) << 26) |
+                                             (uint64_t(3) << 30));
+            std::vector<uint8_t> indices;
+            for (uint32_t y = 0; y < 8; ++y)
+                for (uint32_t x = 0; x < 8; ++x)
+                    indices.push_back(vram[GSPSMT8::addrPSMT8(160, 1, x, y)]);
+            t.Equals(textureHash(vram.data(), small8), XXH3_64bits(indices.data(), indices.size()), "small T8 hash");
+            // the padding of the block does not matter
+            std::vector<uint8_t> other = vram;
+            for (uint32_t y = 8; y < 16; ++y)
+                for (uint32_t x = 0; x < 16; ++x)
+                    other[GSPSMT8::addrPSMT8(160, 1, x, y)] ^= 0x5A;
+            t.Equals(textureHash(other.data(), small8), textureHash(vram.data(), small8), "padding is skipped");
+
+            // CT32 4x4 (smaller than 8x8): four bytes a texel
+            const Tex0 small32 = Tex0::decode((uint64_t(PSM_CT32) << 20) | (uint64_t(1) << 14) | 200 | (uint64_t(2) << 26) |
+                                              (uint64_t(2) << 30));
+            std::vector<uint8_t> texels;
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 4; ++x)
+                {
+                    const uint32_t at = GSPSMCT32::addrPSMCT32(200, 1, x, y);
+                    texels.insert(texels.end(), vram.begin() + at, vram.begin() + at + 4);
+                }
+            t.Equals(textureHash(vram.data(), small32), XXH3_64bits(texels.data(), texels.size()), "small CT32 hash");
+
+            // T8 palette with CSA: group g of the texture reads stored group min(g + CSA, 15)
+            const Tex0 clut = Tex0::decode(uint64_t(PSM_T8) << 20 | uint64_t(700) << 37 | uint64_t(1) << 61);
+            for (uint32_t p = 0; p < 256; ++p)
+            {
+                const uint32_t word = p | 0xAB000000u; // CT24 palettes keep the whole word
+                std::memcpy(vram.data() + GSPSMCT32::addrPSMCT32(700, 1, p & 15, p >> 4), &word, 4);
+            }
+            const Tex0 withCsa = Tex0::decode(uint64_t(PSM_T8) << 20 | uint64_t(700) << 37 | uint64_t(3) << 56);
+            std::vector<uint32_t> entries;
+            t.IsTrue(palette(vram.data(), clut, withCsa, entries) && entries.size() == 256, "T8 palette with CSA");
+            t.Equals(entries[0], 0xAB000000u | 0x28u, "group 0 reads stored group 3 (index 0x30, bits 3 and 4 swapped: 0x28)");
+            t.Equals(entries[8], 0xAB000000u | 0x38u, "entry 8 of it: index 0x38 stays (both bits set)");
+            t.Equals(entries[16], 0xAB000000u | 0x40u, "group 1 reads stored group 4");
+            t.Equals(entries[16 * 13], 0xAB000000u | 0xE8u, "group 13 clamps to the last group (0xF0 swapped: 0xE8)");
+            t.Equals(entries[255], 0xAB000000u | 0xFFu, "the last entry");
+            Tex0 ct24 = clut;
+            ct24.cpsm = PSM_CT24;
+            t.IsTrue(palette(vram.data(), ct24, withCsa, entries), "a CT24 palette is read as CT32");
+
+            // T4 palette: 16 entries, an 8x2 picture; the texture's CSA does not move it
+            const Tex0 clut4 = Tex0::decode(uint64_t(PSM_T4) << 20 | uint64_t(700) << 37 | uint64_t(1) << 61);
+            t.IsTrue(palette(vram.data(), clut4, clut4, entries) && entries.size() == 16, "T4 palette");
+            t.Equals(entries[9], 0xAB000000u | 0x11u, "T4 entry 9 is the second row's second pixel (picture position 0x11)");
+            t.Equals(paletteHash(entries), XXH3_64bits(entries.data(), 64), "palette hash covers all entries");
+
+            // the name's bits: PSM, TW, TH
+            t.Equals(bits(t4), uint32_t(PSM_T4 | (7u << 6) | (6u << 10)), "bits");
+        });
+
+        // MKSM: the rest of PCSX2's texture names (task 24), from PCSX2's own code: the 24 and 16-bit colour textures and
+        // their TEXA bits, clamp regions (-r names), mipmap chains, CT16 and CSM2 palettes. The expected values are
+        // built here from the swizzle helpers and the formulas of GSBlock/GSClut, never from the header's own functions.
+        tc.Run("texture names: CT24 and CT16 textures, regions, mipmap chains, 16-bit and CSM2 palettes", [](TestCase &t)
+        {
+            using namespace GSTextureHash;
+            std::vector<uint8_t> vram(kVramSize);
+            for (size_t i = 0; i < vram.size(); ++i)
+                vram[i] = uint8_t((i * 2654435761u) >> 12);
+            const auto put32 = [](std::vector<uint8_t> &v, uint32_t x)
+            {
+                for (int b = 0; b < 4; ++b)
+                    v.push_back(uint8_t(x >> (8 * b)));
+            };
+            // Expand16to32 written out: RGB555 to the top of each byte, alpha TA1 when bit 15 is set, else TA0, 0 for a
+            // colour 0 with AEM.
+            const auto exp16 = [](uint32_t c, uint32_t ta0, uint32_t ta1, uint32_t aem)
+            {
+                const uint32_t r = (c & 31) << 3, g = ((c >> 5) & 31) << 3, b = ((c >> 10) & 31) << 3;
+                uint32_t a = (c & 0x8000) ? ta1 : ta0;
+                if (aem && c == 0)
+                    a = 0;
+                return r | g << 8 | b << 16 | a << 24;
+            };
+            const auto half = [&](uint32_t at) { return uint32_t(vram[at]) | uint32_t(vram[at + 1]) << 8; };
+            const auto word = [&](uint32_t at) { return half(at) | half(at + 2) << 16; };
+
+            // CT16: 32x16 (2x2 blocks of 16x8), hashed as the expanded RGBA texels, not the raw blocks
+            const uint64_t texaBits = 0x20ull | (uint64_t(1) << 15) | (uint64_t(0x7f) << 32); // TA0 0x20, AEM, TA1 0x7f
+            const Texa texa = Texa::decode(texaBits);
+            t.Equals(texa.ta0, 0x20u, "TA0");
+            t.Equals(texa.aem, 1u, "AEM");
+            t.Equals(texa.ta1, 0x7fu, "TA1");
+            const Tex0 ct16 = Tex0::decode((uint64_t(PSM_CT16) << 20) | (uint64_t(1) << 14) | 96 | (uint64_t(5) << 26) |
+                                           (uint64_t(4) << 30));
+            std::vector<uint8_t> texels;
+            for (uint32_t y = 0; y < 16; ++y)
+                for (uint32_t x = 0; x < 32; ++x)
+                    put32(texels, exp16(half(GSPSMCT16::addrPSMCT16(96, 1, x, y)), 0x20, 0x7f, 1));
+            t.Equals(textureHash(vram.data(), ct16, texa), XXH3_64bits(texels.data(), texels.size()), "CT16 expanded hash");
+            const Tex0 ct16s = Tex0::decode((uint64_t(PSM_CT16S) << 20) | (uint64_t(1) << 14) | 96 | (uint64_t(5) << 26) |
+                                            (uint64_t(4) << 30));
+            texels.clear();
+            for (uint32_t y = 0; y < 16; ++y)
+                for (uint32_t x = 0; x < 32; ++x)
+                    put32(texels, exp16(half(GSPSMCT16::addrPSMCT16S(96, 1, x, y)), 0x20, 0x7f, 1));
+            t.Equals(textureHash(vram.data(), ct16s, texa), XXH3_64bits(texels.data(), texels.size()), "CT16S expanded hash");
+            t.IsTrue(textureHash(vram.data(), ct16, texa) != textureHash(vram.data(), ct16, Texa()), "TEXA changes the hash");
+            // smaller than a block (8x4): the same expansion
+            const Tex0 small16 = Tex0::decode((uint64_t(PSM_CT16) << 20) | (uint64_t(1) << 14) | 400 | (uint64_t(3) << 26) |
+                                              (uint64_t(2) << 30));
+            texels.clear();
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 8; ++x)
+                    put32(texels, exp16(half(GSPSMCT16::addrPSMCT16(400, 1, x, y)), 0, 0, 0));
+            t.Equals(textureHash(vram.data(), small16), XXH3_64bits(texels.data(), texels.size()), "small CT16");
+
+            // CT24: the colour's 24 bits and TA0 (0 for the colour 0 with AEM); a 16x8 texture of 2x1 blocks
+            const Tex0 ct24 = Tex0::decode((uint64_t(PSM_CT24) << 20) | (uint64_t(1) << 14) | 700 | (uint64_t(4) << 26) |
+                                           (uint64_t(3) << 30));
+            const uint32_t zeroAt = GSPSMCT32::addrPSMCT32(700, 1, 3, 2);
+            std::memset(vram.data() + zeroAt, 0, 3); // a black colour: the high byte is not part of CT24
+            texels.clear();
+            for (uint32_t y = 0; y < 8; ++y)
+                for (uint32_t x = 0; x < 16; ++x)
+                {
+                    const uint32_t c = word(GSPSMCT32::addrPSMCT32(700, 1, x, y)) & 0xffffff;
+                    put32(texels, c | (c == 0 ? 0u : 0x20u << 24));
+                }
+            t.Equals(textureHash(vram.data(), ct24, texa), XXH3_64bits(texels.data(), texels.size()), "CT24 hash with AEM");
+            vram[zeroAt + 3] ^= 0xff; // the unused byte does not matter
+            t.Equals(textureHash(vram.data(), ct24, texa), XXH3_64bits(texels.data(), texels.size()), "CT24 high byte is ignored");
+
+            // the name's bits carry TEXA for the 24 and 16-bit formats only
+            t.Equals(bits(ct16, texa), uint32_t(PSM_CT16 | (5u << 6) | (4u << 10) | (0x20u << 15) | (1u << 23) | (0x7fu << 24)),
+                     "CT16 bits with TEXA");
+            t.Equals(bits(ct24, texa) >> 15, (0x20u | (1u << 8) | (0x7fu << 9)), "CT24 bits keep TA1 too");
+            const Tex0 ct32 = Tex0::decode((uint64_t(PSM_CT32) << 20) | (uint64_t(6) << 26) | (uint64_t(6) << 30));
+            t.Equals(bits(ct32, texa), bits(ct32), "CT32 bits ignore TEXA");
+
+            // regions: CLAMP register fields WMS/WMT (2 clamp, 3 repeat), MINU, MAXU, MINV, MAXV
+            const auto clamp = [](uint64_t wms, uint64_t wmt, uint64_t minu, uint64_t maxu, uint64_t minv, uint64_t maxv)
+            { return wms | wmt << 2 | minu << 4 | maxu << 14 | minv << 24 | maxv << 34; };
+            const Tex0 big = Tex0::decode((uint64_t(PSM_CT32) << 20) | (uint64_t(1) << 14) | 1024 | (uint64_t(6) << 26) |
+                                          (uint64_t(5) << 30)); // 64x32
+            Region r = Region::fromClamp(big, clamp(2, 0, 8, 23, 0, 0));
+            t.IsTrue(r.hasX() && !r.hasY() && r.minx == 8 && r.maxx == 24 && r.width() == 16, "region clamp in x");
+            r = Region::fromClamp(big, clamp(0, 2, 0, 0, 4, 11));
+            t.IsTrue(!r.hasX() && r.hasY() && r.miny == 4 && r.maxy == 12 && r.height() == 8, "region clamp in y");
+            r = Region::fromClamp(big, clamp(2, 0, 0, 63, 0, 0));
+            t.IsTrue(!r.hasX(), "a clamp region as wide as the texture is no region");
+            r = Region::fromClamp(big, clamp(2, 0, 0, 100, 0, 0));
+            t.IsTrue(r.hasX() && r.minx == 0 && r.maxx == 101, "a clamp region wider than TW is one (a texture of a larger one)");
+            r = Region::fromClamp(big, clamp(3, 0, 0x38, 0x08, 0, 0));
+            t.IsTrue(r.hasX() && r.minx == 8 && r.maxx == 0x39, "region repeat: the fixed bits are the offset, the mask the size");
+            r = Region::fromClamp(big, clamp(3, 0, 0, 0x08, 0, 0));
+            t.IsTrue(!r.hasX(), "region repeat with a MINU of 0 is not used");
+            r = Region::fromClamp(big, clamp(1, 1, 8, 23, 4, 11));
+            t.IsTrue(!r.hasX() && !r.hasY(), "plain clamp makes no region");
+            Region m;
+            m.minx = 8;
+            m.maxx = 24;
+            m.miny = 3;
+            m.maxy = 4;
+            const Region m1 = m.adjustForMipmap(1), m3 = m.adjustForMipmap(3);
+            t.IsTrue(m1.minx == 4 && m1.maxx == 12 && m1.miny == 1 && m1.maxy == 2, "region at level 1");
+            t.IsTrue(m3.minx == 1 && m3.maxx == 3 && m3.miny == 0 && m3.maxy == 1, "region at level 3 keeps one texel");
+
+            // a CT32 64x32 texture read through the region x 8..24, y 4..12: the texels, row by row
+            Region box;
+            box.minx = 8;
+            box.maxx = 24;
+            box.miny = 4;
+            box.maxy = 12;
+            texels.clear();
+            for (uint32_t y = 4; y < 12; ++y)
+                for (uint32_t x = 8; x < 24; ++x)
+                    put32(texels, word(GSPSMCT32::addrPSMCT32(1024, 1, x, y)));
+            t.Equals(textureHash(vram.data(), big, Texa(), box), XXH3_64bits(texels.data(), texels.size()), "region hash");
+            // a left edge inside a block (x 4..20, CT32 blocks are 8 wide): PCSX2 starts each row 4 BYTES into the
+            // row expanded from x 0, so the 64 bytes hashed are texels 1 to 16, not 4 to 19
+            Region skew;
+            skew.minx = 4;
+            skew.maxx = 20;
+            skew.miny = 4;
+            skew.maxy = 12;
+            texels.clear();
+            for (uint32_t y = 4; y < 12; ++y)
+                for (uint32_t x = 1; x < 17; ++x)
+                    put32(texels, word(GSPSMCT32::addrPSMCT32(1024, 1, x, y)));
+            t.Equals(textureHash(vram.data(), big, Texa(), skew), XXH3_64bits(texels.data(), texels.size()),
+                     "an unaligned region hashes from PCSX2's byte offset");
+            // a region in y only, from row 0: PCSX2 still hashes whole blocks, the rows of blocks the region touches
+            Region top;
+            top.maxy = 12;
+            std::vector<uint8_t> blocks;
+            for (uint32_t by = 0; by < 2; ++by)
+                for (uint32_t bx = 0; bx < 8; ++bx)
+                {
+                    const uint32_t at = GSPSMCT32::addrPSMCT32(1024, 1, bx * 8, by * 8) & ~255u;
+                    blocks.insert(blocks.end(), vram.begin() + at, vram.begin() + at + 256);
+                }
+            t.Equals(textureHash(vram.data(), big, Texa(), top), XXH3_64bits(blocks.data(), blocks.size()),
+                     "a region from the top is hashed as blocks");
+            // the same from row 4: the texels of rows 4 to 11
+            Region below;
+            below.miny = 4;
+            below.maxy = 12;
+            texels.clear();
+            for (uint32_t y = 4; y < 12; ++y)
+                for (uint32_t x = 0; x < 64; ++x)
+                    put32(texels, word(GSPSMCT32::addrPSMCT32(1024, 1, x, y)));
+            t.Equals(textureHash(vram.data(), big, Texa(), below), XXH3_64bits(texels.data(), texels.size()),
+                     "a region below the top is hashed as texels");
+
+            // mipmap levels: MIPTBP1 holds TBP1/TBW1 at 0/14, TBP2/TBW2 at 20/34, TBP3/TBW3 at 40/54
+            const uint64_t miptbp1 = 2000ull | (uint64_t(1) << 14) | (3000ull << 20) | (uint64_t(1) << 34) | (4000ull << 40) |
+                                     (uint64_t(1) << 54);
+            const uint64_t miptbp2 = 5000ull | (uint64_t(2) << 14);
+            const Tex0 base = Tex0::decode((uint64_t(PSM_CT32) << 20) | (uint64_t(1) << 14) | 1500 | (uint64_t(6) << 26) |
+                                           (uint64_t(6) << 30)); // 64x64
+            const Tex0 l1 = mipLevelTex0(base, miptbp1, miptbp2, 1), l3 = mipLevelTex0(base, miptbp1, miptbp2, 3),
+                       l4 = mipLevelTex0(base, miptbp1, miptbp2, 4), l7 = mipLevelTex0(base, miptbp1, miptbp2, 7);
+            t.IsTrue(l1.tbp0 == 2000 && l1.tbw == 1 && l1.tw == 5 && l1.th == 5, "level 1");
+            t.IsTrue(l3.tbp0 == 4000 && l3.tw == 3, "level 3");
+            t.IsTrue(l4.tbp0 == 5000 && l4.tbw == 2 && l4.tw == 2, "level 4 comes from MIPTBP2");
+            t.IsTrue(l7.tw == 0 && l7.th == 0, "TW and TH stop at 0");
+            t.Equals(mipLevelTex0(base, miptbp1, miptbp2, 0).tbp0, 1500u, "level 0 is the TEX0");
+            const Tex0 levels[3] = {base, l1, mipLevelTex0(base, miptbp1, miptbp2, 2)};
+            blocks.clear();
+            const uint32_t sizes[3] = {64, 32, 16}, tbps[3] = {1500, 2000, 3000};
+            for (int lv = 0; lv < 3; ++lv)
+                for (uint32_t by = 0; by < sizes[lv] / 8; ++by)
+                    for (uint32_t bx = 0; bx < sizes[lv] / 8; ++bx)
+                    {
+                        const uint32_t at = GSPSMCT32::addrPSMCT32(tbps[lv], 1, bx * 8, by * 8) & ~255u;
+                        blocks.insert(blocks.end(), vram.begin() + at, vram.begin() + at + 256);
+                    }
+            // TBW 1 for every level: a 64-wide base; the 32 and 16-wide levels read inside the one page of their width
+            t.Equals(textureHashMips(vram.data(), levels, 3, Texa(), Region()), XXH3_64bits(blocks.data(), blocks.size()),
+                     "the levels' blocks go on in one hash");
+            t.IsTrue(textureHashMips(vram.data(), levels, 1, Texa(), Region()) == textureHash(vram.data(), base),
+                     "one level is the plain texture hash");
+            t.IsTrue(textureHashMips(vram.data(), levels, 3, Texa(), Region()) != textureHash(vram.data(), base),
+                     "the chain changes the hash");
+
+            // names with a region and a level, as GetDumpFilename writes them
+            t.Equals(name(0x9f11a50d23392b3ull, 0, 0x2a80, false, 16, 8, 0), std::string("9f11a50d23392b3-r16x8-00002a80"),
+                     "region name");
+            t.Equals(name(0x1057799f073a653bull, 0x81654b014d87c68aull, 0x2653, true, 0, 12, 0),
+                     std::string("1057799f073a653b-81654b014d87c68a-r0x12-00002653"), "palette region name (one side 0)");
+            t.Equals(name(0x9f11a50d23392b3ull, 0, 0x2a80, false, 0, 0, 2), std::string("9f11a50d23392b3-00002a80-mip2"),
+                     "mip name");
+            t.Equals(name(0x1057799f073a653bull, 0x81654b014d87c68aull, 0x2653, true, 4, 4, 1),
+                     std::string("1057799f073a653b-81654b014d87c68a-r4x4-00002653-mip1"), "palette region mip name");
+
+            // palettes of 16-bit colours, CSM1: entries in GSClut's order (clutTableT16I8: 0 2 8 10 16 ... for the first
+            // 32, the same again 32 further on). Expected positions come from emulating the SIMD shuffles of
+            // WriteCLUT_T16_I8_CSM1 here (unpack of 16 and 32-bit elements), not from the header's table.
+            const auto unpack = [](const std::vector<uint16_t> &a, const std::vector<uint16_t> &b, size_t w, bool high)
+            {
+                std::vector<uint16_t> out;
+                const size_t count = 8 / w, start = high ? count / 2 : 0;
+                for (size_t i = 0; i < count / 2; ++i)
+                {
+                    for (size_t k = 0; k < w; ++k)
+                        out.push_back(a[(start + i) * w + k]);
+                    for (size_t k = 0; k < w; ++k)
+                        out.push_back(b[(start + i) * w + k]);
+                }
+                return out;
+            };
+            std::vector<uint16_t> shuffled(256);
+            for (uint32_t i = 0; i < 32; i += 4)
+            {
+                std::vector<std::vector<uint16_t>> v(4, std::vector<uint16_t>(8));
+                for (uint32_t k = 0; k < 4; ++k)
+                    for (uint32_t e = 0; e < 8; ++e)
+                        v[k][e] = uint16_t((i + k) * 8 + e);
+                const auto sw = [&](size_t w, int a, int b, int c, int d)
+                {
+                    const auto e = v[size_t(a)], f = v[size_t(c)];
+                    v[size_t(a)] = unpack(e, v[size_t(b)], w, false);
+                    v[size_t(c)] = unpack(e, v[size_t(b)], w, true);
+                    v[size_t(b)] = unpack(f, v[size_t(d)], w, false);
+                    v[size_t(d)] = unpack(f, v[size_t(d)], w, true);
+                };
+                sw(1, 0, 1, 2, 3);
+                sw(2, 0, 1, 2, 3);
+                sw(1, 0, 2, 1, 3);
+                const int order[4] = {0, 2, 1, 3};
+                for (int k = 0; k < 4; ++k)
+                    for (uint32_t e = 0; e < 8; ++e)
+                        shuffled[(i + uint32_t(k)) * 8 + e] = v[size_t(order[k])][e];
+            }
+            t.IsTrue(shuffled[1] == 2 && shuffled[2] == 8 && shuffled[8] == 4 && shuffled[16] == 1 && shuffled[32] == 32,
+                     "the emulated shuffle is clutTableT16I8");
+            const uint32_t cbp16 = 2200;
+            for (uint32_t h = 0; h < 256; ++h)
+            {
+                const uint32_t v = (h % 37 == 0) ? 0u : (h * 0x0123u + 0x8001u * (h & 1)) & 0xffff;
+                vram[cbp16 * 256 + h * 2] = uint8_t(v);
+                vram[cbp16 * 256 + h * 2 + 1] = uint8_t(v >> 8);
+            }
+            const Tex0 clut16 = Tex0::decode((uint64_t(PSM_T8) << 20) | (uint64_t(cbp16) << 37) | (uint64_t(PSM_CT16) << 51) |
+                                             (uint64_t(1) << 61));
+            std::vector<uint32_t> entries;
+            t.IsTrue(paletteFull(vram.data(), clut16, clut16, texa, Texclut(), entries) && entries.size() == 256, "CT16 T8 palette");
+            bool same = true;
+            for (uint32_t i = 0; i < 256; ++i)
+                same = same && entries[i] == exp16(half(cbp16 * 256 + shuffled[i] * 2u), 0x20, 0x7f, 1);
+            t.IsTrue(same, "CT16 T8 palette entries follow the CLUT shuffle, expanded with TEXA");
+            t.Equals(entries[0], 0u, "colour 0 with AEM is clear black");
+            Tex0 clut4 = clut16;
+            clut4.psm = PSM_T4;
+            std::vector<uint32_t> entries4;
+            t.IsTrue(paletteFull(vram.data(), clut4, clut4, texa, Texclut(), entries4) && entries4.size() == 16, "CT16 T4 palette");
+            same = true;
+            for (uint32_t i = 0; i < 16; ++i)
+                same = same && entries4[i] == exp16(half(cbp16 * 256 + shuffled[i] * 2u), 0x20, 0x7f, 1);
+            t.IsTrue(same, "CT16 T4 palette entries");
+            // CSA moves where the entries are kept; a texture with another CSA reads entries never loaded
+            Tex0 csa2 = clut4;
+            csa2.csa = 2;
+            t.IsTrue(paletteFull(vram.data(), csa2, csa2, texa, Texclut(), entries4), "CT16 T4 with the same CSA");
+            t.IsTrue(!paletteFull(vram.data(), clut4, csa2, texa, Texclut(), entries4), "another CSA than the load is not modelled");
+
+            // CSM2: a row of a CT16 or CT32 picture, from (COU * 16, COV), width CBW
+            const Texclut tcl = Texclut::decode(uint64_t(2) | (uint64_t(1) << 6) | (uint64_t(3) << 12));
+            t.IsTrue(tcl.cbw == 2 && tcl.cou == 1 && tcl.cov == 3, "TEXCLUT");
+            Tex0 csm2 = clut16;
+            csm2.csm = 1;
+            t.IsTrue(paletteFull(vram.data(), csm2, csm2, texa, tcl, entries), "CT16 CSM2 palette");
+            same = true;
+            for (uint32_t i = 0; i < 256; ++i)
+                same = same && entries[i] == exp16(half(GSPSMCT16::addrPSMCT16(cbp16, 2, 16 + i, 3)), 0x20, 0x7f, 1);
+            t.IsTrue(same, "CT16 CSM2 entries follow the row, across pages");
+            csm2.cpsm = PSM_CT16S;
+            t.IsTrue(paletteFull(vram.data(), csm2, csm2, texa, tcl, entries), "CT16S CSM2 palette");
+            same = true;
+            for (uint32_t i = 0; i < 256; ++i)
+                same = same && entries[i] == exp16(half(GSPSMCT16::addrPSMCT16S(cbp16, 2, 16 + i, 3)), 0x20, 0x7f, 1);
+            t.IsTrue(same, "CT16S CSM2 entries");
+            Tex0 c32 = clut16;
+            c32.csm = 1;
+            c32.cpsm = PSM_CT32;
+            t.IsTrue(paletteFull(vram.data(), c32, c32, texa, tcl, entries), "CT32 CSM2 palette");
+            same = true;
+            for (uint32_t i = 0; i < 256; ++i)
+                same = same && entries[i] == word(GSPSMCT32::addrPSMCT32(cbp16, 2, 16 + i, 3));
+            t.IsTrue(same, "CT32 CSM2 entries are the row's words as they are");
+            // a CT32 CSM2 palette with CSA 2: the 16-entry groups sit 2 up, and the last loaded group repeats
+            Tex0 c32csa = c32;
+            c32csa.csa = 2;
+            std::vector<uint32_t> loaded = entries;
+            t.IsTrue(paletteFull(vram.data(), c32csa, c32csa, texa, tcl, entries), "CT32 CSM2 palette with CSA");
+            same = true;
+            for (uint32_t i = 0; i < 16 * 14; ++i)
+                same = same && entries[i] == loaded[i];
+            t.IsTrue(same, "groups 0 to 13 are the loaded groups");
+            same = true;
+            for (uint32_t k = 0; k < 16; ++k)
+                same = same && entries[16 * 14 + k] == loaded[16 * 13 + k] && entries[16 * 15 + k] == loaded[16 * 13 + k];
+            t.IsTrue(same, "groups 14 and 15 repeat the last loaded one");
+            Tex0 read0 = c32;
+            read0.csa = 3;
+            t.IsTrue(paletteFull(vram.data(), c32, read0, texa, tcl, entries), "a texture with a CSA above the load's");
+            t.Equals(entries[0], loaded[48], "group 0 reads the loaded group 3");
+        });
+
         tc.Run("a 2x field keeps its own rows and the fields are woven as at 1x", [](TestCase &t)
         {
             const auto field = [](std::initializer_list<uint8_t> rows)

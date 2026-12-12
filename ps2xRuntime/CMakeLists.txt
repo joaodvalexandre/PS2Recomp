@@ -543,6 +543,20 @@ target_include_directories(ps2_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel
 )
 
+# MKSM: XXH3, the hash PCSX2 names its texture replacement packs with (gs_texture_hash.h); header only.
+include(FetchContent)
+FetchContent_Declare(
+    xxhash
+    GIT_REPOSITORY "https://github.com/Cyan4973/xxHash.git"
+    GIT_TAG "v0.8.3"
+    GIT_SHALLOW TRUE
+)
+FetchContent_GetProperties(xxhash)
+if(NOT xxhash_POPULATED)
+    FetchContent_Populate(xxhash)
+endif()
+target_include_directories(ps2_runtime PUBLIC "${xxhash_SOURCE_DIR}")
+
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
 target_link_libraries(ps2EntryRunner
     PRIVATE
