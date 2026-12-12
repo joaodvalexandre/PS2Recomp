@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_parallel_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/gs_texture_cache.h"
 #include "runtime/gs/gs_texture_hash.h"
 #include "runtime/gs/gs_texture_pack_index.h"
 #include "runtime/gs/gs_texture_replacement_hook.h"
@@ -488,6 +489,7 @@ namespace
         {
             Hd *hd;
             std::string path;
+            const GSTextureCache::FileEntry *cached = nullptr; // MKSM: read from the pack's cache, not decoded
         };
         struct Decoded
         {
@@ -495,7 +497,14 @@ namespace
             std::vector<uint8_t> pixels;
             uint32_t width = 0, height = 0;
             bool ok = false;
+            uint32_t format = 0, levels = 1; // MKSM: a GSTextureCache::Format with its levels; 0: a decoded PNG
+            std::string path;
         };
+        // MKSM: the pack's cache (GSTextureCache, made by the launcher when the pack is installed): pictures ready for
+        // the GPU, compressed and mipmapped, read instead of decoded. PS2X_HD_CACHE=<file> names it, =0 leaves it.
+        GSTextureCache::Reader cache;
+        bool cached = false;
+        uint64_t fromCache = 0;
 
         bool enabled = false;
         std::filesystem::path root;
@@ -575,6 +584,20 @@ namespace
                 return;
             }
             enabled = true;
+            const char *cacheFile = std::getenv("PS2X_HD_CACHE");
+            if (!(cacheFile && std::strcmp(cacheFile, "0") == 0) && !std::getenv("PS2X_HD_SOLID"))
+            {
+                const std::filesystem::path file = cacheFile && *cacheFile ? std::filesystem::path(cacheFile)
+                                                                            : GSTextureCache::pathFor(root);
+                std::string why;
+                cached = cache.open(file, GSTextureCache::fingerprint(index), why);
+                if (cached)
+                    std::printf("[mksm-hd] cache: %zu pictures ready (%llu MB) in %s\n", cache.count(),
+                                (unsigned long long)(cache.dataBytes() >> 20), file.string().c_str());
+                else
+                    std::printf("[mksm-hd] cache not used (%s): %s; the pictures are decoded from the pack\n",
+                                why.c_str(), file.string().c_str());
+            }
             trace = std::getenv("PS2X_HD_TRACE") != nullptr;
             shadowCheck = std::getenv("PS2X_HD_SHADOW_CHECK") != nullptr;
             for (const auto &e : index.entries)
@@ -618,7 +641,17 @@ namespace
                 }
                 Decoded d;
                 d.hd = job.hd;
-                d.ok = ps2xDecodePngRgba8(job.path, d.pixels, d.width, d.height);
+                d.path = job.path;
+                if (job.cached && cache.read(*job.cached, d.pixels)) // MKSM: ready for the GPU, only read
+                {
+                    d.width = job.cached->width;
+                    d.height = job.cached->height;
+                    d.levels = job.cached->levels;
+                    d.format = job.cached->format;
+                    d.ok = true;
+                }
+                else
+                    d.ok = ps2xDecodePngRgba8(job.path, d.pixels, d.width, d.height);
                 std::lock_guard<std::mutex> lock(queueMutex);
                 decoded.push_back(std::move(d));
             }
@@ -979,7 +1012,7 @@ namespace
                         if (r.second)
                         {
                             std::lock_guard<std::mutex> lock(queueMutex);
-                            jobs.push_back({hd, (root / entry->path).string()});
+                            jobs.push_back({hd, (root / entry->path).string(), cached ? cache.find(key) : nullptr});
                             hd->name = entry->path;
                             if (trace)
                                 std::printf("[mksm-hd] match %s tex0 %llx rect %u,%u %ux%u levels %u\n",
@@ -1025,9 +1058,37 @@ namespace
                         d.pixels[i + 3] = 128;
                     }
                 // with a mip chain: a mipmapped draw samples level LOD of the replacement (4x of GS level LOD)
-                const auto info = Vulkan::ImageCreateInfo::immutable_2d_image(d.width, d.height, VK_FORMAT_R8G8B8A8_UNORM, true);
-                Vulkan::ImageInitialData initial = {d.pixels.data(), 0, 0};
-                d.hd->image = device.create_image(info, &initial);
+                if (d.format) // MKSM: from the cache, its levels made ahead
+                {
+                    const auto format = GSTextureCache::Format(d.format);
+                    auto info = Vulkan::ImageCreateInfo::immutable_2d_image(
+                        d.width, d.height, format == GSTextureCache::BC7 ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM);
+                    info.levels = d.levels;
+                    std::vector<Vulkan::ImageInitialData> levels(d.levels);
+                    size_t at = 0;
+                    for (uint32_t l = 0; l < d.levels; ++l)
+                    {
+                        levels[l] = {d.pixels.data() + at, 0, 0};
+                        at += size_t(GSTextureCache::levelBytes(format, GSTextureCache::levelWidth(d.width, l),
+                                                                GSTextureCache::levelHeight(d.height, l)));
+                    }
+                    d.hd->image = device.create_image(info, levels.data());
+                    if (!d.hd->image)
+                    {
+                        // the GPU cannot make it (no BC7): the PNG instead
+                        std::lock_guard<std::mutex> lock(queueMutex);
+                        jobs.push_back({d.hd, d.path, nullptr});
+                        queueReady.notify_one();
+                        continue;
+                    }
+                    ++fromCache;
+                }
+                else
+                {
+                    const auto info = Vulkan::ImageCreateInfo::immutable_2d_image(d.width, d.height, VK_FORMAT_R8G8B8A8_UNORM, true);
+                    Vulkan::ImageInitialData initial = {d.pixels.data(), 0, 0};
+                    d.hd->image = device.create_image(info, &initial);
+                }
                 if (!d.hd->image)
                 {
                     d.hd->state = Hd::Failed;
@@ -1038,7 +1099,7 @@ namespace
                 d.hd->height = d.height;
                 d.hd->state = Hd::Ready;
                 loadedBytes += d.pixels.size();
-                if (++loaded <= 5)
+                if (++loaded <= 5 && !d.format)
                 {
                     uint8_t alphaMax = 0;
                     for (size_t i = 3; i < d.pixels.size(); i += 4)
@@ -1056,11 +1117,11 @@ namespace
                 return;
             lastReport = now;
             std::printf("[mksm-hd] images: replaceable %llu (named %llu, unnamed %llu, in the pack %llu), loaded %llu "
-                        "(%llu MB), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
+                        "(%llu MB, from the cache %llu), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
                         "%llu, differing %llu), drawn %llu (in the pack %llu), known %llu, new %llu; skipped:",
                         (unsigned long long)skips[0], (unsigned long long)named, (unsigned long long)unnamed,
                         (unsigned long long)matched, (unsigned long long)loaded,
-                        (unsigned long long)(loadedBytes >> 20), (unsigned long long)failed,
+                        (unsigned long long)(loadedBytes >> 20), (unsigned long long)fromCache, (unsigned long long)failed,
                         (unsigned long long)bound, (unsigned long long)vramReads, (unsigned long long)shadowNamed,
                         (unsigned long long)shadowChecked, (unsigned long long)shadowMismatches,
                         (unsigned long long)drawnSkips, (unsigned long long)drawnInPack, (unsigned long long)hits,

@@ -11,6 +11,7 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
+#include "runtime/gs/gs_texture_cache.h"
 #include "runtime/gs/gs_texture_hash.h"
 #include "runtime/gs/gs_texture_pack_index.h"
 #include "runtime/gs/gs_texture_replacer.h"
@@ -5347,6 +5348,54 @@ void register_ps2_gs_tests()
             t.IsTrue(tags.key(c, k5) && k5 == k1, "uploaded whole again, the first key");
             tags.forget();
             t.IsTrue(tags.key(c, k6) && k6 != k1, "forgotten (replacements switched off and on), another key");
+        });
+
+        // MKSM: patch 0090: the cache of a pack (its pictures ready for the GPU), written and read back
+        tc.Run("a pack's cache holds its pictures' levels, and is used only for the pack it was made from", [](TestCase &t)
+        {
+            namespace fs = std::filesystem;
+            using namespace GSTextureCache;
+            const fs::path dir = fs::temp_directory_path() / "ps2x_hd_cache_test";
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+            fs::create_directories(dir / "replacements", ec);
+            {
+                std::ofstream(dir / "replacements" / "0123456789abcdef-00000102.png", std::ios::binary) << "x";
+                std::ofstream(dir / "replacements" / "fedcba9876543210-0011223344556677-00000293.png", std::ios::binary) << "yy";
+            }
+            GSTexturePack::PackIndex index;
+            t.IsTrue(GSTexturePack::scanFolder(dir / "replacements", index) && index.entries.size() == 2, "the pack");
+            t.Equals(pathFor(dir / "replacements").filename().string(), std::string("replacements.cache"), "beside the folder");
+            t.Equals(levelCount(256, 64), 9u, "a full chain");
+            t.Equals(unsigned(imageBytes(BC7, 6, 6, levelCount(6, 6))), unsigned(4 * 16 + 16 + 16), "BC7: 4x4 blocks, padded");
+            const uint64_t print = fingerprint(index);
+            Writer w;
+            std::string error;
+            t.IsTrue(w.begin(pathFor(dir / "replacements"), print, error), "begun");
+            const GSTexturePack::Key a = index.entries.begin()->first, b = std::next(index.entries.begin())->first;
+            std::vector<uint8_t> bc7(size_t(imageBytes(BC7, 8, 4, levelCount(8, 4))), 0x11);
+            std::vector<uint8_t> rgba(size_t(imageBytes(RGBA8, 2, 2, 2)), 0x22);
+            rgba[0] = 0x33;
+            t.IsTrue(w.add(a, BC7, 8, 4, levelCount(8, 4), bc7), "a BC7 picture");
+            t.IsTrue(w.add(b, RGBA8, 2, 2, 2, rgba), "an RGBA picture");
+            t.IsTrue(!w.add(b, RGBA8, 2, 2, 2, bc7), "the data of another size refused");
+            t.IsTrue(w.finish(error), "finished");
+            Reader r;
+            t.IsTrue(r.open(pathFor(dir / "replacements"), print, error) && r.count() == 2, "read back");
+            const FileEntry *e = r.find(b);
+            std::vector<uint8_t> data;
+            t.IsTrue(e && e->format == RGBA8 && e->width == 2 && e->levels == 2 && r.read(*e, data) && data == rgba,
+                     "its data as written");
+            e = r.find(a);
+            t.IsTrue(e && e->format == BC7 && r.read(*e, data) && data == bc7, "the other's");
+            Reader stale;
+            t.IsTrue(!stale.open(pathFor(dir / "replacements"), print + 1, error), "another state of the pack: not used");
+            fs::last_write_time(dir / "replacements" / "0123456789abcdef-00000102.png",
+                                fs::last_write_time(dir / "replacements" / "0123456789abcdef-00000102.png") + std::chrono::hours(1), ec);
+            GSTexturePack::PackIndex changed;
+            GSTexturePack::scanFolder(dir / "replacements", changed);
+            t.IsTrue(fingerprint(changed) != print, "a picture written again changes the fingerprint");
+            fs::remove_all(dir, ec);
         });
 
         // MKSM: patch 0089: the states of the blocks (where a texture is named from) and the copy of GS memory

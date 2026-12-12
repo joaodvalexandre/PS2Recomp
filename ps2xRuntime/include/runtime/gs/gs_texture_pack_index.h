@@ -226,6 +226,7 @@ namespace GSTexturePack
         bool inZip = false;
         bool dds = false;
         uint64_t size = 0;          // bytes on disk, or the entry's uncompressed size
+        int64_t time = 0;           // MKSM: folder only, the file's last write time (the cache's fingerprint)
         uint64_t compressedSize = 0; // zip only
         uint16_t method = 0;        // zip only: 0 stored, 8 deflated
         uint64_t localHeaderOffset = 0; // zip only
@@ -298,6 +299,7 @@ namespace GSTexturePack
                 continue;
             Entry info;
             info.size = uint64_t(it->file_size(e2));
+            info.time = int64_t(it->last_write_time(e2).time_since_epoch().count());
             std::string rel;
             try
             {
