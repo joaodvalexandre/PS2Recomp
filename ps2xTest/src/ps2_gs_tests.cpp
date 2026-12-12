@@ -22,6 +22,7 @@
 #include "ps2_host_pacing.h"
 
 #include <algorithm>
+#include <sstream>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -5396,6 +5397,29 @@ void register_ps2_gs_tests()
             GSTexturePack::scanFolder(dir / "replacements", changed);
             t.IsTrue(fingerprint(changed) != print, "a picture written again changes the fingerprint");
             fs::remove_all(dir, ec);
+        });
+
+        // MKSM: patch 0091: the pictures used in each scene, learned and read back to load them ahead
+        tc.Run("the pictures a scene used are learned once and read back for the pack as it is", [](TestCase &t)
+        {
+            using namespace GSTextureCache;
+            GSTexturePack::PackIndex index;
+            GSTexturePack::Entry info;
+            t.IsTrue(index.addFile("0123456789abcdef-00000102.png", info), "a picture");
+            t.IsTrue(index.addFile("fedcba9876543210-0011223344556677-00000293.png", info), "another");
+            const GSTexturePack::Key a = index.entries.begin()->first, b = std::next(index.entries.begin())->first;
+            t.Equals(Scenes::pathFor("Packs/replacements/").filename().string(), std::string("replacements.scenes"), "beside the pack");
+            Scenes learned;
+            std::ostringstream file;
+            t.IsTrue(learned.learn(0x65, a, &file) && learned.learn(0x65, b, &file) && learned.learn(3, a, &file), "learned");
+            t.IsTrue(!learned.learn(0x65, a, &file), "once per scene");
+            GSTexturePack::Key gone = a;
+            gone.texHash ^= 1;
+            learned.learn(3, gone, &file); // a picture the pack no longer has
+            Scenes read;
+            std::istringstream in(file.str() + "not a line\n");
+            t.Equals(unsigned(read.read(in, index)), 3u, "read back, the picture not in the pack left out");
+            t.IsTrue(read.find(0x65) && read.find(0x65)->size() == 2 && read.find(3)->count(a) && !read.find(7), "by scene");
         });
 
         // MKSM: patch 0089: the states of the blocks (where a texture is named from) and the copy of GS memory

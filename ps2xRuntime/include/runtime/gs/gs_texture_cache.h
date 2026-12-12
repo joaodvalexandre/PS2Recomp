@@ -21,6 +21,8 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -114,6 +116,60 @@ namespace GSTextureCache
         p += ".cache";
         return p;
     }
+
+    // MKSM: the pictures used in each scene of the game (a room, a menu), learned while it plays and kept beside the pack
+    // (`<folder>.scenes`, a line "scene tex clut bits width height" in hex for each), so that entering a scene again loads
+    // them ahead. Keys the pack no longer has are left out when read.
+    struct Scenes
+    {
+        std::map<unsigned, std::set<GSTexturePack::Key>> keys;
+
+        static std::filesystem::path pathFor(const std::filesystem::path &packFolder)
+        {
+            std::filesystem::path p = packFolder;
+            if (!p.has_filename())
+                p = p.parent_path();
+            p += ".scenes";
+            return p;
+        }
+
+        // Reads the lines of a file; returns how many pictures were read.
+        size_t read(std::istream &in, const GSTexturePack::PackIndex &index)
+        {
+            size_t n = 0;
+            std::string line;
+            while (std::getline(in, line))
+            {
+                std::istringstream fields(line);
+                unsigned scene = 0;
+                GSTexturePack::Key k;
+                if (fields >> std::hex >> scene >> k.texHash >> k.clutHash >> k.bits >> k.regionWidth >> k.regionHeight &&
+                    index.find(k) && keys[scene].insert(k).second)
+                    ++n;
+            }
+            return n;
+        }
+
+        // A picture used in a scene; true (and its line written to `out`) when it is new there.
+        bool learn(unsigned scene, const GSTexturePack::Key &k, std::ostream *out)
+        {
+            if (!keys[scene].insert(k).second)
+                return false;
+            if (out)
+            {
+                *out << std::hex << scene << ' ' << k.texHash << ' ' << k.clutHash << ' ' << k.bits << ' '
+                     << k.regionWidth << ' ' << k.regionHeight << std::dec << '\n';
+                out->flush();
+            }
+            return true;
+        }
+
+        const std::set<GSTexturePack::Key> *find(unsigned scene) const
+        {
+            const auto it = keys.find(scene);
+            return it == keys.end() ? nullptr : &it->second;
+        }
+    };
 
     // Writes a cache: begin(), add() for each picture (from any thread, one at a time inside), finish().
     class Writer

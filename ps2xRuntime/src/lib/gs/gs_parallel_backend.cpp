@@ -25,6 +25,7 @@
 #include <chrono>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -115,6 +116,12 @@ namespace
 {
     std::atomic<bool> g_textureReplacementsOn{true};
     std::atomic<bool> g_textureReplacementsAvailable{false};
+    std::atomic<unsigned> g_textureScene{~0u}; // MKSM: ps2xTextureReplacementsScene
+}
+
+void ps2xTextureReplacementsScene(unsigned scene)
+{
+    g_textureScene.store(scene, std::memory_order_relaxed);
 }
 
 void ps2xSetTextureReplacements(bool on)
@@ -484,6 +491,8 @@ namespace
             uint32_t width = 0, height = 0;
             std::string name;      // diagnostic (PS2X_HD_TRACE)
             uint64_t binds = 0, cookies = 0;
+            GSTexturePack::Key key; // MKSM: its name in the pack
+            unsigned scene = ~0u;   // MKSM: the scene it was last used in
         };
         struct Job
         {
@@ -505,6 +514,13 @@ namespace
         GSTextureCache::Reader cache;
         bool cached = false;
         uint64_t fromCache = 0;
+        // MKSM: the pictures used in each scene (ps2xTextureReplacementsScene), learned as they are used and kept beside
+        // the pack (<folder>.scenes, a line "scene tex clut bits width height" in hex for each); entering a scene queues
+        // the ones it used before, so they load during its loading screen instead of when first drawn.
+        GSTextureCache::Scenes scenes;
+        std::ofstream scenesOut;
+        unsigned scene = ~0u;
+        uint64_t preloaded = 0;
 
         bool enabled = false;
         std::filesystem::path root;
@@ -598,6 +614,7 @@ namespace
                     std::printf("[mksm-hd] cache not used (%s): %s; the pictures are decoded from the pack\n",
                                 why.c_str(), file.string().c_str());
             }
+            openScenes();
             trace = std::getenv("PS2X_HD_TRACE") != nullptr;
             shadowCheck = std::getenv("PS2X_HD_SHADOW_CHECK") != nullptr;
             for (const auto &e : index.entries)
@@ -609,6 +626,65 @@ namespace
             g_textureReplacementsAvailable.store(true, std::memory_order_relaxed);
             std::printf("[mksm-hd] replacements: %zu pictures in %s (%zu files, %zu not named as PCSX2 names)\n",
                         index.entries.size(), folder, index.filesSeen, index.unparsed);
+        }
+
+        void openScenes()
+        {
+            const std::filesystem::path file = GSTextureCache::Scenes::pathFor(root);
+            size_t lines = 0;
+            {
+                std::ifstream in(file);
+                lines = scenes.read(in, index);
+            }
+            scenesOut.open(file, std::ios::app);
+            std::printf("[mksm-hd] scenes: %zu learned (%zu pictures) in %s\n", scenes.keys.size(), lines, file.string().c_str());
+        }
+
+        // A picture of the pack as an image to load (queued once).
+        Hd *request(const GSTexturePack::Key &key, const GSTexturePack::Entry &entry)
+        {
+            const auto r = images.try_emplace(key);
+            Hd *hd = &r.first->second;
+            if (r.second)
+            {
+                hd->key = key;
+                hd->name = entry.path;
+                std::lock_guard<std::mutex> lock(queueMutex);
+                jobs.push_back({hd, (root / entry.path).string(), cached ? cache.find(key) : nullptr});
+                queueReady.notify_one();
+            }
+            return hd;
+        }
+
+        // The scene the game entered: the pictures it used there before, queued now.
+        void enterScene()
+        {
+            const unsigned now = g_textureScene.load(std::memory_order_relaxed);
+            if (now == scene)
+                return;
+            scene = now;
+            const std::set<GSTexturePack::Key> *keys = scenes.find(scene);
+            if (!keys)
+                return;
+            size_t queued = 0;
+            for (const GSTexturePack::Key &k : *keys)
+                if (!images.count(k))
+                    if (const GSTexturePack::Entry *e = index.find(k); e && !e->dds)
+                    {
+                        request(k, *e);
+                        ++queued;
+                    }
+            preloaded += queued;
+            std::printf("[mksm-hd] scene %u: %zu pictures used there before, %zu queued\n", scene, keys->size(), queued);
+        }
+
+        // A picture used in the scene it is in: learned for that scene.
+        void usedInScene(Hd *hd)
+        {
+            if (hd->scene == scene || scene == ~0u)
+                return;
+            hd->scene = scene;
+            scenes.learn(scene, hd->key, scenesOut ? &scenesOut : nullptr);
         }
 
         void close()
@@ -1007,19 +1083,12 @@ namespace
                     if (entry && !entry->dds)
                     {
                         ++matched;
-                        const auto r = images.try_emplace(key);
-                        hd = &r.first->second;
-                        if (r.second)
-                        {
-                            std::lock_guard<std::mutex> lock(queueMutex);
-                            jobs.push_back({hd, (root / entry->path).string(), cached ? cache.find(key) : nullptr});
-                            hd->name = entry->path;
-                            if (trace)
-                                std::printf("[mksm-hd] match %s tex0 %llx rect %u,%u %ux%u levels %u\n",
-                                            entry->path.c_str(), (unsigned long long)c.regs[0], c.rect[0], c.rect[1],
-                                            c.rect[2], c.rect[3], c.rect[4]);
-                            queueReady.notify_one();
-                        }
+                        const bool fresh = !images.count(key);
+                        hd = request(key, *entry);
+                        if (fresh && trace)
+                            std::printf("[mksm-hd] match %s tex0 %llx rect %u,%u %ux%u levels %u\n",
+                                        entry->path.c_str(), (unsigned long long)c.regs[0], c.rect[0], c.rect[1],
+                                        c.rect[2], c.rect[3], c.rect[4]);
                     }
                     if (p.keyed)
                         results[p.key] = hd;
@@ -1028,6 +1097,7 @@ namespace
                 {
                     cookies[c.cookie] = hd;
                     ++hd->cookies;
+                    usedInScene(hd); // MKSM
                 }
             }
             pending.clear();
@@ -1036,6 +1106,7 @@ namespace
         // Makes the decoded pictures GPU images (GS thread).
         void upload(Vulkan::Device &device)
         {
+            enterScene(); // MKSM
             std::vector<Decoded> ready;
             {
                 std::lock_guard<std::mutex> lock(queueMutex);
@@ -1117,11 +1188,12 @@ namespace
                 return;
             lastReport = now;
             std::printf("[mksm-hd] images: replaceable %llu (named %llu, unnamed %llu, in the pack %llu), loaded %llu "
-                        "(%llu MB, from the cache %llu), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
+                        "(%llu MB, from the cache %llu, ahead %llu), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
                         "%llu, differing %llu), drawn %llu (in the pack %llu), known %llu, new %llu; skipped:",
                         (unsigned long long)skips[0], (unsigned long long)named, (unsigned long long)unnamed,
                         (unsigned long long)matched, (unsigned long long)loaded,
-                        (unsigned long long)(loadedBytes >> 20), (unsigned long long)fromCache, (unsigned long long)failed,
+                        (unsigned long long)(loadedBytes >> 20), (unsigned long long)fromCache, (unsigned long long)preloaded,
+                        (unsigned long long)failed,
                         (unsigned long long)bound, (unsigned long long)vramReads, (unsigned long long)shadowNamed,
                         (unsigned long long)shadowChecked, (unsigned long long)shadowMismatches,
                         (unsigned long long)drawnSkips, (unsigned long long)drawnInPack, (unsigned long long)hits,

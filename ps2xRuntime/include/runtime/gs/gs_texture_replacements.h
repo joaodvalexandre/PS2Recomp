@@ -6,5 +6,8 @@
 
 void ps2xSetTextureReplacements(bool on);
 bool ps2xTextureReplacementsAvailable(); // the GPU backend opened a pack (PS2X_HD_TEXTURES named one with pictures)
+// MKSM: the scene the game is in (a room, a menu; any number the game's module chooses): the pictures used in a scene
+// are learned (kept beside the pack, <folder>.scenes) and loaded ahead the next time it is entered.
+void ps2xTextureReplacementsScene(unsigned scene);
 
 #endif
