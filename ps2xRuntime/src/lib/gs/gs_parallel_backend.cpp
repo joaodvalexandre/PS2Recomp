@@ -7,6 +7,7 @@
 #include "runtime/gs/gs_texture_replacement_hook.h"
 #include "runtime/gs/gs_texture_replacer.h"
 #include "runtime/gs/gs_texture_replacements.h"
+#include "runtime/gs/gs_texture_residency.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_log.h"
 #include "context.hpp"
@@ -486,13 +487,14 @@ namespace
     {
         struct Hd
         {
-            enum State : uint8_t { Loading, Ready, Failed } state = Loading;
+            enum State : uint8_t { Loading, Ready, Failed, Released } state = Loading; // MKSM: Released (patch 0093)
             Vulkan::ImageHandle image;
             uint32_t width = 0, height = 0;
             std::string name;      // diagnostic (PS2X_HD_TRACE)
             uint64_t binds = 0, cookies = 0;
             GSTexturePack::Key key; // MKSM: its name in the pack
             unsigned scene = ~0u;   // MKSM: the scene it was last used in
+            uint64_t bytes = 0, lastUsed = 0; // MKSM: its GPU memory, when it was last drawn or loaded (clockMs)
         };
         struct Job
         {
@@ -521,6 +523,11 @@ namespace
         std::ofstream scenesOut;
         unsigned scene = ~0u;
         uint64_t preloaded = 0;
+        // MKSM: the pictures idle longest released from GPU memory (GSTextureResidency): over a budget, or idle for
+        // minutes in another scene; loaded again when drawn or when their scene is entered.
+        GSTextureResidency::Policy residency;
+        uint64_t clockMs = 0, lastResidencyCheck = 0, residentBytes = 0, released = 0, reloaded = 0;
+        const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 
         bool enabled = false;
         std::filesystem::path root;
@@ -615,6 +622,7 @@ namespace
                                 why.c_str(), file.string().c_str());
             }
             openScenes();
+            residency = GSTextureResidency::policyFromEnvironment(); // MKSM
             trace = std::getenv("PS2X_HD_TRACE") != nullptr;
             shadowCheck = std::getenv("PS2X_HD_SHADOW_CHECK") != nullptr;
             for (const auto &e : index.entries)
@@ -673,14 +681,66 @@ namespace
                 return;
             size_t queued = 0;
             for (const GSTexturePack::Key &k : *keys)
-                if (!images.count(k))
+            {
+                const auto it = images.find(k);
+                if (it == images.end())
+                {
                     if (const GSTexturePack::Entry *e = index.find(k); e && !e->dds)
                     {
                         request(k, *e);
                         ++queued;
                     }
+                }
+                else if (it->second.state == Hd::Released) // MKSM: released from GPU memory, loaded again
+                {
+                    reload(&it->second);
+                    ++queued;
+                }
+            }
             preloaded += queued;
             std::printf("[mksm-hd] scene %u: %zu pictures used there before, %zu queued\n", scene, keys->size(), queued);
+        }
+
+        // MKSM: a picture released from GPU memory, queued to load again.
+        void reload(Hd *hd)
+        {
+            hd->state = Hd::Loading;
+            ++reloaded;
+            std::lock_guard<std::mutex> lock(queueMutex);
+            jobs.push_back({hd, (root / hd->name).string(), cached ? cache.find(hd->key) : nullptr});
+            queueReady.notify_one();
+        }
+
+        // MKSM: releases the pictures GSTextureResidency picks (GS thread, every 2 s). paraLLEl-GS holds the images a
+        // render pass samples until the GPU is done with them, so the handle is let go at once.
+        void releaseIdle()
+        {
+            if (clockMs - lastResidencyCheck < 2000)
+                return;
+            lastResidencyCheck = clockMs;
+            const std::set<GSTexturePack::Key> *inScene = scenes.find(scene);
+            std::vector<GSTextureResidency::Picture> resident;
+            std::vector<Hd *> byId;
+            for (auto &im : images)
+                if (im.second.state == Hd::Ready)
+                {
+                    resident.push_back({byId.size(), im.second.bytes, im.second.lastUsed, inScene && inScene->count(im.first)});
+                    byId.push_back(&im.second);
+                }
+            const std::vector<size_t> out = GSTextureResidency::chooseReleases(std::move(resident), clockMs, residency);
+            uint64_t freed = 0;
+            for (size_t id : out)
+            {
+                Hd *hd = byId[id];
+                hd->image.reset();
+                hd->state = Hd::Released;
+                residentBytes -= std::min(residentBytes, hd->bytes);
+                freed += hd->bytes;
+            }
+            released += out.size();
+            if (!out.empty() && trace)
+                std::printf("[mksm-hd] released %zu pictures (%llu MB), %llu MB in GPU memory\n", out.size(),
+                            (unsigned long long)(freed >> 20), (unsigned long long)(residentBytes >> 20));
         }
 
         // A picture used in the scene it is in: learned for that scene.
@@ -983,7 +1043,12 @@ namespace
             if (!self.wasOn)
                 return {};
             const auto it = self.cookies.find(cookie);
-            if (it == self.cookies.end() || it->second->state != Hd::Ready)
+            if (it == self.cookies.end())
+                return {};
+            it->second->lastUsed = self.clockMs; // MKSM
+            if (it->second->state == Hd::Released) // MKSM: released from GPU memory: the original until loaded again
+                self.reload(it->second);
+            if (it->second->state != Hd::Ready)
                 return {};
             ++self.bound;
             ++it->second->binds;
@@ -1111,6 +1176,7 @@ namespace
         // Makes the decoded pictures GPU images (GS thread).
         void upload(Vulkan::Device &device)
         {
+            clockMs = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count()); // MKSM
             enterScene(); // MKSM
             std::vector<Decoded> ready;
             {
@@ -1174,6 +1240,9 @@ namespace
                 d.hd->width = d.width;
                 d.hd->height = d.height;
                 d.hd->state = Hd::Ready;
+                d.hd->bytes = d.format ? d.pixels.size() : d.pixels.size() / 3 * 4; // MKSM: a PNG gets its mips on the GPU
+                d.hd->lastUsed = clockMs;
+                residentBytes += d.hd->bytes;
                 loadedBytes += d.pixels.size();
                 if (++loaded <= 5 && !d.format)
                 {
@@ -1183,6 +1252,7 @@ namespace
                     std::printf("[mksm-hd] loaded %ux%u (alpha up to %u)\n", d.width, d.height, unsigned(alphaMax));
                 }
             }
+            releaseIdle(); // MKSM
             report();
         }
 
@@ -1193,11 +1263,12 @@ namespace
                 return;
             lastReport = now;
             std::printf("[mksm-hd] images: replaceable %llu (named %llu, unnamed %llu, in the pack %llu), loaded %llu "
-                        "(%llu MB, from the cache %llu, ahead %llu), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
+                        "(%llu MB, from the cache %llu, ahead %llu, again %llu), in GPU memory %llu MB (released %llu), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
                         "%llu, differing %llu), drawn %llu (in the pack %llu), known %llu, new %llu; skipped:",
                         (unsigned long long)skips[0], (unsigned long long)named, (unsigned long long)unnamed,
                         (unsigned long long)matched, (unsigned long long)loaded,
                         (unsigned long long)(loadedBytes >> 20), (unsigned long long)fromCache, (unsigned long long)preloaded,
+                        (unsigned long long)reloaded, (unsigned long long)(residentBytes >> 20), (unsigned long long)released,
                         (unsigned long long)failed,
                         (unsigned long long)bound, (unsigned long long)vramReads, (unsigned long long)shadowNamed,
                         (unsigned long long)shadowChecked, (unsigned long long)shadowMismatches,

@@ -15,6 +15,7 @@
 #include "runtime/gs/gs_texture_hash.h"
 #include "runtime/gs/gs_texture_pack_index.h"
 #include "runtime/gs/gs_texture_replacer.h"
+#include "runtime/gs/gs_texture_residency.h"
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 #include "ps2_host_aspect.h"
@@ -5420,6 +5421,38 @@ void register_ps2_gs_tests()
             std::istringstream in(file.str() + "not a line\n");
             t.Equals(unsigned(read.read(in, index)), 3u, "read back, the picture not in the pack left out");
             t.IsTrue(read.find(0x65) && read.find(0x65)->size() == 2 && read.find(3)->count(a) && !read.find(7), "by scene");
+        });
+
+        // MKSM: patch 0093: the replacement pictures released from GPU memory
+        tc.Run("the pictures idle longest are released over the budget, the scene's last, recent ones never", [](TestCase &t)
+        {
+            using namespace GSTextureResidency;
+            const uint64_t MB = uint64_t(1) << 20;
+            Policy policy;
+            policy.budget = 100 * MB;
+            policy.target = 80 * MB;
+            policy.minIdle = 5000;
+            policy.maxIdle = 300000;
+            const uint64_t now = 1000000;
+            std::vector<Picture> under = {{0, 40 * MB, now - 60000, false}, {1, 40 * MB, now - 1000, false}};
+            t.IsTrue(chooseReleases(under, now, policy).empty(), "under the budget, nothing idle for long: kept");
+            std::vector<Picture> over = {{0, 30 * MB, now - 20000, true},  // in the scene, idle longest
+                                         {1, 30 * MB, now - 10000, false},
+                                         {2, 30 * MB, now - 15000, false},
+                                         {3, 30 * MB, now - 100, false}}; // drawn just now
+            std::vector<size_t> out = chooseReleases(over, now, policy);
+            t.Equals(out.size(), size_t(2), "120 MB down to 80: two of 30 MB");
+            t.IsTrue(out.size() == 2 && out[0] == 2 && out[1] == 1, "outside the scene first, the longest idle first");
+            over[2].lastUsed = over[1].lastUsed = now - 1000;
+            out = chooseReleases(over, now, policy);
+            t.IsTrue(out.size() == 1 && out[0] == 0, "then the scene's, never one drawn in the last seconds");
+            std::vector<Picture> old = {{0, 1 * MB, now - 400000, false}, {1, 1 * MB, now - 400000, true}};
+            out = chooseReleases(old, now, policy);
+            t.IsTrue(out.size() == 1 && out[0] == 0, "idle for minutes outside the scene: released under the budget too");
+            policy.maxIdle = 0;
+            t.IsTrue(chooseReleases(old, now, policy).empty(), "maxIdle 0: only over the budget");
+            std::vector<Picture> huge = {{0, uint64_t(64) << 30, now - 60000, false}};
+            t.IsTrue(chooseReleases(huge, now, Policy{}).empty(), "no budget by default: only idleness releases");
         });
 
         // MKSM: patch 0089: the states of the blocks (where a texture is named from) and the copy of GS memory
