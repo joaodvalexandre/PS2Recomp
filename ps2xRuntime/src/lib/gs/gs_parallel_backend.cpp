@@ -34,6 +34,11 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#ifndef _WIN32
+#include <fcntl.h> // MKSM: patch 0095, the HD cache mapped into memory
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -516,6 +521,112 @@ namespace
         GSTextureCache::Reader cache;
         bool cached = false;
         uint64_t fromCache = 0;
+        std::atomic<uint64_t> cacheReads{0}, cacheReadMicros{0}; // MKSM: patch 0095, the time the pictures took to read
+
+        // MKSM: patch 0095: the pack's cache kept in memory. The file is mapped and read ahead whole on a thread of low
+        // priority (HdCacheReadAhead), so the pictures are copied from memory when they are needed; the pages are the
+        // system's file cache, which Windows can still reclaim. PS2X_HD_CACHE_MEMORY=0 reads them from the file.
+        struct CacheMemory
+        {
+            const uint8_t *base = nullptr;
+            uint64_t size = 0;
+#ifdef _WIN32
+            HANDLE file = INVALID_HANDLE_VALUE, mapping = nullptr;
+#else
+            int fd = -1;
+#endif
+            std::thread readAhead;
+            std::atomic<bool> stop{false};
+
+            bool open(const std::filesystem::path &path)
+            {
+                std::error_code error;
+                size = std::filesystem::file_size(path, error);
+                if (error || !size)
+                    return false;
+#ifdef _WIN32
+                file = CreateFileW(path.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file == INVALID_HANDLE_VALUE)
+                    return false;
+                mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                if (mapping)
+                    base = static_cast<const uint8_t *>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+#else
+                fd = ::open(path.c_str(), O_RDONLY);
+                if (fd >= 0)
+                {
+                    void *view = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+                    base = view == MAP_FAILED ? nullptr : static_cast<const uint8_t *>(view);
+                }
+#endif
+                if (!base)
+                {
+                    close();
+                    return false;
+                }
+                readAhead = std::thread([this] { readWhole(); });
+                return true;
+            }
+
+            void readWhole()
+            {
+                const auto started = std::chrono::steady_clock::now();
+#ifdef _WIN32
+                SetThreadDescription(GetCurrentThread(), L"HdCacheReadAhead");
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                // the system reads the file in large requests (Windows 8 and later)
+                struct Range // WIN32_MEMORY_RANGE_ENTRY
+                {
+                    void *address;
+                    SIZE_T bytes;
+                };
+                using Prefetch = BOOL(WINAPI *)(HANDLE, ULONG_PTR, Range *, ULONG);
+                if (auto prefetch = reinterpret_cast<Prefetch>(
+                        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "PrefetchVirtualMemory")))
+                {
+                    Range range{const_cast<uint8_t *>(base), SIZE_T(size)};
+                    prefetch(GetCurrentProcess(), 1, &range, 0);
+                }
+#else
+                madvise(const_cast<uint8_t *>(base), size, MADV_WILLNEED);
+#endif
+                // every page touched once: in memory when the game needs it
+                uint64_t sum = 0;
+                for (uint64_t at = 0; at < size && !stop.load(std::memory_order_relaxed); at += 4096)
+                    sum += static_cast<const volatile uint8_t *>(base)[at];
+                if (stop.load(std::memory_order_relaxed))
+                    return;
+                const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                std::printf("[mksm-hd] cache in memory: %llu MB read ahead in %.1f s (%u)\n",
+                            (unsigned long long)(size >> 20), seconds, unsigned(sum & 1));
+                std::fflush(stdout);
+            }
+
+            void close()
+            {
+                stop = true;
+                if (readAhead.joinable())
+                    readAhead.join();
+#ifdef _WIN32
+                if (base)
+                    UnmapViewOfFile(base);
+                if (mapping)
+                    CloseHandle(mapping);
+                if (file != INVALID_HANDLE_VALUE)
+                    CloseHandle(file);
+                mapping = nullptr;
+                file = INVALID_HANDLE_VALUE;
+#else
+                if (base)
+                    munmap(const_cast<uint8_t *>(base), size);
+                if (fd >= 0)
+                    ::close(fd);
+                fd = -1;
+#endif
+                base = nullptr;
+            }
+        } cacheMemory;
         // MKSM: the pictures used in each scene (ps2xTextureReplacementsScene), learned as they are used and kept beside
         // the pack (<folder>.scenes, a line "scene tex clut bits width height" in hex for each); entering a scene queues
         // the ones it used before, so they load during its loading screen instead of when first drawn.
@@ -615,8 +726,14 @@ namespace
                 std::string why;
                 cached = cache.open(file, GSTextureCache::fingerprint(index), why);
                 if (cached)
+                {
                     std::printf("[mksm-hd] cache: %zu pictures ready (%llu MB) in %s\n", cache.count(),
                                 (unsigned long long)(cache.dataBytes() >> 20), file.string().c_str());
+                    // MKSM: patch 0095: kept in memory, read ahead
+                    const char *memory = std::getenv("PS2X_HD_CACHE_MEMORY");
+                    if (!(memory && std::strcmp(memory, "0") == 0) && cacheMemory.open(file))
+                        cache.useMemory(cacheMemory.base, cacheMemory.size);
+                }
                 else
                     std::printf("[mksm-hd] cache not used (%s): %s; the pictures are decoded from the pack\n",
                                 why.c_str(), file.string().c_str());
@@ -764,6 +881,8 @@ namespace
             queueReady.notify_all();
             if (worker.joinable())
                 worker.join();
+            cache.useMemory(nullptr, 0); // MKSM: patch 0095
+            cacheMemory.close();
             enabled = false;
         }
 
@@ -783,8 +902,13 @@ namespace
                 Decoded d;
                 d.hd = job.hd;
                 d.path = job.path;
+                const auto readStarted = std::chrono::steady_clock::now();
                 if (job.cached && cache.read(*job.cached, d.pixels)) // MKSM: ready for the GPU, only read
                 {
+                    cacheReads.fetch_add(1, std::memory_order_relaxed); // MKSM: patch 0095
+                    cacheReadMicros.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                           std::chrono::steady_clock::now() - readStarted).count()),
+                                              std::memory_order_relaxed);
                     d.width = job.cached->width;
                     d.height = job.cached->height;
                     d.levels = job.cached->levels;
@@ -1263,11 +1387,12 @@ namespace
                 return;
             lastReport = now;
             std::printf("[mksm-hd] images: replaceable %llu (named %llu, unnamed %llu, in the pack %llu), loaded %llu "
-                        "(%llu MB, from the cache %llu, ahead %llu, again %llu), in GPU memory %llu MB (released %llu), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
+                        "(%llu MB, from the cache %llu in %llu ms, ahead %llu, again %llu), in GPU memory %llu MB (released %llu), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
                         "%llu, differing %llu), drawn %llu (in the pack %llu), known %llu, new %llu; skipped:",
                         (unsigned long long)skips[0], (unsigned long long)named, (unsigned long long)unnamed,
                         (unsigned long long)matched, (unsigned long long)loaded,
-                        (unsigned long long)(loadedBytes >> 20), (unsigned long long)fromCache, (unsigned long long)preloaded,
+                        (unsigned long long)(loadedBytes >> 20), (unsigned long long)fromCache,
+                        (unsigned long long)(cacheReadMicros.load(std::memory_order_relaxed) / 1000), (unsigned long long)preloaded,
                         (unsigned long long)reloaded, (unsigned long long)(residentBytes >> 20), (unsigned long long)released,
                         (unsigned long long)failed,
                         (unsigned long long)bound, (unsigned long long)vramReads, (unsigned long long)shadowNamed,

@@ -310,9 +310,22 @@ namespace GSTextureCache
             return it == entries_.end() ? nullptr : &it->second;
         }
 
+        // MKSM: patch 0095: the cache file in memory (mapped by the caller, the whole file from its first byte): the
+        // pictures are copied from it instead of read from the file.
+        void useMemory(const uint8_t *base, uint64_t size)
+        {
+            memory_ = base;
+            memorySize_ = size;
+        }
+
         // Reads a picture's data (one thread at a time per Reader).
         bool read(const FileEntry &e, std::vector<uint8_t> &data)
         {
+            if (memory_ && e.offset + e.size <= memorySize_) // MKSM: patch 0095
+            {
+                data.assign(memory_ + e.offset, memory_ + e.offset + e.size);
+                return true;
+            }
             if (!in_.is_open())
                 in_.open(path_, std::ios::binary);
             data.resize(size_t(e.size));
@@ -330,6 +343,8 @@ namespace GSTextureCache
         std::map<GSTexturePack::Key, FileEntry> entries_;
         std::ifstream in_;
         uint64_t dataBytes_ = 0;
+        const uint8_t *memory_ = nullptr; // MKSM: patch 0095
+        uint64_t memorySize_ = 0;
     };
 }
 

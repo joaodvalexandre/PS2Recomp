@@ -5390,6 +5390,21 @@ void register_ps2_gs_tests()
                      "its data as written");
             e = r.find(a);
             t.IsTrue(e && e->format == BC7 && r.read(*e, data) && data == bc7, "the other's");
+            {
+                // MKSM: patch 0095: the file in memory, the pictures copied from it
+                std::ifstream whole(pathFor(dir / "replacements"), std::ios::binary);
+                const std::vector<uint8_t> memory((std::istreambuf_iterator<char>(whole)), std::istreambuf_iterator<char>());
+                std::vector<uint8_t> copy = memory;
+                r.useMemory(copy.data(), copy.size());
+                copy[size_t(e->offset)] = 0x5a; // read from memory, not from the file
+                std::vector<uint8_t> fromMemory;
+                t.IsTrue(r.read(*e, fromMemory) && fromMemory.size() == bc7.size() && fromMemory[0] == 0x5a &&
+                             std::equal(fromMemory.begin() + 1, fromMemory.end(), bc7.begin() + 1),
+                         "a picture copied from the cache in memory");
+                r.useMemory(copy.data(), e->offset); // memory shorter than the picture: from the file
+                t.IsTrue(r.read(*e, fromMemory) && fromMemory == bc7, "past the memory given: read from the file");
+                r.useMemory(nullptr, 0);
+            }
             Reader stale;
             t.IsTrue(!stale.open(pathFor(dir / "replacements"), print + 1, error), "another state of the pack: not used");
             fs::last_write_time(dir / "replacements" / "0123456789abcdef-00000102.png",
