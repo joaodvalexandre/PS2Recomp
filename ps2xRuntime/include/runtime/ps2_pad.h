@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 class PSPadBackend
 {
@@ -12,6 +13,11 @@ public:
 
     bool readState(int port, int slot, uint8_t *data, size_t size);
     static void reloadBindings(); // MKSM: PS2X_PAD_<BUTTON> read again at the next read (ps2_pad_bindings.h)
+    // MKSM: the device the player used last (a key or a gamepad button or stick), for button prompts that follow it,
+    // and the name of that gamepad (raylib's GetGamepadName)
+    enum class InputDevice { None, Keyboard, Gamepad };
+    static InputDevice lastInputDevice();
+    static std::string lastGamepadName();
     static void markMenu(); // MKSM: a menu is open: the menu bindings (PS2X_PAD_MENU_<BUTTON>) apply for the next 250 ms
 };
 

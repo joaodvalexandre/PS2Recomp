@@ -3,6 +3,7 @@
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
 #include "runtime/ps2_pad_bindings.h"
+#include "runtime/ps2_pad.h"
 #include <cstdlib>
 
 #include <vector>
@@ -661,6 +662,10 @@ void register_pad_input_tests()
                      "Esc's buttons by name");
             for (int i = 0; i < Count; ++i)
                 t.IsTrue(std::string(kButtons[i].defaults).find("ESCAPE") == std::string::npos, "no default has Esc");
+
+            // MKSM: patch 0100: no device is "used last" before a key, button or stick moved
+            t.IsTrue(PSPadBackend::lastInputDevice() == PSPadBackend::InputDevice::None && PSPadBackend::lastGamepadName().empty(),
+                     "no device used yet");
 
             // MKSM: patch 0098: keys on the sticks, and the d-pad's own defaults in menus
             t.IsTrue(format(d.sticks[LeftStickUp]) == "W" && format(d.sticks[RightStickRight]) == "L",
