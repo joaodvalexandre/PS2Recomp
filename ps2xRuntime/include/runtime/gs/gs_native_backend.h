@@ -12,7 +12,13 @@
 
 std::unique_ptr<GSRasterBackend> CreateNativeGSBackend();
 
-// The size in pixels the picture is shown at in the window (from the window thread, every frame): the native backend
-// draws at that resolution (1x) or at twice it (2x, PS2X_GS_RESOLUTION=2 or SetPictureSettings), down-sampled when
-// shown. PS2X_NATIVE_SCALE=<n> draws at n times the PS2's resolution instead.
+// The size in pixels of the picture filling the monitor (from the window thread, every frame): the native backend draws
+// at the screen's native resolution (1x) or at twice it (2x, PS2X_GS_RESOLUTION=2 or SetPictureSettings), scaled down
+// to the window when shown; one scale for both axes (the game's 4:3 picture super-sampled). PS2X_NATIVE_SCALE=<n>
+// draws at n times the PS2's resolution instead.
 void NativeGSSetPictureSize(uint32_t width, uint32_t height);
+
+// The resolution the native backend's 1x stands for (display.screen_resolution): width and height, or 0 and 0 for the
+// monitor's own (the default; PS2X_NATIVE_RESOLUTION=<w>x<h> at start). Any thread; read by the window loop.
+void NativeGSSetResolution(uint32_t width, uint32_t height);
+bool NativeGSResolution(uint32_t &width, uint32_t &height);

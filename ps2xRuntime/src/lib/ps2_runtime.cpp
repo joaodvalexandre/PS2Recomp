@@ -3028,13 +3028,18 @@ void PS2Runtime::run()
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         {
-            // MKSM: the native backend draws at the size the picture is shown at, in the window's pixels
-            const float dpiX = GetScreenWidth() > 0 ? float(GetRenderWidth()) / float(GetScreenWidth()) : 1.0f;
-            const float dpiY = GetScreenHeight() > 0 ? float(GetRenderHeight()) / float(GetScreenHeight()) : 1.0f;
-            const Ps2HostPictureRect shown = ps2HostPictureRect(float(GetScreenWidth()), float(GetScreenHeight()),
+            // MKSM: the native backend draws at the screen resolution (display.screen_resolution, the monitor's own by
+            // default): the picture as it would fill such a screen, in a window too (scaled down to it)
+            const int monitor = GetCurrentMonitor();
+            uint32_t width = 0, height = 0;
+            if (!NativeGSResolution(width, height))
+            {
+                width = static_cast<uint32_t>(std::max(0, GetMonitorWidth(monitor)));
+                height = static_cast<uint32_t>(std::max(0, GetMonitorHeight(monitor)));
+            }
+            const Ps2HostPictureRect shown = ps2HostPictureRect(float(width), float(height),
                                                                 m_displayAspect.load(std::memory_order_relaxed));
-            NativeGSSetPictureSize(uint32_t(std::max(0.0f, shown.width * dpiX)),
-                                   uint32_t(std::max(0.0f, shown.height * dpiY)));
+            NativeGSSetPictureSize(uint32_t(std::max(0.0f, shown.width)), uint32_t(std::max(0.0f, shown.height)));
         }
         UploadFrame(frameTex, this, presentWidth, presentHeight);
         if (ps2HostSmoothScaling() != smoothScaling)

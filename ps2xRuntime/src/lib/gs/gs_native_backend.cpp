@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -151,6 +152,7 @@ namespace
     X(void, Uniform1i, (GLint, GLint))                                                                                   \
     X(void, Uniform1f, (GLint, GLfloat))                                                                                 \
     X(void, Uniform2f, (GLint, GLfloat, GLfloat))                                                                        \
+    X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))                                                      \
     X(void, Uniform3f, (GLint, GLfloat, GLfloat, GLfloat))                                                               \
     X(void, GenVertexArrays, (GLsizei, GLuint *))                                                                        \
     X(void, BindVertexArray, (GLuint))                                                                                   \
@@ -182,6 +184,24 @@ namespace
             return missing.empty();
         }
     };
+
+    // the picture handed to the window: the shown rectangle of the display buffer, moved by a fraction of a line
+    const char *kOutputVertexSource = R"(#version 330 core
+void main()
+{
+    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+    gl_Position = vec4(p, 0.0, 1.0);
+}
+)";
+    const char *kOutputFragmentSource = R"(#version 330 core
+uniform sampler2D uSrc;
+uniform vec4 uOrigin; // xy: the source pixel at the output's corner; zw: one over the source size
+out vec4 oColour;
+void main()
+{
+    oColour = vec4(texture(uSrc, (uOrigin.xy + gl_FragCoord.xy) * uOrigin.zw).rgb, 1.0); // the GS alpha is not transparency
+}
+)";
 
     const char *kVertexShaderSource = R"(#version 330 core
 layout(location = 0) in vec3 aPos;
@@ -475,6 +495,8 @@ void main()
             }
             if (const char *s = std::getenv("PS2X_GS_RESOLUTION"))
                 m_double = std::string(s) == "2";
+            if (const char *s = std::getenv("PS2X_NATIVE_FIELD_SHIFT"))
+                m_fieldShift = std::atoi(s);
             if (const char *s = std::getenv("PS2X_NATIVE_TRACE"))
                 m_traceAt = std::strtoull(s, nullptr, 10);
         }
@@ -504,6 +526,13 @@ void main()
 
         void BeginTransfer(const GSTransferCommand &command) override
         {
+            if (m_traceNow)
+                std::cerr << "[gs-native] transfer dir " << command.direction << std::hex << " src " << command.bitbltbuf.sbp
+                          << "/" << uint32_t(command.bitbltbuf.sbw) << "/" << uint32_t(command.bitbltbuf.spsm) << " dst "
+                          << command.bitbltbuf.dbp << "/" << uint32_t(command.bitbltbuf.dbw) << "/"
+                          << uint32_t(command.bitbltbuf.dpsm) << std::dec << " at " << command.trxpos.ssax << ","
+                          << command.trxpos.ssay << " -> " << command.trxpos.dsax << "," << command.trxpos.dsay << " size "
+                          << command.trxreg.rrw << "x" << command.trxreg.rrh << std::endl;
             m_mem.BeginTransfer(command);
             m_transfer = command;
             m_transferPages.clear();
@@ -597,6 +626,8 @@ void main()
             float sx = 1, sy = 1;
             GLuint tex = 0;
             bool drawn = false; // drawn into or written by a transfer; else read from memory at each picture
+            uint64_t drawGen = 0, shownGen = ~0ull; // draws into it; the draws it had when first shown
+            uint32_t parity = 0;                    // the field its picture was first shown on
         };
         struct GlDepth
         {
@@ -642,6 +673,9 @@ void main()
         bool m_traceNow = false;     // PS2X_NATIVE_TRACE=<picture>: the draws of that picture
         uint64_t m_presents = 0;
         uint64_t m_traceAt = 0;
+        int m_fieldShift = 1; // PS2X_NATIVE_FIELD_SHIFT: 1 the fields lined up (progressive), 0 not, -1 the other way
+        GLuint m_outProgram = 0, m_outVao = 0;
+        GLint m_uOutOrigin = -1, m_uOutSrc = -1;
 
         // window thread
         Record m_replay;
@@ -891,7 +925,12 @@ void main()
         const bool zte = ((ctx.test >> 16) & 1u) != 0u;
         key.ztst = zte ? uint32_t((ctx.test >> 17) & 3u) : 1u;
         if (key.ztst == 0u)
+        {
+            if (m_traceNow)
+                std::cerr << "[gs-native] skip: depth never, fb " << std::hex << key.fbp << " zbp " << key.zbp << std::dec
+                          << std::endl;
             return; // the depth test never passes
+        }
         key.ate = uint32_t(ctx.test & 1u);
         key.atst = uint32_t((ctx.test >> 1) & 7u);
         key.aref = uint32_t((ctx.test >> 4) & 0xFFu);
@@ -899,7 +938,11 @@ void main()
         if (!key.ate || key.atst == 1u)
             key.ate = key.atst = key.aref = key.afail = 0u;
         else if (key.atst == 0u && key.afail == 0u)
+        {
+            if (m_traceNow)
+                std::cerr << "[gs-native] skip: alpha never, keep, fb " << std::hex << key.fbp << std::dec << std::endl;
             return; // nothing written
+        }
         key.abe = st.prim.abe ? 1u : 0u;
         if (key.abe)
         {
@@ -927,7 +970,11 @@ void main()
         key.scissor[2] = ctx.scissor.x1;
         key.scissor[3] = ctx.scissor.y1;
         if (key.scissor[0] > key.scissor[2] || key.scissor[1] > key.scissor[3])
+        {
+            if (m_traceNow)
+                std::cerr << "[gs-native] skip: empty scissor, fb " << std::hex << key.fbp << std::dec << std::endl;
             return;
+        }
 
         const float ox = float(ctx.xyoffset.ofx) / 16.0f, oy = float(ctx.xyoffset.ofy) / 16.0f;
         const uint32_t zpsm = key.zpsm;
@@ -1063,7 +1110,7 @@ void main()
                           << uint32_t(tx.psm) << " " << uint32_t(tx.tw) << "x" << uint32_t(tx.th) << " cbp " << tx.cbp
                           << " cpsm " << uint32_t(tx.cpsm) << " tfx " << uint32_t(tx.tfx) << " tcc "
                           << uint32_t(tx.tcc) << " kind " << key.texKind << " clamp " << ctx.clamp << " fge "
-                          << key.fge << " fba " << key.fba << std::dec << " v0 " << vs[0].x << "," << vs[0].y
+                          << key.fge << " fba " << key.fba << std::dec << " ofs " << ctx.xyoffset.ofx << "," << ctx.xyoffset.ofy << " v0 " << vs[0].x << "," << vs[0].y
                           << " rgba " << uint32_t(vs[0].r) << "," << uint32_t(vs[0].g) << "," << uint32_t(vs[0].b)
                           << "," << uint32_t(vs[0].a) << " fst " << uint32_t(st.prim.fst) << " stq " << vs[0].s
                           << "," << vs[0].t << "," << vs[0].q << " uv " << vs[0].u << "," << vs[0].v << " fog "
@@ -1143,6 +1190,28 @@ void main()
             m_gl.GetProgramInfoLog(m_program, sizeof(log) - 1, nullptr, log);
             std::cerr << "[gs] native backend: program: " << log << std::endl;
             return false;
+        }
+        {
+            const GLuint ovs = compile(kVertexShader, kOutputVertexSource);
+            const GLuint ofs = compile(kFragmentShader, kOutputFragmentSource);
+            if (!ovs || !ofs)
+                return false;
+            m_outProgram = m_gl.CreateProgram();
+            m_gl.AttachShader(m_outProgram, ovs);
+            m_gl.AttachShader(m_outProgram, ofs);
+            m_gl.LinkProgram(m_outProgram);
+            m_gl.DeleteShader(ovs);
+            m_gl.DeleteShader(ofs);
+            GLint outLinked = 0;
+            m_gl.GetProgramiv(m_outProgram, kLinkStatus, &outLinked);
+            if (!outLinked)
+            {
+                std::cerr << "[gs] native backend: the output program does not link" << std::endl;
+                return false;
+            }
+            m_uOutOrigin = m_gl.GetUniformLocation(m_outProgram, "uOrigin");
+            m_uOutSrc = m_gl.GetUniformLocation(m_outProgram, "uSrc");
+            m_gl.GenVertexArrays(1, &m_outVao);
         }
         m_uInvSize = m_gl.GetUniformLocation(m_program, "uInvSize");
         m_uTme = m_gl.GetUniformLocation(m_program, "uTme");
@@ -1357,6 +1426,7 @@ void main()
             return;
         GlTarget &t = targetFor(k.fbp, k.fbw, k.fpsm, k.scissor[3] + 1u);
         t.drawn = true;
+        ++t.drawGen;
         const bool depthUsed = !(k.ztst == 1u && k.zmask);
         const GLuint depthTex = depthUsed ? depthFor(k.zbp, t.glW, t.glH).tex : 0u;
 
@@ -1569,7 +1639,7 @@ void main()
             m_rec.clear();
             m_haveLastKey = false;
             ++m_presents;
-            m_traceNow = m_traceAt != 0u && m_presents == m_traceAt;
+            m_traceNow = m_traceAt != 0u && (m_presents == m_traceAt || m_presents == m_traceAt + 1u);
         }
         if (!m_glReady)
             return frame;
@@ -1663,18 +1733,38 @@ void main()
                     m_outputW = outW;
                     m_outputH = outH;
                 }
+                // A progressive picture: in field mode the game draws each field's picture at full field height, the
+                // one for one field half a line off the other's, which a TV puts back in place. Shown as they are, the
+                // pictures bob up and down by half a line; each is moved by a quarter line the other way here, so they
+                // line up and both are resampled alike. A picture keeps the field it was first shown on, so a frame
+                // the game shows twice (a slow one) stays where it was.
+                float shift = 0.0f;
+                if (shown.fieldBuffer && m_fieldShift != 0)
+                {
+                    if (t.shownGen != t.drawGen)
+                    {
+                        t.shownGen = t.drawGen;
+                        t.parity = request.field & 1u;
+                    }
+                    shift = (t.parity ? -0.25f : 0.25f) * t.sy * float(m_fieldShift);
+                }
                 m_gl.Disable(kScissorTest);
-                m_gl.BindFramebuffer(kReadFramebuffer, m_readFbo);
-                m_gl.FramebufferTexture2D(kReadFramebuffer, kColorAttachment0, kTexture2D, t.tex, 0);
-                m_gl.BindFramebuffer(kDrawFramebuffer, m_drawFbo);
-                m_gl.FramebufferTexture2D(kDrawFramebuffer, kColorAttachment0, kTexture2D, m_output, 0);
-                const GLint x0 = GLint(float(shown.x) * t.sx), y0 = GLint(float(shown.y) * t.sy);
-                m_gl.BlitFramebuffer(x0, y0, x0 + GLint(outW), y0 + GLint(outH), 0, 0, GLint(outW), GLint(outH),
-                                     kColorBufferBit, kNearest);
-                // the GS alpha is not transparency
-                m_gl.ColorMask(0, 0, 0, 1);
-                m_gl.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-                m_gl.Clear(kColorBufferBit);
+                m_gl.Disable(kBlend);
+                m_gl.Disable(kDepthTest);
+                m_gl.Disable(kCullFace);
+                m_gl.ColorMask(1, 1, 1, 1);
+                m_gl.BindFramebuffer(kFramebuffer, m_drawFbo);
+                m_gl.FramebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, m_output, 0);
+                m_gl.Viewport(0, 0, GLsizei(outW), GLsizei(outH));
+                m_gl.UseProgram(m_outProgram);
+                m_gl.BindVertexArray(m_outVao);
+                m_gl.ActiveTexture(kTexture0);
+                m_gl.BindTexture(kTexture2D, t.tex);
+                m_gl.BindSampler(0, m_samplers[shift != 0.0f ? 7 : 3]); // linear when moved, else pixel for pixel
+                m_gl.Uniform1i(m_uOutSrc, 0);
+                m_gl.Uniform4f(m_uOutOrigin, std::floor(float(shown.x) * t.sx), std::floor(float(shown.y) * t.sy) - shift,
+                               1.0f / float(t.glW), 1.0f / float(t.glH));
+                m_gl.DrawArrays(kTriangles, 0, 3);
                 frame.gpuTexture = m_output;
                 frame.gpuWidth = outW;
                 frame.gpuHeight = outH;
@@ -1708,6 +1798,36 @@ void main()
         m_boundFbo = ~0u;
         return frame;
     }
+}
+
+namespace
+{
+    std::atomic<uint32_t> g_resolutionWidth{0}, g_resolutionHeight{0};
+    std::once_flag g_resolutionFromEnvironment;
+}
+
+void NativeGSSetResolution(uint32_t width, uint32_t height)
+{
+    std::call_once(g_resolutionFromEnvironment, [] {});
+    g_resolutionWidth.store(width, std::memory_order_relaxed);
+    g_resolutionHeight.store(height, std::memory_order_relaxed);
+}
+
+bool NativeGSResolution(uint32_t &width, uint32_t &height)
+{
+    std::call_once(g_resolutionFromEnvironment, []
+    {
+        unsigned w = 0, h = 0;
+        if (const char *s = std::getenv("PS2X_NATIVE_RESOLUTION"))
+            if (std::sscanf(s, "%ux%u", &w, &h) == 2 && w >= 320u && h >= 240u)
+            {
+                g_resolutionWidth.store(w, std::memory_order_relaxed);
+                g_resolutionHeight.store(h, std::memory_order_relaxed);
+            }
+    });
+    width = g_resolutionWidth.load(std::memory_order_relaxed);
+    height = g_resolutionHeight.load(std::memory_order_relaxed);
+    return width >= 320u && height >= 240u;
 }
 
 void NativeGSSetPictureSize(uint32_t width, uint32_t height)
