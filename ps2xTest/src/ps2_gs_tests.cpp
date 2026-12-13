@@ -16,6 +16,7 @@
 #include "runtime/gs/gs_texture_pack_index.h"
 #include "runtime/gs/gs_texture_replacer.h"
 #include "runtime/gs/gs_texture_residency.h"
+#include "runtime/gs/gs_texture_overlay.h" // MKSM: patch 0101
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 #include "ps2_host_aspect.h"
@@ -6620,6 +6621,57 @@ void register_ps2_gs_tests()
             t.IsTrue(record.events.size() == 3u && record.events[0].small == 1u && record.events[1].small == 2u &&
                          record.events[1].data.size() == 3072u && record.events[2].small == 3u,
                      "the large packet should run between the two small ones");
+        });
+
+        // MKSM: patch 0101, texture overlays
+        tc.Run("an overlay cell is cleared and its picture drawn fitted, centred, with the PS2's alpha", [](TestCase &t)
+        {
+            using namespace GSTextureOverlay;
+            std::vector<uint8_t> page(16u * 16u * 4u, uint8_t{50});
+            Set set;
+            Cell cell;
+            cell.u0 = 0.0f, cell.v0 = 0.0f, cell.u1 = 0.5f, cell.v1 = 0.25f; // 8x4 texels
+            cell.width = 2, cell.height = 2;
+            cell.rgba = {255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255};
+            set.cells.push_back(cell);
+            compose(page, 16u, 16u, set);
+            auto px = [&](uint32_t x, uint32_t y) { return &page[(size_t(y) * 16u + x) * 4u]; };
+            t.IsTrue(px(0, 0)[3] == 0 && px(1, 2)[3] == 0, "the cell's sides outside the 4x4 picture should be cleared");
+            t.IsTrue(px(4, 2)[0] == 255 && px(4, 2)[1] == 0 && px(4, 2)[3] == 128,
+                     "the picture should sit in the middle of the cell, opaque as 128");
+            t.IsTrue(px(8, 0)[0] == 50 && px(0, 4)[3] == 50, "texels outside the cell should stay");
+        });
+
+        tc.Run("overlays are found by texture and palette hash, each change counted", [](TestCase &t)
+        {
+            using namespace GSTextureOverlay;
+            const uint32_t before = generation();
+            auto set = std::make_shared<Set>();
+            set->cells.push_back(Cell{});
+            GSTextureOverlay::set(0x1234u, 0x5678u, set);
+            t.IsTrue(find(0x1234u, 0x5678u) != nullptr && find(0x1234u, 0u) == nullptr, "found by both hashes only");
+            GSTextureOverlay::set(0x1234u, 0x5678u, nullptr);
+            t.IsTrue(find(0x1234u, 0x5678u) == nullptr, "removed");
+            t.Equals(generation() - before, 2u, "each change should be counted");
+        });
+
+        tc.Run("a texture's base picture is read from GS memory and scaled up", [](TestCase &t)
+        {
+            using namespace GSTextureOverlay;
+            std::vector<uint8_t> vram(GSTextureHash::kVramSize, 0);
+            // a 2x2 CT32 texture at block 0, buffer width 64: its four texels in the first block's first column
+            const uint32_t texels[4] = {0x80FF0000u, 0x8000FF00u, 0x800000FFu, 0x40FFFFFFu};
+            GSTextureHash::Layout l;
+            GSTextureHash::layoutOf(GSTextureHash::PSM_CT32, l);
+            for (uint32_t i = 0; i < 4; ++i)
+                std::memcpy(&vram[GSTextureHash::addressCT32(l, 0, 1, i & 1, i >> 1)], &texels[i], 4);
+            const uint64_t tex0 = (uint64_t(1) << 14) | (uint64_t(1) << 26) | (uint64_t(1) << 30); // TBW 1, 2x2, CT32
+            std::vector<uint8_t> out;
+            uint32_t w = 0, h = 0;
+            t.IsTrue(decodeBase(vram.data(), tex0, 0, 0, out, w, h) && w == 2 && h == 2, "a 2x2 picture");
+            t.IsTrue(out[0] == 0x00 && out[2] == 0xFF && out[3] == 0x80 && out[15] == 0x40, "texels as RGBA, PS2 alpha");
+            upscale(out, w, h, 4);
+            t.IsTrue(w == 8 && h == 8 && out[3] == 0x80, "scaled 4x, the corners keep their texel");
         });
     });
 }

@@ -3,6 +3,7 @@
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/gs_texture_cache.h"
 #include "runtime/gs/gs_texture_hash.h"
+#include "runtime/gs/gs_texture_overlay.h" // MKSM: patch 0101
 #include "runtime/gs/gs_texture_pack_index.h"
 #include "runtime/gs/gs_texture_replacement_hook.h"
 #include "runtime/gs/gs_texture_replacer.h"
@@ -500,12 +501,22 @@ namespace
             GSTexturePack::Key key; // MKSM: its name in the pack
             unsigned scene = ~0u;   // MKSM: the scene it was last used in
             uint64_t bytes = 0, lastUsed = 0; // MKSM: its GPU memory, when it was last drawn or loaded (clockMs)
+            // MKSM: patch 0101, texture overlays: the cells painted over it, the game's own texture under them when the
+            // pack has no picture of it, and the number of the last load queued (an older one finishing is dropped)
+            GSTextureOverlay::SetPtr overlay;
+            std::shared_ptr<const std::vector<uint8_t>> base;
+            uint32_t baseWidth = 0, baseHeight = 0, seq = 0;
+            bool inPack = true;
         };
         struct Job
         {
             Hd *hd;
             std::string path;
             const GSTextureCache::FileEntry *cached = nullptr; // MKSM: read from the pack's cache, not decoded
+            uint32_t seq = 0; // MKSM: patch 0101
+            GSTextureOverlay::SetPtr overlay;
+            std::shared_ptr<const std::vector<uint8_t>> base;
+            uint32_t baseWidth = 0, baseHeight = 0;
         };
         struct Decoded
         {
@@ -515,6 +526,7 @@ namespace
             bool ok = false;
             uint32_t format = 0, levels = 1; // MKSM: a GSTextureCache::Format with its levels; 0: a decoded PNG
             std::string path;
+            uint32_t seq = 0; // MKSM: patch 0101
         };
         // MKSM: the pack's cache (GSTextureCache, made by the launcher when the pack is installed): pictures ready for
         // the GPU, compressed and mipmapped, read instead of decoded. PS2X_HD_CACHE=<file> names it, =0 leaves it.
@@ -709,17 +721,24 @@ namespace
         void open()
         {
             const char *folder = std::getenv("PS2X_HD_TEXTURES");
-            if (!folder || !*folder)
-                return;
-            root = std::filesystem::path(folder);
-            if (!GSTexturePack::scanFolder(root, index) || index.entries.empty())
+            // MKSM: patch 0101: with texture overlays wanted, the replacer runs without a pack too
+            const bool overlays = GSTextureOverlay::wanted();
+            bool pack = folder && *folder;
+            if (pack)
             {
-                std::printf("[mksm-hd] no replacement pictures in %s\n", folder);
-                return;
+                root = std::filesystem::path(folder);
+                if (!GSTexturePack::scanFolder(root, index) || index.entries.empty())
+                {
+                    std::printf("[mksm-hd] no replacement pictures in %s\n", folder);
+                    pack = false;
+                    index = {};
+                }
             }
+            if (!pack && !overlays)
+                return;
             enabled = true;
             const char *cacheFile = std::getenv("PS2X_HD_CACHE");
-            if (!(cacheFile && std::strcmp(cacheFile, "0") == 0) && !std::getenv("PS2X_HD_SOLID"))
+            if (pack && !(cacheFile && std::strcmp(cacheFile, "0") == 0) && !std::getenv("PS2X_HD_SOLID"))
             {
                 const std::filesystem::path file = cacheFile && *cacheFile ? std::filesystem::path(cacheFile)
                                                                             : GSTextureCache::pathFor(root);
@@ -738,7 +757,8 @@ namespace
                     std::printf("[mksm-hd] cache not used (%s): %s; the pictures are decoded from the pack\n",
                                 why.c_str(), file.string().c_str());
             }
-            openScenes();
+            if (pack)
+                openScenes();
             residency = GSTextureResidency::policyFromEnvironment(); // MKSM
             trace = std::getenv("PS2X_HD_TRACE") != nullptr;
             shadowCheck = std::getenv("PS2X_HD_SHADOW_CHECK") != nullptr;
@@ -753,9 +773,12 @@ namespace
             ParallelGS::textureReplacementHook.user = this;
             ParallelGS::textureReplacementHook.created = &TextureReplacer::onCreated;
             ParallelGS::textureReplacementHook.replacement = &TextureReplacer::onReplacement;
-            g_textureReplacementsAvailable.store(true, std::memory_order_relaxed);
-            std::printf("[mksm-hd] replacements: %zu pictures in %s (%zu files, %zu not named as PCSX2 names)\n",
-                        index.entries.size(), folder, index.filesSeen, index.unparsed);
+            g_textureReplacementsAvailable.store(pack, std::memory_order_relaxed);
+            if (pack)
+                std::printf("[mksm-hd] replacements: %zu pictures in %s (%zu files, %zu not named as PCSX2 names)\n",
+                            index.entries.size(), folder, index.filesSeen, index.unparsed);
+            if (overlays)
+                std::printf("[mksm-hd] texture overlays on%s\n", pack ? "" : " (no replacement pack)");
         }
 
         void openScenes()
@@ -779,11 +802,92 @@ namespace
             {
                 hd->key = key;
                 hd->name = entry.path;
-                std::lock_guard<std::mutex> lock(queueMutex);
-                jobs.push_back({hd, (root / entry.path).string(), cached ? cache.find(key) : nullptr});
-                queueReady.notify_one();
+                queue(hd);
             }
             return hd;
+        }
+
+        // MKSM: patch 0101: a load of a picture queued: the pack's picture, or with an overlay the picture under the
+        // cells (the pack's PNG, never the cache's compressed one, or the game's own texture) and the cells
+        void queue(Hd *hd)
+        {
+            Job job{hd, {}, nullptr, ++hd->seq, hd->overlay, hd->base, hd->baseWidth, hd->baseHeight};
+            if (hd->inPack)
+                job.path = (root / hd->name).string();
+            if (!hd->overlay && cached)
+                job.cached = cache.find(hd->key);
+            std::lock_guard<std::mutex> lock(queueMutex);
+            jobs.push_back(std::move(job));
+            queueReady.notify_one();
+        }
+
+        // MKSM: patch 0101: a texture with overlay cells (the pack may have a picture of it or not)
+        Hd *requestOverlay(const GSTexturePack::Key &key, const GSTexturePack::Entry *entry,
+                           const GSTextureOverlay::SetPtr &overlay, const uint8_t *vram, const GSTextureReplace::Created &c)
+        {
+            const auto r = images.try_emplace(key);
+            Hd *hd = &r.first->second;
+            if (r.second)
+            {
+                hd->key = key;
+                hd->inPack = entry != nullptr;
+                hd->name = entry ? entry->path : "overlay";
+                if (!entry)
+                {
+                    auto base = std::make_shared<std::vector<uint8_t>>();
+                    if (!GSTextureOverlay::decodeBase(vram, c.regs[0], c.regs[2], c.regs[6], *base, hd->baseWidth, hd->baseHeight))
+                    {
+                        hd->state = Hd::Failed;
+                        return hd;
+                    }
+                    hd->base = std::move(base);
+                }
+            }
+            if (hd->overlay != overlay)
+            {
+                hd->overlay = overlay;
+                refresh(hd);
+            }
+            return hd;
+        }
+
+        // MKSM: patch 0101: the overlay of a picture changed: composed again (the picture made before stays bound
+        // meanwhile); with no overlay left and no pack picture, the original texture again
+        void refresh(Hd *hd)
+        {
+            if (!hd->overlay && !hd->inPack)
+            {
+                if (hd->state == Hd::Ready)
+                    residentBytes -= std::min(residentBytes, hd->bytes);
+                hd->image.reset();
+                hd->state = Hd::Failed;
+                ++hd->seq;
+                return;
+            }
+            if (hd->state != Hd::Ready)
+                hd->state = Hd::Loading;
+            queue(hd);
+        }
+
+        // MKSM: patch 0101: the overlays registered changed: each picture takes its texture's cells as they are now,
+        // and the textures are named again (a texture without a picture before may have cells now)
+        uint32_t overlayGeneration = 0;
+        void overlaysChanged()
+        {
+            const uint32_t now = GSTextureOverlay::generation();
+            if (now == overlayGeneration)
+                return;
+            overlayGeneration = now;
+            results.clear();
+            for (auto &im : images)
+            {
+                GSTextureOverlay::SetPtr o = GSTextureOverlay::find(im.first.texHash, im.first.clutHash);
+                if (o != im.second.overlay && (im.second.inPack || im.second.base))
+                {
+                    im.second.overlay = std::move(o);
+                    refresh(&im.second);
+                }
+            }
         }
 
         // The scene the game entered: the pictures it used there before, queued now.
@@ -823,9 +927,7 @@ namespace
         {
             hd->state = Hd::Loading;
             ++reloaded;
-            std::lock_guard<std::mutex> lock(queueMutex);
-            jobs.push_back({hd, (root / hd->name).string(), cached ? cache.find(hd->key) : nullptr});
-            queueReady.notify_one();
+            queue(hd); // MKSM: patch 0101
         }
 
         // MKSM: releases the pictures GSTextureResidency picks (GS thread, every 2 s). paraLLEl-GS holds the images a
@@ -902,8 +1004,26 @@ namespace
                 Decoded d;
                 d.hd = job.hd;
                 d.path = job.path;
+                d.seq = job.seq; // MKSM: patch 0101
                 const auto readStarted = std::chrono::steady_clock::now();
-                if (job.cached && cache.read(*job.cached, d.pixels)) // MKSM: ready for the GPU, only read
+                if (job.overlay) // MKSM: patch 0101: the picture under the cells, then the cells
+                {
+                    if (job.base)
+                    {
+                        d.pixels = *job.base;
+                        d.width = job.baseWidth;
+                        d.height = job.baseHeight;
+                        // the game's own texture made 1024 wide or high (bilinear), so the cells' pictures keep detail
+                        const uint32_t side = std::max(d.width, d.height);
+                        GSTextureOverlay::upscale(d.pixels, d.width, d.height, side && side < 1024 ? 1024 / side : 1);
+                        d.ok = true;
+                    }
+                    else
+                        d.ok = ps2xDecodePngRgba8(job.path, d.pixels, d.width, d.height);
+                    if (d.ok)
+                        GSTextureOverlay::compose(d.pixels, d.width, d.height, *job.overlay);
+                }
+                else if (job.cached && cache.read(*job.cached, d.pixels)) // MKSM: ready for the GPU, only read
                 {
                     cacheReads.fetch_add(1, std::memory_order_relaxed); // MKSM: patch 0095
                     cacheReadMicros.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1183,6 +1303,7 @@ namespace
         template <typename Gs>
         void resolve(Gs &gs)
         {
+            overlaysChanged(); // MKSM: patch 0101
             if (pending.empty())
                 return;
             // MKSM: named from the copy of GS memory when every page it reads was written by uploads only; from GS
@@ -1255,8 +1376,10 @@ namespace
                         vram = readGpu();
                     GSTexturePack::Key key;
                     const GSTexturePack::Entry *entry = nullptr;
+                    bool keyed = false; // MKSM: patch 0101
                     if (vram && GSTextureReplace::keyOf(vram, c, key))
                     {
+                        keyed = true;
                         ++named;
                         entry = index.find(key);
                         if (trace && !entry)
@@ -1274,7 +1397,13 @@ namespace
                     }
                     else if (vram)
                         ++unnamed;
-                    if (entry && !entry->dds)
+                    // MKSM: patch 0101: cells painted over it (over the pack's picture, or over the game's own)
+                    GSTextureOverlay::SetPtr overlay;
+                    if (keyed && (!entry || !entry->dds))
+                        overlay = GSTextureOverlay::find(key.texHash, key.clutHash);
+                    if (overlay)
+                        hd = requestOverlay(key, entry && !entry->dds ? entry : nullptr, overlay, vram, c);
+                    else if (entry && !entry->dds)
                     {
                         ++matched;
                         const bool fresh = !images.count(key);
@@ -1309,6 +1438,8 @@ namespace
             }
             for (Decoded &d : ready)
             {
+                if (d.seq != d.hd->seq) // MKSM: patch 0101: a later load of it is queued
+                    continue;
                 if (!d.ok)
                 {
                     d.hd->state = Hd::Failed;
@@ -1323,6 +1454,8 @@ namespace
                         d.pixels[i + 2] = 255;
                         d.pixels[i + 3] = 128;
                     }
+                if (d.hd->state == Hd::Ready) // MKSM: patch 0101: composed again, the picture it replaces
+                    residentBytes -= std::min(residentBytes, d.hd->bytes);
                 // with a mip chain: a mipmapped draw samples level LOD of the replacement (4x of GS level LOD)
                 if (d.format) // MKSM: from the cache, its levels made ahead
                 {
@@ -1343,7 +1476,7 @@ namespace
                     {
                         // the GPU cannot make it (no BC7): the PNG instead
                         std::lock_guard<std::mutex> lock(queueMutex);
-                        jobs.push_back({d.hd, d.path, nullptr});
+                        jobs.push_back({d.hd, d.path, nullptr, d.seq});
                         queueReady.notify_one();
                         continue;
                     }
