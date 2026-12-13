@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 
 #include "runtime/gs/ps2_gs_memory.h"
@@ -298,6 +299,25 @@ namespace GSMem
     void WriteP8(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)
     {
         PixelStorageTraits<P8>::Write(PageTableP8, data, bp, bw, x, y, value);
+    }
+
+    void WriteRunP8(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count)
+    {
+        using Traits = PixelStorageTraits<P8>;
+        constexpr u32 kPageWidth = static_cast<u32>(Traits::PageExtent().x);
+        constexpr u32 kPageHeight = static_cast<u32>(Traits::PageExtent().y);
+        const auto& row = PageTableP8[bp % Traits::BlocksPerPage()][y % kPageHeight];
+        while (count > 0u)
+        {
+            const u32 column = x % kPageWidth;
+            const u32 run = std::min<u32>(count, kPageWidth - column);
+            const u32 base = static_cast<u32>(Traits::PageId(bp, bw, x, y) * Traits::PixelsPerPage());
+            for (u32 i = 0; i < run; ++i)
+                data[(base + row[column + i]) & (MEMORY_SIZE - 1u)] = src[i];
+            x += run;
+            src += run;
+            count -= run;
+        }
     }
 
     void WriteP8H(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value)

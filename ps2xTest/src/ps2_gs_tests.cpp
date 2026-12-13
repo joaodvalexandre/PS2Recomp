@@ -2275,6 +2275,27 @@ void register_ps2_gs_tests()
                      "the texel after a row's end should stay untouched");
         });
 
+        // MKSM: the PSMT8 run writer of uploads matches the per-texel write across pages and blocks
+        tc.Run("PSMT8 row run writes the same bytes as per-texel writes", [](TestCase &t)
+        {
+            GSMem::InitLookupTables();
+            std::vector<uint8_t> a(PS2_GS_VRAM_SIZE, 0u), b(PS2_GS_VRAM_SIZE, 0u);
+            std::vector<uint8_t> src(300);
+            for (size_t i = 0; i < src.size(); ++i)
+                src[i] = static_cast<uint8_t>(i * 7u + 1u);
+            struct Case { uint32_t bp, bw, x, y, n; };
+            const Case cases[] = {{0u, 2u, 0u, 0u, 128u}, {0u, 4u, 100u, 63u, 300u}, {37u, 6u, 5u, 70u, 251u}, {640u, 10u, 250u, 129u, 17u}};
+            bool same = true;
+            for (const Case &c : cases)
+            {
+                GSMem::WriteRunP8(a.data(), c.bp, c.bw, c.x, c.y, src.data(), c.n);
+                for (uint32_t i = 0; i < c.n; ++i)
+                    GSMem::WriteP8(b.data(), c.bp, c.bw, c.x + i, c.y, src[i]);
+                same = same && a == b;
+            }
+            t.IsTrue(same, "WriteRunP8 should leave GS memory as WriteP8 texel by texel does");
+        });
+
         tc.Run("GIF REGLIST NREG=0 is treated as sixteen descriptors", [](TestCase &t)
         {
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);

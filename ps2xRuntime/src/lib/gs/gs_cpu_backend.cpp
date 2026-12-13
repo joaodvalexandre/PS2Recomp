@@ -1575,8 +1575,11 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
                 }
                 break;
             default:
-                for (uint32_t i = 0; i < run; ++i)
-                    write(m_vram, dbp, dbw, x0 + i, y, src[i]);
+                if (dpsm == GS_PSM_T8)
+                    GSMem::WriteRunP8(m_vram, dbp, dbw, x0, y, src, run);
+                else
+                    for (uint32_t i = 0; i < run; ++i)
+                        write(m_vram, dbp, dbw, x0 + i, y, src[i]);
                 break;
             }
             offset += run * bytesPerPixel;

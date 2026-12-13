@@ -555,6 +555,9 @@ namespace GSMem
 	void WriteZ16S(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
 
 	void WriteP8(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
+	// MKSM: `count` texels of one row from (x, y) on, as WriteP8 for each (the page and the table row looked up once
+	// per 128-texel stretch instead of per texel)
+	void WriteRunP8(u8* data, u32 bp, u32 bw, u32 x, u32 y, const u8* src, u32 count);
 	void WriteP8H(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
 
 	void WriteP4(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
