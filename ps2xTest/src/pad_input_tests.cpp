@@ -636,6 +636,23 @@ void register_pad_input_tests()
             t.IsTrue(m.buttons[Circle] == d.buttons[Circle] && problems.find("PS2X_PAD_CIRCLE") != std::string::npos,
                      "a variable that does not parse: the default kept, the problem named");
             t.IsTrue(m.buttons[Square] == d.buttons[Square], "the others: their defaults");
+
+            // MKSM: patch 0097: the menus' own bindings
+            t.IsTrue(menuEnvironment(Cross) == "PS2X_PAD_MENU_CROSS", "a menu button's variable");
+            t.IsTrue(menuButton(Up) && menuButton(Triangle) && !menuButton(L1) && !menuButton(Start),
+                     "the menus rebind the d-pad and the face buttons");
+            setVariable("PS2X_PAD_MENU_TRIANGLE", "BACKSPACE PAD_EAST");
+            setVariable("PS2X_PAD_MENU_SQUARE", "NOT_A_KEY");
+            problems.clear();
+            const Map menu = menuFromEnvironment(m, &problems);
+            setVariable("PS2X_PAD_MENU_TRIANGLE", nullptr);
+            setVariable("PS2X_PAD_MENU_SQUARE", nullptr);
+            t.IsTrue(format(menu.buttons[Triangle]) == "BACKSPACE PAD_EAST", "a menu button from its variable");
+            t.IsTrue(menu.buttons[Cross] == d.buttons[Cross], "a menu button without a variable: its default, not the gameplay's");
+            t.IsTrue(menu.buttons[Square] == d.buttons[Square] && problems.find("PS2X_PAD_MENU_SQUARE") != std::string::npos,
+                     "a menu variable that does not parse: the default kept, the problem named");
+            t.IsTrue(menu.buttons[L1] == m.buttons[L1] && menu.buttons[Start] == m.buttons[Start],
+                     "the other buttons: the gameplay's bindings");
         });
     });
 }

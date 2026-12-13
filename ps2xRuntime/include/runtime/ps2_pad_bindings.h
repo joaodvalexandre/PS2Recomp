@@ -201,6 +201,39 @@ namespace PS2PadBindings
         }
         return m;
     }
+
+    // MKSM: menus have bindings of their own, used while the game says a menu is open (PSPadBackend::markMenu): the
+    // d-pad and the four face buttons, from PS2X_PAD_MENU_<BUTTON> (the same defaults as the gameplay's); the other
+    // buttons keep their gameplay binding in menus too.
+    inline bool menuButton(int button) { return button >= Up && button <= Triangle; }
+
+    inline std::string menuEnvironment(int button)
+    {
+        return std::string("PS2X_PAD_MENU_") + (kButtons[button].environment + std::strlen("PS2X_PAD_"));
+    }
+
+    inline Map menuFromEnvironment(const Map &gameplay, std::string *problems = nullptr)
+    {
+        Map m = gameplay;
+        const Map base = defaults();
+        for (int i = 0; i < Count; ++i)
+        {
+            if (!menuButton(i))
+                continue;
+            m.buttons[i] = base.buttons[i];
+            const std::string name = menuEnvironment(i);
+            const char *v = std::getenv(name.c_str());
+            if (!v)
+                continue;
+            Binding b;
+            std::string bad;
+            if (parse(v, b, &bad))
+                m.buttons[i] = b;
+            else if (problems)
+                *problems += std::string(problems->empty() ? "" : ", ") + name + ": " + bad;
+        }
+        return m;
+    }
 }
 
 #endif
