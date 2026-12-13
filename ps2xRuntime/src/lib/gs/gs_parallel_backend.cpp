@@ -141,6 +141,16 @@ bool ps2xTextureReplacementsAvailable()
     return g_textureReplacementsAvailable.load(std::memory_order_relaxed);
 }
 
+bool ps2xTextureReplacementsOn()
+{
+    return g_textureReplacementsOn.load(std::memory_order_relaxed);
+}
+
+void ps2xNoteTextureReplacementsAvailable(bool available)
+{
+    g_textureReplacementsAvailable.store(available, std::memory_order_relaxed);
+}
+
 bool ps2xDecodePngRgba8(const std::string &path, std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height);
 
 namespace

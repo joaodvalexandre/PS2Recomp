@@ -3,11 +3,20 @@
 #include "runtime/gs/gs_native_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_native_rules.h"
+#include "runtime/gs/gs_texture_cache.h"
 #include "runtime/gs/gs_texture_hash.h"
 #include "runtime/gs/gs_texture_overlay.h"
+#include "runtime/gs/gs_texture_pack_index.h"
+#include "runtime/gs/gs_texture_replacements.h"
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <thread>
 #include <cstdio>
 #include <cmath>
 #include <cstddef>
@@ -59,6 +68,12 @@ namespace
         kLinear = 0x2601,
         kRepeat = 0x2901,
         kClampToEdge = 0x812F,
+        kLinearMipmapLinear = 0x2703,
+        kNearestMipmapNearest = 0x2700,
+        kTextureMaxLevel = 0x813D,
+        kCompressedRgbaBptc = 0x8E8C,
+        kNumExtensions = 0x821D,
+        kExtensions = 0x1F03,
         kTexture0 = 0x84C0,
         kTexture1 = 0x84C1,
         kFramebuffer = 0x8D40,
@@ -115,6 +130,9 @@ namespace
     X(void, DeleteTextures, (GLsizei, const GLuint *))                                                                   \
     X(void, BindTexture, (GLenum, GLuint))                                                                               \
     X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *))                  \
+    X(void, CompressedTexImage2D, (GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *))               \
+    X(void, GenerateMipmap, (GLenum))                                                                                    \
+    X(const unsigned char *, GetStringi, (GLenum, GLuint))                                                                \
     X(void, TexParameteri, (GLenum, GLenum, GLint))                                                                      \
     X(void, ActiveTexture, (GLenum))                                                                                     \
     X(void, GenFramebuffers, (GLsizei, GLuint *))                                                                        \
@@ -346,10 +364,24 @@ void main()
         DrawKey key;
         uint32_t first, count;
     };
+    // MKSM: a replacement picture from an HD pack in PCSX2's format (PS2X_HD_TEXTURES), loaded on a worker thread
+    // from the pack's cache (BC7 with its mipmaps, made by the launcher) or its PNG, uploaded on the window thread
+    struct HdImage
+    {
+        std::atomic<int> state{0}; // 0 loading, 1 ready, 2 failed
+        std::string path;          // the PNG, when there is no cache entry
+        const GSTextureCache::FileEntry *cached = nullptr;
+        uint32_t w = 0, h = 0, levels = 1;
+        bool bc7 = false;
+        std::vector<uint8_t> data;
+        uint32_t gl = 0; // the window thread's texture
+    };
+
     struct TexCmd
     {
         uint32_t id, w, h;
         std::vector<uint8_t> rgba;
+        std::shared_ptr<HdImage> hd; // the pack's picture of this texture, if it has one
     };
     struct RectCmd
     {
@@ -398,6 +430,7 @@ void main()
         uint64_t hash = 0;
         uint64_t lastUse = 0;
         uint32_t mean[4] = {}; // the decoded picture's mean RGBA (PS2X_NATIVE_TRACE)
+        std::shared_ptr<HdImage> hd;
     };
 
     // A buffer drawn into, as the producer knows it (to send the uploads into it to the GPU copy).
@@ -513,8 +546,22 @@ void main()
                 m_double = std::string(s) == "2";
             if (const char *s = std::getenv("PS2X_NATIVE_FIELD_SHIFT"))
                 m_fieldShift = std::atoi(s);
+            m_traceDisplay = std::getenv("PS2X_NATIVE_TRACE_DISPLAY") != nullptr;
             if (const char *s = std::getenv("PS2X_NATIVE_TRACE"))
                 m_traceAt = std::strtoull(s, nullptr, 10);
+        }
+
+        ~GSNativeBackend() override
+        {
+            if (m_hd.loader.joinable())
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_hd.mutex);
+                    m_hd.stop = true;
+                }
+                m_hd.wake.notify_all();
+                m_hd.loader.join();
+            }
         }
 
         void Initialize(uint8_t *vram, uint32_t vramSize) override
@@ -522,6 +569,8 @@ void main()
             m_mem.Initialize(vram, vramSize);
             m_vram = vram;
             m_vramSize = vramSize;
+            if (!m_hd.open)
+                openHdPack();
         }
 
         void Reset() override
@@ -643,7 +692,8 @@ void main()
             GLuint tex = 0;
             bool drawn = false; // drawn into or written by a transfer; else read from memory at each picture
             uint64_t drawGen = 0, shownGen = ~0ull; // draws into it; the draws it had when first shown
-            uint32_t parity = 0;                    // the field its picture was first shown on
+            uint32_t parity = 0;                    // the field its pictures are for (the vote's majority)
+            uint32_t fieldVotes[2] = {0, 0};        // the fields its new pictures were first shown on
         };
         struct GlDepth
         {
@@ -686,6 +736,8 @@ void main()
         DrawKey m_lastKey{};
         bool m_haveLastKey = false;
         bool m_loggedFormat[64] = {};
+        bool m_traceDisplay = false; // PS2X_NATIVE_TRACE_DISPLAY: each change of the shown buffer and display
+        uint64_t m_lastDispfb = 0, m_lastDisplay = 0, m_lastSmode2 = 0;
         bool m_traceNow = false;     // PS2X_NATIVE_TRACE=<picture>: the draws of that picture
         uint64_t m_presents = 0;
         uint64_t m_traceAt = 0;
@@ -706,6 +758,32 @@ void main()
         std::unordered_map<uint32_t, GlDepth> m_glDepths;
         std::unordered_map<uint64_t, GLuint> m_fbos;
         std::unordered_map<uint32_t, GLuint> m_glTextures;
+
+        // MKSM: the HD pack (PS2X_HD_TEXTURES, a pack in PCSX2's format, as the GPU backend reads it): its index and
+        // cache, the pictures asked for by name (the producer thread), a loader thread
+        struct HdPack
+        {
+            bool open = false;
+            bool trace = false; // PS2X_HD_TRACE
+            std::filesystem::path root;
+            GSTexturePack::PackIndex index;
+            GSTextureCache::Reader cache;
+            bool cached = false;
+            std::map<GSTexturePack::Key, std::shared_ptr<HdImage>> images; // a null one: no picture in the pack
+            std::mutex mutex;
+            std::condition_variable wake;
+            std::deque<std::shared_ptr<HdImage>> jobs;
+            std::thread loader;
+            bool stop = false;
+        } m_hd;
+        std::unordered_map<uint32_t, std::shared_ptr<HdImage>> m_glHd; // the window thread: a texture's picture
+        GLuint m_hdSamplers[8] = {};
+        bool m_bptc = false;           // the context reads BC7
+        bool m_loggedNoBptc = false;
+        void openHdPack();
+        void hdLoaderLoop();
+        std::shared_ptr<HdImage> hdFor(uint64_t tex0, uint64_t texa);
+        GLuint hdTexture(HdImage &image);
         GLuint m_readFbo = 0, m_drawFbo = 0;
         GLuint m_scratch = 0;
         uint32_t m_scratchW = 0, m_scratchH = 0;
@@ -873,6 +951,9 @@ void main()
                             e.mean[c] = uint32_t(sum[c] / n);
                     }
                     cmd.id = e.id;
+                    // the pack's key is a hash of the texture's data: made only while the HD pictures are on
+                    if (m_hd.open && ps2xTextureReplacementsOn() && !isHighPalette(t.psm))
+                        cmd.hd = e.hd = hdFor(k.tex0, k.texa);
                     m_rec.cmds.push_back({CmdKind::Texture, uint32_t(m_rec.textures.size())});
                     m_rec.textures.push_back(std::move(cmd));
                 }
@@ -1272,6 +1353,22 @@ void main()
         }
         m_gl.GenFramebuffers(1, &m_readFbo);
         m_gl.GenFramebuffers(1, &m_drawFbo);
+        // the HD pictures' samplers: their mipmaps for minification
+        m_gl.GenSamplers(8, m_hdSamplers);
+        for (int i = 0; i < 8; ++i)
+        {
+            m_gl.SamplerParameteri(m_hdSamplers[i], kMinFilter, GLint((i & 4) ? kLinearMipmapLinear : kNearestMipmapNearest));
+            m_gl.SamplerParameteri(m_hdSamplers[i], kMagFilter, GLint((i & 4) ? kLinear : kNearest));
+            m_gl.SamplerParameteri(m_hdSamplers[i], kWrapS, GLint((i & 1) ? kClampToEdge : kRepeat));
+            m_gl.SamplerParameteri(m_hdSamplers[i], kWrapT, GLint((i & 2) ? kClampToEdge : kRepeat));
+        }
+        {
+            GLint extensions = 0;
+            m_gl.GetIntegerv(kNumExtensions, &extensions);
+            for (GLint i = 0; i < extensions && !m_bptc; ++i)
+                if (const unsigned char *e = m_gl.GetStringi(kExtensions, GLuint(i)))
+                    m_bptc = std::strcmp(reinterpret_cast<const char *>(e), "GL_ARB_texture_compression_bptc") == 0;
+        }
         const unsigned char *version = m_gl.GetString(kVersion);
         std::cerr << "[gs] native backend: OpenGL " << (version ? reinterpret_cast<const char *>(version) : "?")
                   << (m_fixedScale ? ", fixed scale " + std::to_string(m_fixedScale)
@@ -1478,10 +1575,24 @@ void main()
         };
         GLuint texture = 0;
         float texScaleX = 1.0f, texScaleY = 1.0f, texAlpha = 255.0f;
+        bool hd = false;
         if (k.texKind == 1u)
         {
             auto it = m_glTextures.find(k.texId);
             texture = it != m_glTextures.end() ? it->second : 0u;
+            // the HD pack's picture of it, once loaded (the game's own meanwhile, and with the Textures setting at
+            // classic); its alpha is the PS2's scaled to 255, as PCSX2 writes it
+            if (texture && !m_glHd.empty() && ps2xTextureReplacementsOn())
+            {
+                auto h = m_glHd.find(k.texId);
+                if (h != m_glHd.end() && h->second)
+                    if (const GLuint replacement = hdTexture(*h->second))
+                    {
+                        texture = replacement;
+                        texAlpha = 128.0f;
+                        hd = true;
+                    }
+            }
         }
         else if (k.texKind == 2u)
         {
@@ -1562,7 +1673,7 @@ void main()
             // a target read as a texture is clamped (it is larger than the texture's size)
             const int sampler = (k.linear ? 4 : 0) | ((k.wrapU || k.texKind == 2u) ? 1 : 0) |
                                 ((k.wrapV || k.texKind == 2u) ? 2 : 0);
-            m_gl.BindSampler(0, m_samplers[sampler]);
+            m_gl.BindSampler(0, hd ? m_hdSamplers[sampler] : m_samplers[sampler]);
         }
 
         const GLboolean r = (k.fbmsk & 0xFFu) != 0xFFu, g = ((k.fbmsk >> 8) & 0xFFu) != 0xFFu,
@@ -1625,6 +1736,10 @@ void main()
             {
                 const TexCmd &t = rec.textures[c.index];
                 m_glTextures[t.id] = newTexture(t.w, t.h, kRgba8, kRgba, kUnsignedByte, t.rgba.data());
+                if (t.hd)
+                    m_glHd[t.id] = t.hd;
+                else
+                    m_glHd.erase(t.id);
                 break;
             }
             case CmdKind::FreeTexture:
@@ -1635,6 +1750,7 @@ void main()
                     m_gl.DeleteTextures(1, &it->second);
                     m_glTextures.erase(it);
                 }
+                m_glHd.erase(rec.values[c.index]);
                 break;
             }
             case CmdKind::WriteRect:
@@ -1660,6 +1776,7 @@ void main()
                 for (auto &kv : m_glTextures)
                     m_gl.DeleteTextures(1, &kv.second);
                 m_glTextures.clear();
+                m_glHd.clear();
                 break;
             }
         }
@@ -1685,6 +1802,21 @@ void main()
         const GSNative::DisplayRect shown = GSNative::displayRect(crt1 || !crt2 ? request.dispfb1 : request.dispfb2,
                                                                   crt1 || !crt2 ? request.display1 : request.display2,
                                                                   request.smode2);
+        if (m_traceDisplay)
+        {
+            const uint64_t fb = crt1 || !crt2 ? request.dispfb1 : request.dispfb2;
+            const uint64_t dp = crt1 || !crt2 ? request.display1 : request.display2;
+            if (fb != m_lastDispfb || dp != m_lastDisplay || request.smode2 != m_lastSmode2)
+            {
+                std::cerr << "[gs-native] display " << m_presents << " field " << (request.field & 1u) << std::hex
+                          << " dispfb " << fb << " display " << dp << " smode2 " << request.smode2 << " pmode "
+                          << request.pmode << std::dec << " -> fbp " << shown.fbp << " fbw " << shown.fbw << " y "
+                          << shown.y << " " << shown.width << "x" << shown.height << std::endl;
+                m_lastDispfb = fb;
+                m_lastDisplay = dp;
+                m_lastSmode2 = request.smode2;
+            }
+        }
         // the scale: the shown size (1x) or twice it (2x), per axis; a field buffer's lines count twice
         const float fieldLines = shown.fieldBuffer ? 2.0f : 1.0f;
         float sx = 2.0f, sy = 2.0f * fieldLines;
@@ -1773,15 +1905,23 @@ void main()
                 // A progressive picture: in field mode the game draws each field's picture at full field height, the
                 // one for one field half a line off the other's, which a TV puts back in place. Shown as they are, the
                 // pictures bob up and down by half a line; each is moved by a quarter line the other way here, so they
-                // line up and both are resampled alike. A picture keeps the field it was first shown on, so a frame
-                // the game shows twice (a slow one) stays where it was.
+                // line up and both are resampled alike. A picture's field is the one it was made for (the field after
+                // the one it was begun in), so a frame finished late or shown twice stays where it was.
                 float shift = 0.0f;
                 if (shown.fieldBuffer && m_fieldShift != 0)
                 {
+                    // A double-buffering game picks the buffer it draws into by the same field that sets its half-line
+                    // offsets, so a buffer's pictures are all for one field. The field a new picture is first shown on
+                    // is that one while the game keeps up; a late picture is shown on the other: the majority decides.
                     if (t.shownGen != t.drawGen)
                     {
                         t.shownGen = t.drawGen;
-                        t.parity = request.field & 1u;
+                        if (++t.fieldVotes[request.field & 1u] > 4096u)
+                        {
+                            t.fieldVotes[0] /= 2u;
+                            t.fieldVotes[1] /= 2u;
+                        }
+                        t.parity = t.fieldVotes[1] > t.fieldVotes[0] ? 1u : 0u;
                     }
                     shift = (t.parity ? -0.25f : 0.25f) * t.sy * float(m_fieldShift);
                 }
@@ -1835,6 +1975,159 @@ void main()
         scissor ? m_gl.Enable(kScissorTest) : m_gl.Disable(kScissorTest);
         m_boundFbo = ~0u;
         return frame;
+    }
+}
+
+bool ps2xDecodePngRgba8(const std::string &path, std::vector<uint8_t> &pixels, uint32_t &width, uint32_t &height);
+
+namespace
+{
+    void GSNativeBackend::openHdPack()
+    {
+        m_hd.open = false;
+        const char *folder = std::getenv("PS2X_HD_TEXTURES");
+        if (!folder || !*folder)
+            return;
+        m_hd.root = std::filesystem::path(folder);
+        if (!GSTexturePack::scanFolder(m_hd.root, m_hd.index) || m_hd.index.entries.empty())
+        {
+            std::cerr << "[gs] native backend: no HD pictures in " << folder << std::endl;
+            return;
+        }
+        const char *cacheFile = std::getenv("PS2X_HD_CACHE");
+        if (!(cacheFile && std::strcmp(cacheFile, "0") == 0))
+        {
+            const std::filesystem::path file = cacheFile && *cacheFile ? std::filesystem::path(cacheFile)
+                                                                        : GSTextureCache::pathFor(m_hd.root);
+            std::string why;
+            m_hd.cached = m_hd.cache.open(file, GSTextureCache::fingerprint(m_hd.index), why);
+            if (!m_hd.cached)
+                std::cerr << "[gs] native backend: HD cache not used (" << why << "); the pictures are decoded" << std::endl;
+        }
+        m_hd.trace = std::getenv("PS2X_HD_TRACE") != nullptr;
+        m_hd.open = true;
+        ps2xNoteTextureReplacementsAvailable(true);
+        m_hd.loader = std::thread([this] { hdLoaderLoop(); });
+        std::cerr << "[gs] native backend: HD pack of " << m_hd.index.entries.size() << " pictures"
+                  << (m_hd.cached ? ", from its cache" : "") << std::endl;
+    }
+
+    // the loader: a picture's data, from the cache (one thread reads it) or decoded from its PNG
+    void GSNativeBackend::hdLoaderLoop()
+    {
+        for (;;)
+        {
+            std::shared_ptr<HdImage> image;
+            {
+                std::unique_lock<std::mutex> lock(m_hd.mutex);
+                m_hd.wake.wait(lock, [this] { return m_hd.stop || !m_hd.jobs.empty(); });
+                if (m_hd.stop)
+                    return;
+                image = std::move(m_hd.jobs.front());
+                m_hd.jobs.pop_front();
+            }
+            bool ok = false;
+            if (image->cached && m_hd.cache.read(*image->cached, image->data))
+            {
+                image->w = image->cached->width;
+                image->h = image->cached->height;
+                image->levels = std::max<uint32_t>(image->cached->levels, 1u);
+                image->bc7 = image->cached->format == GSTextureCache::BC7;
+                ok = true;
+            }
+            else if (!image->path.empty())
+            {
+                ok = ps2xDecodePngRgba8(image->path, image->data, image->w, image->h) && image->w && image->h;
+                image->levels = 1;
+                image->bc7 = false;
+            }
+            image->state.store(ok ? 1 : 2, std::memory_order_release);
+        }
+    }
+
+    // the pack's picture of a texture (its name as PCSX2 makes it, from GS memory as the texture was decoded), asked
+    // for once per name; null when the pack has none
+    std::shared_ptr<HdImage> GSNativeBackend::hdFor(uint64_t tex0, uint64_t texa)
+    {
+        using namespace GSTextureHash;
+        const Tex0 t = Tex0::decode(tex0);
+        if (!handled(t.psm) || t.tw > 10 || t.th > 10)
+            return nullptr;
+        const Texa a = Texa::decode(texa);
+        GSTexturePack::Key key{};
+        if (isPalette(t.psm))
+        {
+            std::vector<uint32_t> entries;
+            if (!paletteFull(m_vram, t, t, a, Texclut(), entries))
+                return nullptr;
+            key.clutHash = paletteHash(entries);
+        }
+        key.texHash = textureHash(m_vram, t, a);
+        key.bits = bits(t, a);
+        const auto known = m_hd.images.find(key);
+        if (known != m_hd.images.end())
+            return known->second;
+        std::shared_ptr<HdImage> image;
+        const GSTexturePack::Entry *entry = m_hd.index.find(key);
+        if (entry && !entry->dds)
+        {
+            image = std::make_shared<HdImage>();
+            image->path = (m_hd.root / entry->path).string();
+            if (m_hd.cached)
+                image->cached = m_hd.cache.find(key);
+            {
+                std::lock_guard<std::mutex> lock(m_hd.mutex);
+                m_hd.jobs.push_back(image);
+            }
+            m_hd.wake.notify_one();
+            if (m_hd.trace)
+                std::cerr << "[gs-native] hd: " << entry->path << std::endl;
+        }
+        m_hd.images.emplace(key, image);
+        return image;
+    }
+
+    // the picture as a GL texture, made on its first use once loaded; 0 while loading or when it cannot be
+    GLuint GSNativeBackend::hdTexture(HdImage &image)
+    {
+        if (image.gl)
+            return image.gl;
+        if (image.state.load(std::memory_order_acquire) != 1)
+            return 0u;
+        if (image.bc7 && !m_bptc)
+        {
+            if (!m_loggedNoBptc)
+                std::cerr << "[gs] native backend: the GPU's OpenGL has no BC7 textures: the HD cache cannot be used" << std::endl;
+            m_loggedNoBptc = true;
+            image.state.store(2, std::memory_order_relaxed);
+            return 0u;
+        }
+        GLuint tex = 0;
+        m_gl.GenTextures(1, &tex);
+        m_gl.BindTexture(kTexture2D, tex);
+        size_t at = 0;
+        const GSTextureCache::Format format = image.bc7 ? GSTextureCache::BC7 : GSTextureCache::RGBA8;
+        for (uint32_t l = 0; l < image.levels; ++l)
+        {
+            const uint32_t w = GSTextureCache::levelWidth(image.w, l), h = GSTextureCache::levelHeight(image.h, l);
+            const size_t bytes = size_t(GSTextureCache::levelBytes(format, w, h));
+            if (at + bytes > image.data.size())
+                break;
+            if (image.bc7)
+                m_gl.CompressedTexImage2D(kTexture2D, GLint(l), kCompressedRgbaBptc, GLsizei(w), GLsizei(h), 0,
+                                          GLsizei(bytes), image.data.data() + at);
+            else
+                m_gl.TexImage2D(kTexture2D, GLint(l), GLint(kRgba8), GLsizei(w), GLsizei(h), 0, kRgba, kUnsignedByte,
+                                image.data.data() + at);
+            at += bytes;
+        }
+        if (image.levels <= 1u)
+            m_gl.GenerateMipmap(kTexture2D);
+        else
+            m_gl.TexParameteri(kTexture2D, kTextureMaxLevel, GLint(image.levels - 1u));
+        std::vector<uint8_t>().swap(image.data);
+        image.gl = tex;
+        return tex;
     }
 }
 
