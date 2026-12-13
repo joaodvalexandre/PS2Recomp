@@ -73,6 +73,15 @@ namespace
             .count();
     }
     bool g_player2FirstPad = false;
+
+    // MKSM 0111: the mouse, written by the window's thread (PSPadBackend::windowFrame), read by the pad reads
+    std::atomic<bool> g_mouseStale{true};
+    std::atomic<bool> g_mouseCaptured{false};
+    std::atomic<bool> g_mouseCamera{true};
+    std::atomic<uint32_t> g_mouseButtons{0}; // bit n: the code kMouseFirst + n is down
+    std::atomic<float> g_mouseSpeedX{0.0f}, g_mouseSpeedY{0.0f};
+    std::atomic<float> g_mouseSensitivity{1.0f};
+    std::atomic<bool> g_mouseInvertY{false};
     int g_escapeButton[2] = {-1, -1}; // MKSM 0099: in play, in menus
 
     const PS2PadBindings::Map &currentBindings(bool menu)
@@ -99,6 +108,102 @@ namespace
 void PSPadBackend::reloadBindings()
 {
     g_bindingsStale = true;
+    g_mouseStale = true;
+}
+
+bool PSPadBackend::mouseCaptured()
+{
+    return g_mouseCaptured.load();
+}
+
+void PSPadBackend::windowFrame()
+{
+    using namespace PS2PadBindings;
+    if (g_mouseStale.exchange(false))
+    {
+        const MouseSettings m = mouseFromEnvironment();
+        g_mouseCamera = m.camera;
+        g_mouseSensitivity = m.sensitivity;
+        g_mouseInvertY = m.invertY;
+    }
+    static MouseCapture state;
+    static bool swallowLeft = false; // the click that took the mouse presses nothing
+    static int skipFrames = 0;       // the jump of the cursor put in the middle
+    static int64_t wheelUntil[2] = {0, 0};
+    const int64_t now = nowMs();
+    const bool camera = g_mouseCamera.load();
+    const bool focused = IsWindowFocused();
+    const bool menu = now < g_menuUntil.load();
+    const bool toggle = IsKeyPressed(KEY_F10);
+    const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+    const int step = mouseCaptureStep(state, camera, focused, menu, toggle, click);
+    if (step > 0)
+    {
+        DisableCursor();
+        skipFrames = 2;
+        swallowLeft = click && !toggle;
+    }
+    else if (step < 0)
+        EnableCursor();
+    g_mouseCaptured = state.captured;
+
+    uint32_t buttons = 0;
+    if (focused && (state.captured || !camera))
+    {
+        for (int b = 0; b <= 4; ++b)
+            if (IsMouseButtonDown(b))
+                buttons |= 1u << b;
+        const float wheel = GetMouseWheelMove();
+        if (wheel > 0.0f)
+            wheelUntil[0] = now + kWheelHoldMs;
+        else if (wheel < 0.0f)
+            wheelUntil[1] = now + kWheelHoldMs;
+    }
+    if (swallowLeft)
+    {
+        if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+            swallowLeft = false;
+        buttons &= ~1u;
+    }
+    if (now < wheelUntil[0])
+        buttons |= 1u << (kWheelUp - kMouseFirst);
+    if (now < wheelUntil[1])
+        buttons |= 1u << (kWheelDown - kMouseFirst);
+    g_mouseButtons = buttons;
+
+    // the speed over the last 25 ms or more of frames (the mouse reports less often than a fast window draws)
+    struct Sample
+    {
+        double dt;
+        float dx, dy;
+    };
+    static Sample samples[16] = {};
+    static int next = 0;
+    static double last = 0.0;
+    const double t = GetTime();
+    const double dt = last > 0.0 ? t - last : 0.0;
+    last = t;
+    Vector2 delta = GetMouseDelta();
+    if (!state.captured || skipFrames > 0)
+    {
+        if (skipFrames > 0)
+            --skipFrames;
+        delta = Vector2{0.0f, 0.0f};
+    }
+    samples[next] = Sample{dt, delta.x, delta.y};
+    next = (next + 1) % 16;
+    double span = 0.0;
+    float dx = 0.0f, dy = 0.0f;
+    for (int i = 1; i <= 16 && span < 0.025; ++i)
+    {
+        const Sample &s = samples[(next - i + 16) % 16];
+        span += s.dt;
+        dx += s.dx;
+        dy += s.dy;
+    }
+    const bool moving = state.captured && span > 0.001;
+    g_mouseSpeedX = moving ? static_cast<float>(dx / span) : 0.0f;
+    g_mouseSpeedY = moving ? static_cast<float>(dy / span) : 0.0f;
 }
 
 PSPadBackend::InputDevice PSPadBackend::lastInputDevice()
@@ -138,7 +243,12 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     struct RaylibSource
     {
         int gamepad;
-        bool keyDown(int key) const { return IsKeyDown(key); }
+        bool keyDown(int key) const
+        {
+            if (PS2PadBindings::mouseCode(key)) // MKSM 0111
+                return (g_mouseButtons.load() >> (key - PS2PadBindings::kMouseFirst)) & 1u;
+            return IsKeyDown(key);
+        }
         bool padDown(int button) const { return IsGamepadButtonDown(gamepad, button); }
         float axis(int which) const
         {
@@ -152,6 +262,21 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     PS2PadBindings::Used used;
     const uint16_t btns = PS2PadBindings::compose(bindings, menu, keyboard, useGamepad, g_escapeButton, escapeContext,
                                                   source, data, used);
+
+    // MKSM 0111: the mouse's movement turns the camera (the right stick), in play, on player 1's port
+    if (keyboard && !menu && g_mouseCaptured.load())
+    {
+        const float sensitivity = g_mouseSensitivity.load();
+        const float speedY = g_mouseSpeedY.load();
+        const uint8_t x = PS2PadBindings::mouseStickByte(g_mouseSpeedX.load(), sensitivity);
+        const uint8_t y = PS2PadBindings::mouseStickByte(g_mouseInvertY.load() ? -speedY : speedY, sensitivity);
+        if (x != kPadStickCenter || y != kPadStickCenter)
+        {
+            data[4] = x;
+            data[5] = y;
+            used.key = true;
+        }
+    }
 
     // MKSM 0110: only player 1's port says which device is in use (player 2's gamepad is not the prompts' device);
     // a gamepad that went away leaves the keyboard

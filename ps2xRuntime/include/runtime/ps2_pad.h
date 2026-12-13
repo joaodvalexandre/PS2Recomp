@@ -19,6 +19,10 @@ public:
     static InputDevice lastInputDevice();
     static std::string lastGamepadName();
     static void markMenu(); // MKSM: a menu is open: the menu bindings (PS2X_PAD_MENU_<BUTTON>) apply for the next 250 ms
+    // MKSM 0111: the mouse, sampled by the window's thread once a frame (after EndDrawing): takes or gives back the
+    // mouse (F10, a click in play, menus, the focus), its buttons and wheel, and its speed for the right stick
+    static void windowFrame();
+    static bool mouseCaptured();
 };
 
 #endif

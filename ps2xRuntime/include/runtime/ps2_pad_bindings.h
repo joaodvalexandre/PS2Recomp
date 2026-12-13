@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -109,7 +110,19 @@ namespace PS2PadBindings
         {"KP_MULTIPLY", 332}, {"KP_SUBTRACT", 333}, {"KP_ADD", 334}, {"KP_ENTER", 335}, {"KP_EQUAL", 336},
         {"LEFT_SHIFT", 340}, {"LEFT_CONTROL", 341}, {"LEFT_ALT", 342}, {"LEFT_SUPER", 343},
         {"RIGHT_SHIFT", 344}, {"RIGHT_CONTROL", 345}, {"RIGHT_ALT", 346}, {"RIGHT_SUPER", 347}, {"KB_MENU", 348},
+        // MKSM 0111: the mouse's buttons and wheel (kMouseFirst)
+        {"MOUSE_LEFT", 1000}, {"MOUSE_RIGHT", 1001}, {"MOUSE_MIDDLE", 1002}, {"MOUSE_BACK", 1003},
+        {"MOUSE_FORWARD", 1004}, {"WHEEL_UP", 1010}, {"WHEEL_DOWN", 1011},
     };
+
+    // MKSM 0111: the mouse's buttons and wheel bind as keys, by the names above; their codes are past raylib's keys
+    // (IsKeyDown never sees them): kMouseFirst + raylib's MouseButton (0 left, 1 right, 2 middle, 3 and 4 the side
+    // buttons, back and forward), and the wheel turned up or down, which holds its button for kWheelHoldMs. They press
+    // only while the game has the mouse (PSPadBackend::windowFrame), or always while the mouse camera is off.
+    inline constexpr int kMouseFirst = 1000;
+    inline constexpr int kWheelUp = 1010, kWheelDown = 1011;
+    inline constexpr int kWheelHoldMs = 100;
+    inline bool mouseCode(int code) { return code >= kMouseFirst && code <= kWheelDown; }
 
     // raylib's GamepadButton values
     inline constexpr Name kPadButtons[] = {
@@ -119,9 +132,12 @@ namespace PS2PadBindings
         {"PAD_SELECT", 13}, {"PAD_START", 15}, {"PAD_L3", 16}, {"PAD_R3", 17},
     };
 
-    // F-keys the window keeps for itself (F1 debug panel, F2 settings overlay, F3 frame panel, F4 aspect, F11
-    // fullscreen): bindable, but the launcher warns about them
-    inline bool reservedKey(int code) { return code == 290 || code == 291 || code == 292 || code == 293 || code == 300; }
+    // F-keys the window keeps for itself (F1 debug panel, F2 settings overlay, F3 frame panel, F4 aspect, F10 the
+    // mouse camera (MKSM 0111), F11 fullscreen): bindable, but the launcher warns about them
+    inline bool reservedKey(int code)
+    {
+        return code == 290 || code == 291 || code == 292 || code == 293 || code == 299 || code == 300;
+    }
 
     // MKSM 0099: Esc is no binding's: it does not close the window, and presses the button PS2X_PAD_ESCAPE names in
     // play and PS2X_PAD_MENU_ESCAPE in menus (a button's name, SELECT, TRIANGLE; unset: nothing). A binding that names
@@ -370,6 +386,99 @@ namespace PS2PadBindings
         if (keyboard && src.keyDown(kEscapeKey))
             used.key = true;
         return btns;
+    }
+
+    // MKSM 0111: the mouse camera. PS2X_MOUSE_CAMERA=0 turns it off (the mouse's buttons still press, the window never
+    // takes the mouse); PS2X_MOUSE_SENSITIVITY scales the speed (1 by default, 0.1 to 10); PS2X_MOUSE_INVERT_Y=1
+    // turns the camera down when the mouse goes up.
+    struct MouseSettings
+    {
+        bool camera = true;
+        float sensitivity = 1.0f;
+        bool invertY = false;
+    };
+
+    inline MouseSettings mouseFromEnvironment()
+    {
+        MouseSettings m;
+        if (const char *v = std::getenv("PS2X_MOUSE_CAMERA"))
+            m.camera = std::strcmp(v, "0") != 0;
+        if (const char *v = std::getenv("PS2X_MOUSE_SENSITIVITY"))
+        {
+            const float f = std::strtof(v, nullptr);
+            if (f > 0.0f)
+                m.sensitivity = std::clamp(f, 0.1f, 10.0f);
+        }
+        if (const char *v = std::getenv("PS2X_MOUSE_INVERT_Y"))
+            m.invertY = std::strcmp(v, "1") == 0;
+        return m;
+    }
+
+    // MKSM 0111: the mouse's speed (pixels a second) as a stick byte: pushed in proportion to the speed, its end at
+    // kMouseFullSpeed with sensitivity 1, and lifted past the game's dead zone (kMouseLift) so that a slow move turns
+    // the camera too; below kMouseStill the centre (0x80).
+    inline constexpr float kMouseFullSpeed = 1200.0f;
+    inline constexpr float kMouseLift = 0.2f;
+    inline constexpr float kMouseStill = 10.0f;
+
+    inline uint8_t mouseStickByte(float speed, float sensitivity)
+    {
+        const float scaled = speed * sensitivity;
+        if (std::fabs(scaled) < kMouseStill)
+            return 0x80;
+        const float push = std::min(1.0f, kMouseLift + (1.0f - kMouseLift) * std::fabs(scaled) / kMouseFullSpeed);
+        const float value = 128.0f + (scaled < 0.0f ? -push : push) * 127.0f;
+        return static_cast<uint8_t>(std::clamp(value, 0.0f, 255.0f));
+    }
+
+    // MKSM 0111: when the window takes the mouse (hides it and reads its movement) and gives it back. F10 (toggle)
+    // switches; a click in play takes it; a menu gives it back and takes it again when the menu closes, unless F10
+    // gave it back; losing the focus gives it back for good (a click takes it again). Returns +1 to take, -1 to give
+    // back, 0 for nothing.
+    struct MouseCapture
+    {
+        bool captured = false;
+        bool resumeAfterMenu = false;
+    };
+
+    inline int mouseCaptureStep(MouseCapture &s, bool enabled, bool focused, bool menu, bool toggle, bool click)
+    {
+        if (!enabled || !focused)
+        {
+            s.resumeAfterMenu = false;
+            if (!s.captured)
+                return 0;
+            s.captured = false;
+            return -1;
+        }
+        if (toggle)
+        {
+            s.resumeAfterMenu = false;
+            if (s.captured)
+            {
+                s.captured = false;
+                return -1;
+            }
+            if (menu)
+                return 0;
+            s.captured = true;
+            return 1;
+        }
+        if (menu)
+        {
+            if (!s.captured)
+                return 0;
+            s.captured = false;
+            s.resumeAfterMenu = true;
+            return -1;
+        }
+        if (!s.captured && (click || s.resumeAfterMenu))
+        {
+            s.captured = true;
+            s.resumeAfterMenu = false;
+            return 1;
+        }
+        return 0;
     }
 
     // MKSM 0110: which device the prompts follow after a read: 0 none yet, 1 keyboard, 2 gamepad (PSPadBackend::

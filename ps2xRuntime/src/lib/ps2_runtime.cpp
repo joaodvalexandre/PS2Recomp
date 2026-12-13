@@ -3013,6 +3013,7 @@ void PS2Runtime::run()
         }
         ps2DrawHostOverlay(screenWidth, screenHeight, picture); // MKSM: a game override's overlay, last
         EndDrawing();
+        PSPadBackend::windowFrame(); // MKSM 0111: the mouse, after the frame's input events
 
         if (WindowShouldClose())
         {

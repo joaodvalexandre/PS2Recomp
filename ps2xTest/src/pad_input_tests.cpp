@@ -821,5 +821,71 @@ void register_pad_input_tests()
             t.IsTrue(deviceAfter(2, 0, none_, false) == 1 && deviceAfter(0, 0, none_, false) == 0,
                      "a gamepad that went away: back to the keyboard; never used one: still none");
         });
+
+        // MKSM: patch 0111: the mouse: its buttons and wheel as keys, its speed on the right stick, when the window
+        // takes it
+        tc.Run("mouse: bindable buttons and wheel, speed to the right stick, capture steps", [](TestCase &t)
+        {
+            using namespace PS2PadBindings;
+            Binding b;
+            t.IsTrue(parse("mouse_left WHEEL_UP x", b) && b.keys.size() == 3 && mouseCode(b.keys[0]) &&
+                         b.keys[0] == kMouseFirst && b.keys[1] == kWheelUp && !mouseCode(b.keys[2]) &&
+                         format(b) == "MOUSE_LEFT WHEEL_UP X",
+                     "mouse names parse as keys and format back");
+            t.IsTrue(keyCode("MOUSE_FORWARD") == kMouseFirst + 4 && keyCode("WHEEL_DOWN") == kWheelDown &&
+                         !mouseCode(348) && !mouseCode(kWheelDown + 1),
+                     "the mouse's codes are past raylib's keys");
+            t.IsTrue(reservedKey(299) && !reservedKey(298), "F10 is the window's (the mouse camera)");
+
+            // a mouse button bound to an action presses it through compose's keyDown
+            struct Fake
+            {
+                std::vector<int> keys;
+                bool keyDown(int k) const { return std::find(keys.begin(), keys.end(), k) != keys.end(); }
+                bool padDown(int) const { return false; }
+                float axis(int) const { return 0.0f; }
+            };
+            Map m = defaults();
+            parse("MOUSE_RIGHT", m.buttons[L2]);
+            Fake f;
+            f.keys = {kMouseFirst + 1};
+            uint8_t d[32];
+            std::memset(d, 0x80, sizeof d);
+            Used u;
+            int ctx = -1;
+            const int noEscape[2] = {-1, -1};
+            const uint16_t w = compose(m, false, true, false, noEscape, ctx, f, d, u);
+            t.IsTrue((w & kButtons[L2].mask) == 0 && u.key, "a mouse button presses its action and counts as the keyboard");
+
+            // speed to stick
+            t.IsTrue(mouseStickByte(0.0f, 1.0f) == 0x80 && mouseStickByte(5.0f, 1.0f) == 0x80, "still or nearly: centre");
+            const uint8_t slow = mouseStickByte(50.0f, 1.0f), slowLeft = mouseStickByte(-50.0f, 1.0f);
+            t.IsTrue(slow > 0x80 + 25 && slow < 0x80 + 40 && slowLeft < 0x80 - 25, "a slow move lifted past the dead zone, both ways");
+            t.IsTrue(mouseStickByte(600.0f, 1.0f) > slow && mouseStickByte(600.0f, 1.0f) < 0xFF, "faster: further");
+            t.IsTrue(mouseStickByte(5000.0f, 1.0f) == 0xFF && mouseStickByte(-5000.0f, 1.0f) == 0x01, "fast: the end");
+            t.IsTrue(mouseStickByte(600.0f, 2.0f) == 0xFF && mouseStickByte(6.0f, 2.0f) > 0x80, "sensitivity scales the speed");
+
+            // capture steps
+            MouseCapture c;
+            t.IsTrue(mouseCaptureStep(c, true, true, false, false, false) == 0 && !c.captured, "nothing: nothing");
+            t.IsTrue(mouseCaptureStep(c, true, true, false, false, true) == 1 && c.captured, "a click in play takes it");
+            t.IsTrue(mouseCaptureStep(c, true, true, true, false, false) == -1 && !c.captured && c.resumeAfterMenu,
+                     "a menu gives it back");
+            t.IsTrue(mouseCaptureStep(c, true, true, true, false, true) == 0, "a click in a menu does not take it");
+            t.IsTrue(mouseCaptureStep(c, true, true, false, false, false) == 1 && c.captured, "the menu closed: taken again");
+            t.IsTrue(mouseCaptureStep(c, true, true, false, true, false) == -1 && !c.captured, "F10 gives it back");
+            t.IsTrue(mouseCaptureStep(c, true, true, true, false, false) == 0 &&
+                         mouseCaptureStep(c, true, true, false, false, false) == 0 && !c.captured,
+                     "after F10, a menu closing does not take it");
+            t.IsTrue(mouseCaptureStep(c, true, true, false, true, false) == 1 && c.captured, "F10 takes it");
+            t.IsTrue(mouseCaptureStep(c, true, false, false, false, false) == -1 && !c.captured && !c.resumeAfterMenu,
+                     "the focus lost gives it back");
+            t.IsTrue(mouseCaptureStep(c, true, true, false, false, false) == 0 && !c.captured, "and the focus back does not take it");
+            t.IsTrue(mouseCaptureStep(c, true, true, true, true, false) == 0 && !c.captured, "F10 in a menu: nothing");
+            c.captured = true;
+            t.IsTrue(mouseCaptureStep(c, false, true, false, false, true) == -1 && !c.captured &&
+                         mouseCaptureStep(c, false, true, false, true, true) == 0,
+                     "the mouse camera off: given back, never taken");
+        });
     });
 }
