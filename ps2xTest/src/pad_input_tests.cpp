@@ -654,6 +654,14 @@ void register_pad_input_tests()
             t.IsTrue(menu.buttons[L1] == m.buttons[L1] && menu.buttons[Start] == m.buttons[Start],
                      "the other buttons: the gameplay's bindings");
 
+            // MKSM: patch 0099: Esc is no binding's
+            t.IsTrue(parse("ESCAPE C", b) && b.keys.size() == 1 && format(b) == "C", "Esc left out of a binding");
+            t.IsTrue(buttonNamed("select") == Select && buttonNamed("TRIANGLE") == Triangle && buttonNamed("x") < 0 &&
+                         buttonNamed(nullptr) < 0,
+                     "Esc's buttons by name");
+            for (int i = 0; i < Count; ++i)
+                t.IsTrue(std::string(kButtons[i].defaults).find("ESCAPE") == std::string::npos, "no default has Esc");
+
             // MKSM: patch 0098: keys on the sticks, and the d-pad's own defaults in menus
             t.IsTrue(format(d.sticks[LeftStickUp]) == "W" && format(d.sticks[RightStickRight]) == "L",
                      "the left stick on WASD, the right on IJKL");

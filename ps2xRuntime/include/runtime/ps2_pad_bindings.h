@@ -41,7 +41,7 @@ namespace PS2PadBindings
         {"left", "Left", "PS2X_PAD_LEFT", 0x0080, "LEFT PAD_LEFT", "LEFT A PAD_LEFT"},
         {"right", "Right", "PS2X_PAD_RIGHT", 0x0020, "RIGHT PAD_RIGHT", "RIGHT D PAD_RIGHT"},
         {"cross", "Cross", "PS2X_PAD_CROSS", 0x4000, "X SPACE PAD_SOUTH"},
-        {"circle", "Circle", "PS2X_PAD_CIRCLE", 0x2000, "C ESCAPE PAD_EAST"},
+        {"circle", "Circle", "PS2X_PAD_CIRCLE", 0x2000, "C PAD_EAST"},
         {"square", "Square", "PS2X_PAD_SQUARE", 0x8000, "Z KP_0 PAD_WEST"},
         {"triangle", "Triangle", "PS2X_PAD_TRIANGLE", 0x1000, "V KP_1 PAD_NORTH"},
         {"l1", "L1", "PS2X_PAD_L1", 0x0400, "Q PAD_L1"},
@@ -123,6 +123,30 @@ namespace PS2PadBindings
     // fullscreen): bindable, but the launcher warns about them
     inline bool reservedKey(int code) { return code == 290 || code == 291 || code == 292 || code == 293 || code == 300; }
 
+    // MKSM 0099: Esc is no binding's: it does not close the window, and presses the button PS2X_PAD_ESCAPE names in
+    // play and PS2X_PAD_MENU_ESCAPE in menus (a button's name, SELECT, TRIANGLE; unset: nothing). A binding that names
+    // it leaves it out.
+    inline constexpr int kEscapeKey = 256;
+
+    // a button by its name (any case), -1 for none
+    inline int buttonNamed(const char *name)
+    {
+        if (!name)
+            return -1;
+        std::string upper = name;
+        for (char &c : upper)
+            c = char(std::toupper(static_cast<unsigned char>(c)));
+        for (int i = 0; i < Count; ++i)
+        {
+            std::string candidate = kButtons[i].name;
+            for (char &c : candidate)
+                c = char(std::toupper(static_cast<unsigned char>(c)));
+            if (candidate == upper)
+                return i;
+        }
+        return -1;
+    }
+
     template <size_t N>
     inline int codeOf(const Name (&table)[N], const std::string &name)
     {
@@ -169,6 +193,8 @@ namespace PS2PadBindings
                 continue;
             if (const int key = keyCode(word); key >= 0)
             {
+                if (key == kEscapeKey) // MKSM 0099: reserved
+                    continue;
                 if (std::find(out.keys.begin(), out.keys.end(), key) == out.keys.end())
                     out.keys.push_back(key);
             }

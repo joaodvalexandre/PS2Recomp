@@ -70,6 +70,7 @@ namespace
             .count();
     }
     bool g_player2FirstPad = false;
+    int g_escapeButton[2] = {-1, -1}; // MKSM 0099: in play, in menus
 
     const PS2PadBindings::Map &currentBindings(bool menu)
     {
@@ -83,6 +84,8 @@ namespace
             g_bindings = map;
             g_menuBindings = menu;
             g_player2FirstPad = player2 && std::strcmp(player2, "pad1") == 0;
+            g_escapeButton[0] = PS2PadBindings::buttonNamed(std::getenv("PS2X_PAD_ESCAPE"));
+            g_escapeButton[1] = PS2PadBindings::buttonNamed(std::getenv("PS2X_PAD_MENU_ESCAPE"));
             if (!problems.empty())
                 std::fprintf(stderr, "[pad] bindings not understood, defaults kept: %s\n", problems.c_str());
         }
@@ -143,6 +146,22 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
         data[7] = static_cast<uint8_t>(128 + ly * 127);
         data[4] = static_cast<uint8_t>(128 + rx * 127);
         data[5] = static_cast<uint8_t>(128 + ry * 127);
+    }
+
+    // MKSM: Esc, a key of its own (ps2_pad_bindings.h kEscapeKey); held, it keeps the button of the place it was
+    // pressed in (Esc opening the pause menu is not also its Back once the menu is up)
+    if (keyboard)
+    {
+        static int escapeContext = -1;
+        if (!IsKeyDown(KEY_ESCAPE))
+            escapeContext = -1;
+        else
+        {
+            if (escapeContext < 0)
+                escapeContext = menu ? 1 : 0;
+            if (g_escapeButton[escapeContext] >= 0)
+                btns &= static_cast<uint16_t>(~PS2PadBindings::kButtons[g_escapeButton[escapeContext]].mask);
+        }
     }
 
     // MKSM: keys that push a stick (PS2X_PAD_<STICK>), in play only; opposite directions together leave it

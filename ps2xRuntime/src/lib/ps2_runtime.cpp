@@ -1067,6 +1067,7 @@ bool PS2Runtime::initialize(const char *title)
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE);
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+        SetExitKey(KEY_NULL); // MKSM: Esc is a key of the pad (ps2_pad_bindings.h), not the window's way out
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
         startSpu2Stream(m_spu2Output); // MKSM: the SPU2's mixed output
