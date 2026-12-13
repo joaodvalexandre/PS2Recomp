@@ -1581,7 +1581,8 @@ void main()
             auto it = m_glTextures.find(k.texId);
             texture = it != m_glTextures.end() ? it->second : 0u;
             // the HD pack's picture of it, once loaded (the game's own meanwhile, and with the Textures setting at
-            // classic); its alpha is the PS2's scaled to 255, as PCSX2 writes it
+            // classic); its alpha is the PS2's own value, 128 opaque, as PCSX2 dumps and loads it (a sample of the
+            // pack: 224 of 300 pictures top out at exactly 128), so it is read as the game's texture is
             if (texture && !m_glHd.empty() && ps2xTextureReplacementsOn())
             {
                 auto h = m_glHd.find(k.texId);
@@ -1589,7 +1590,6 @@ void main()
                     if (const GLuint replacement = hdTexture(*h->second))
                     {
                         texture = replacement;
-                        texAlpha = 128.0f;
                         hd = true;
                     }
             }
