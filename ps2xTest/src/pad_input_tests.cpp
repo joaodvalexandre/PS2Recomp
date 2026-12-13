@@ -4,6 +4,7 @@
 #include "Stubs/Pad.h"
 #include "runtime/ps2_pad_bindings.h"
 #include "runtime/ps2_pad.h"
+#include <algorithm>
 #include <cstdlib>
 
 #include <vector>
@@ -680,6 +681,145 @@ void register_pad_input_tests()
             setVariable("PS2X_PAD_LSTICK_UP", nullptr);
             t.IsTrue(format(sticks.sticks[LeftStickUp]) == "UP PAD_NORTH" && sticks.sticks[LeftStickDown] == d.sticks[LeftStickDown],
                      "a stick direction from its variable, the others their defaults");
+        });
+
+        // MKSM: patch 0110: the read of the keys and the gamepad (PS2PadBindings::compose), without raylib
+        tc.Run("pad read: keys, menu bindings, stick keys, Esc context and the device used last", [](TestCase &t)
+        {
+            using namespace PS2PadBindings;
+            struct Fake
+            {
+                std::vector<int> keys, pads;
+                float axes[4] = {0, 0, 0, 0};
+                bool keyDown(int k) const { return std::find(keys.begin(), keys.end(), k) != keys.end(); }
+                bool padDown(int b) const { return std::find(pads.begin(), pads.end(), b) != pads.end(); }
+                float axis(int i) const { return axes[i]; }
+            };
+            const int escape[2] = {Select, Triangle};
+            const Map play = defaults();
+            std::string problems;
+            const Map menu = menuFromEnvironment(play, &problems);
+            const auto centre = [](uint8_t *d) { std::memset(d, 0, 32); d[4] = d[5] = d[6] = d[7] = 0x80; };
+            const auto bit = [](uint16_t word, int button) { return (word & kButtons[button].mask) == 0; };
+            uint8_t d[32];
+            Used u;
+            int ctx = -1;
+
+            // a key and the gamepad press together; a key bound to two actions presses both
+            Map two = play;
+            parse("K", two.buttons[Cross]);
+            parse("K", two.buttons[Circle]);
+            Fake f;
+            f.keys = {75};
+            centre(d);
+            u = Used{};
+            uint16_t w = compose(two, false, true, true, escape, ctx, f, d, u);
+            t.IsTrue(bit(w, Cross) && bit(w, Circle) && !bit(w, Square) && u.key && !u.pad, "a key bound twice presses both");
+
+            // W: the left stick up in play, the d-pad up in a menu (and no stick push there)
+            f = Fake{};
+            f.keys = {87};
+            centre(d);
+            u = Used{};
+            w = compose(play, false, true, false, escape, ctx, f, d, u);
+            t.IsTrue(d[7] == 0x00 && d[6] == 0x80 && !bit(w, Up), "W in play: the stick, not the d-pad");
+            centre(d);
+            u = Used{};
+            w = compose(menu, true, true, false, escape, ctx, f, d, u);
+            t.IsTrue(d[7] == 0x80 && bit(w, Up), "W in a menu: the d-pad up, the stick at rest (a W held while the menu opens is up at once)");
+
+            // opposite stick keys leave the stick where it was (the gamepad's value when there is one)
+            f = Fake{};
+            f.keys = {87, 83};
+            f.axes[1] = 0.25f;
+            centre(d);
+            u = Used{};
+            compose(play, false, true, true, escape, ctx, f, d, u);
+            t.IsTrue(d[7] == static_cast<uint8_t>(128 + 0.25f * 127), "W and S together: the gamepad's own value");
+            f.keys = {73, 76};
+            centre(d);
+            u = Used{};
+            compose(play, false, true, false, escape, ctx, f, d, u);
+            t.IsTrue(d[5] == 0x00 && d[4] == 0xFF, "I and L: up and right are different axes, both push");
+
+            // a stick at rest, drifting: half the range is the limit for "the gamepad was used"
+            f = Fake{};
+            f.axes[0] = 0.5f;
+            centre(d);
+            u = Used{};
+            compose(play, false, true, true, escape, ctx, f, d, u);
+            t.IsTrue(!u.pad, "exactly half: not used");
+            f.axes[0] = 0.51f;
+            u = Used{};
+            compose(play, false, true, true, escape, ctx, f, d, u);
+            t.IsTrue(u.pad && d[6] == static_cast<uint8_t>(128 + 0.51f * 127), "past half: used");
+            f.axes[0] = -1.0f;
+            compose(play, false, true, true, escape, ctx, f, d, u);
+            t.IsTrue(d[6] == 1, "a full left stick is 1, never 0");
+
+            // no gamepad: its buttons and axes are ignored; port 1 has no keyboard
+            f = Fake{};
+            f.pads = {7};
+            f.axes[0] = 1.0f;
+            f.keys = {88};
+            centre(d);
+            u = Used{};
+            w = compose(play, false, false, false, escape, ctx, f, d, u);
+            t.IsTrue(w == 0xFFFF && d[6] == 0x80 && !u.key && !u.pad, "no keyboard, no gamepad: nothing");
+            centre(d);
+            u = Used{};
+            w = compose(play, false, false, true, escape, ctx, f, d, u);
+            t.IsTrue(bit(w, Cross) && !u.key && u.pad && d[6] == 255, "player 2: the gamepad only");
+
+            // a gamepad button on a stick binding counts as the gamepad used
+            Map padStick = play;
+            parse("PAD_NORTH", padStick.sticks[LeftStickUp]);
+            f = Fake{};
+            f.pads = {5};
+            centre(d);
+            u = Used{};
+            compose(padStick, false, true, true, escape, ctx, f, d, u);
+            t.IsTrue(d[7] == 0x00 && u.pad, "a gamepad button that pushes a stick: the gamepad used");
+
+            // Esc: the button of the place it was pressed in, until released
+            f = Fake{};
+            f.keys = {256};
+            ctx = -1;
+            centre(d);
+            u = Used{};
+            w = compose(play, false, true, false, escape, ctx, f, d, u);
+            t.IsTrue(bit(w, Select) && !bit(w, Triangle) && ctx == 0 && u.key, "Esc in play: Select");
+            w = compose(menu, true, true, false, escape, ctx, f, d, u);
+            t.IsTrue(bit(w, Select) && !bit(w, Triangle) && ctx == 0, "held while a menu opens: still Select, not Back");
+            f.keys.clear();
+            compose(menu, true, true, false, escape, ctx, f, d, u);
+            t.IsTrue(ctx == -1, "released: the context is forgotten");
+            f.keys = {256};
+            w = compose(menu, true, true, false, escape, ctx, f, d, u);
+            t.IsTrue(bit(w, Triangle) && !bit(w, Select) && ctx == 1, "Esc in a menu: Triangle");
+            const int none[2] = {-1, -1};
+            f.keys = {256};
+            ctx = -1;
+            w = compose(play, false, true, false, none, ctx, f, d, u);
+            t.IsTrue(w == 0xFFFF, "Esc with no button set: nothing");
+            f.keys = {256};
+            w = compose(play, false, false, false, escape, ctx, f, d, u);
+            t.IsTrue(w == 0xFFFF, "Esc on player 2's port: nothing");
+
+            // the device the prompts follow
+            Used key, pad, none_;
+            key.key = true;
+            pad.pad = true;
+            Used both;
+            both.key = both.pad = true;
+            t.IsTrue(deviceAfter(0, 0, key, false) == 1 && deviceAfter(0, 0, pad, true) == 2 && deviceAfter(0, 0, both, true) == 1,
+                     "key or gamepad used; the keyboard wins a tie");
+            t.IsTrue(deviceAfter(1, 1, pad, true) == 1 && deviceAfter(0, 1, pad, true) == 0,
+                     "player 2's gamepad does not change the device");
+            t.IsTrue(deviceAfter(2, 0, none_, true) == 2 && deviceAfter(1, 0, none_, true) == 1,
+                     "nothing pressed: the device stays");
+            t.IsTrue(deviceAfter(2, 0, none_, false) == 1 && deviceAfter(0, 0, none_, false) == 0,
+                     "a gamepad that went away: back to the keyboard; never used one: still none");
         });
     });
 }

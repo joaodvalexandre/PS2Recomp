@@ -135,82 +135,32 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     const int gamepad = port == 0 ? (g_player2FirstPad ? -1 : 0) : (g_player2FirstPad ? 0 : port);
     const bool useGamepad = gamepad >= 0 && IsGamepadAvailable(gamepad);
 
-    uint16_t btns = 0xFFFFu;
-    bool keyUsed = false, padUsed = false; // MKSM: the device used last
-    for (int i = 0; i < PS2PadBindings::Count; ++i)
+    struct RaylibSource
     {
-        const PS2PadBindings::Binding &b = bindings.buttons[i];
-        bool down = false;
-        if (keyboard)
-            for (int key : b.keys)
-                if (IsKeyDown(key))
-                    down = keyUsed = true;
-        if (useGamepad)
-            for (int button : b.pads)
-                if (IsGamepadButtonDown(gamepad, button))
-                    down = padUsed = true;
-        if (down)
-            btns &= static_cast<uint16_t>(~PS2PadBindings::kButtons[i].mask);
-    }
-
-    if (useGamepad)
-    {
-        float lx = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_X);
-        float ly = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_Y);
-        float rx = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X);
-        float ry = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_Y);
-        data[6] = static_cast<uint8_t>(128 + lx * 127);
-        data[7] = static_cast<uint8_t>(128 + ly * 127);
-        data[4] = static_cast<uint8_t>(128 + rx * 127);
-        data[5] = static_cast<uint8_t>(128 + ry * 127);
-        padUsed = padUsed || lx * lx + ly * ly > 0.25f || rx * rx + ry * ry > 0.25f;
-    }
-
-    // MKSM: Esc, a key of its own (ps2_pad_bindings.h kEscapeKey); held, it keeps the button of the place it was
-    // pressed in (Esc opening the pause menu is not also its Back once the menu is up)
-    if (keyboard)
-    {
-        static int escapeContext = -1;
-        if (!IsKeyDown(KEY_ESCAPE))
-            escapeContext = -1;
-        else
+        int gamepad;
+        bool keyDown(int key) const { return IsKeyDown(key); }
+        bool padDown(int button) const { return IsGamepadButtonDown(gamepad, button); }
+        float axis(int which) const
         {
-            if (escapeContext < 0)
-                escapeContext = menu ? 1 : 0;
-            if (g_escapeButton[escapeContext] >= 0)
-                btns &= static_cast<uint16_t>(~PS2PadBindings::kButtons[g_escapeButton[escapeContext]].mask);
+            static constexpr int axes[4] = {GAMEPAD_AXIS_LEFT_X, GAMEPAD_AXIS_LEFT_Y, GAMEPAD_AXIS_RIGHT_X,
+                                            GAMEPAD_AXIS_RIGHT_Y};
+            return GetGamepadAxisMovement(gamepad, axes[which]);
         }
-    }
+    };
+    static int escapeContext = -1; // MKSM: Esc opening the pause menu is not also its Back once the menu is up
+    RaylibSource source{gamepad};
+    PS2PadBindings::Used used;
+    const uint16_t btns = PS2PadBindings::compose(bindings, menu, keyboard, useGamepad, g_escapeButton, escapeContext,
+                                                  source, data, used);
 
-    // MKSM: keys that push a stick (PS2X_PAD_<STICK>), in play only; opposite directions together leave it
-    for (int i = 0; i < PS2PadBindings::StickCount && !menu; i += 2)
+    // MKSM 0110: only player 1's port says which device is in use (player 2's gamepad is not the prompts' device);
+    // a gamepad that went away leaves the keyboard
+    const int before = g_lastDevice.load();
+    const int after = PS2PadBindings::deviceAfter(before, port, used, useGamepad);
+    if (after != before)
     {
-        bool pushed[2] = {false, false};
-        for (int side = 0; side < 2; ++side)
-        {
-            const PS2PadBindings::Binding &b = bindings.sticks[i + side];
-            if (keyboard)
-                for (int key : b.keys)
-                    if (IsKeyDown(key))
-                        pushed[side] = keyUsed = true;
-            if (useGamepad)
-                for (int button : b.pads)
-                    pushed[side] = pushed[side] || IsGamepadButtonDown(gamepad, button);
-        }
-        if (pushed[0] != pushed[1])
-        {
-            const PS2PadBindings::StickInfo &stick = PS2PadBindings::kSticks[i + (pushed[0] ? 0 : 1)];
-            data[stick.byte] = stick.value;
-        }
-    }
-
-    if (keyboard && IsKeyDown(KEY_ESCAPE))
-        keyUsed = true;
-    if (keyUsed)
-        g_lastDevice = static_cast<int>(InputDevice::Keyboard);
-    else if (padUsed)
-    {
-        if (g_lastDevice.exchange(static_cast<int>(InputDevice::Gamepad)) != static_cast<int>(InputDevice::Gamepad))
+        g_lastDevice = after;
+        if (after == static_cast<int>(InputDevice::Gamepad))
         {
             const char *name = GetGamepadName(gamepad);
             std::lock_guard<std::mutex> lock(g_gamepadNameMutex);

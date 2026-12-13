@@ -288,6 +288,105 @@ namespace PS2PadBindings
         }
         return m;
     }
+
+    // MKSM 0110: what PSPadBackend::readState does with the keys and the gamepad, apart from raylib so that a test
+    // can drive it. Source: keyDown(key), padDown(button), axis(0..3: left x, left y, right x, right y, -1..1).
+    // data is the pad's 32 bytes (the caller fills 0, 1 and the sticks' centres first); escapeContext is -1 while Esc
+    // is up, else 0 (pressed in play) or 1 (in a menu) and is kept by the caller between reads; escapeButtons are the
+    // buttons Esc presses in play and in menus (-1: nothing). Returns the buttons word (active low).
+    struct Used
+    {
+        bool key = false, pad = false;
+    };
+
+    template <class Source>
+    inline uint16_t compose(const Map &bindings, bool menu, bool keyboard, bool useGamepad, const int escapeButtons[2],
+                            int &escapeContext, Source &src, uint8_t *data, Used &used)
+    {
+        uint16_t btns = 0xFFFFu;
+        for (int i = 0; i < Count; ++i)
+        {
+            const Binding &b = bindings.buttons[i];
+            bool down = false;
+            if (keyboard)
+                for (int key : b.keys)
+                    if (src.keyDown(key))
+                        down = used.key = true;
+            if (useGamepad)
+                for (int button : b.pads)
+                    if (src.padDown(button))
+                        down = used.pad = true;
+            if (down)
+                btns &= static_cast<uint16_t>(~kButtons[i].mask);
+        }
+
+        if (useGamepad)
+        {
+            const float lx = src.axis(0), ly = src.axis(1), rx = src.axis(2), ry = src.axis(3);
+            data[6] = static_cast<uint8_t>(128 + lx * 127);
+            data[7] = static_cast<uint8_t>(128 + ly * 127);
+            data[4] = static_cast<uint8_t>(128 + rx * 127);
+            data[5] = static_cast<uint8_t>(128 + ry * 127);
+            used.pad = used.pad || lx * lx + ly * ly > 0.25f || rx * rx + ry * ry > 0.25f;
+        }
+
+        // Esc: a key of its own; held, it keeps the button of the place it was pressed in
+        if (keyboard)
+        {
+            if (!src.keyDown(kEscapeKey))
+                escapeContext = -1;
+            else
+            {
+                if (escapeContext < 0)
+                    escapeContext = menu ? 1 : 0;
+                if (escapeButtons[escapeContext] >= 0)
+                    btns &= static_cast<uint16_t>(~kButtons[escapeButtons[escapeContext]].mask);
+            }
+        }
+
+        // keys that push a stick, in play only; opposite directions together leave the stick as it was
+        for (int i = 0; i < StickCount && !menu; i += 2)
+        {
+            bool pushed[2] = {false, false};
+            for (int side = 0; side < 2; ++side)
+            {
+                const Binding &b = bindings.sticks[i + side];
+                if (keyboard)
+                    for (int key : b.keys)
+                        if (src.keyDown(key))
+                            pushed[side] = used.key = true;
+                if (useGamepad)
+                    for (int button : b.pads)
+                        if (src.padDown(button))
+                            pushed[side] = used.pad = true; // MKSM 0110: a gamepad button on a stick counts as the gamepad used
+            }
+            if (pushed[0] != pushed[1])
+            {
+                const StickInfo &stick = kSticks[i + (pushed[0] ? 0 : 1)];
+                data[stick.byte] = stick.value;
+            }
+        }
+
+        if (keyboard && src.keyDown(kEscapeKey))
+            used.key = true;
+        return btns;
+    }
+
+    // MKSM 0110: which device the prompts follow after a read: 0 none yet, 1 keyboard, 2 gamepad (PSPadBackend::
+    // InputDevice). Only player 1's port (0) decides; the keyboard wins when both were used; a gamepad that went away
+    // (not useGamepad) hands the prompts back to the keyboard.
+    inline int deviceAfter(int current, int port, const Used &used, bool useGamepad)
+    {
+        if (port != 0)
+            return current;
+        if (used.key)
+            return 1;
+        if (used.pad)
+            return 2;
+        if (!useGamepad && current == 2)
+            return 1;
+        return current;
+    }
 }
 
 #endif
