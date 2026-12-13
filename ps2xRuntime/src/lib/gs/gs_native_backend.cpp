@@ -60,6 +60,7 @@ namespace
         kRepeat = 0x2901,
         kClampToEdge = 0x812F,
         kTexture0 = 0x84C0,
+        kTexture1 = 0x84C1,
         kFramebuffer = 0x8D40,
         kReadFramebuffer = 0x8CA8,
         kDrawFramebuffer = 0x8CA9,
@@ -79,6 +80,8 @@ namespace
         kOne = 1,
         kSrcAlpha = 0x0302,
         kOneMinusSrcAlpha = 0x0303,
+        kSrc1Alpha = 0x8589,
+        kOneMinusSrc1Alpha = 0x88FB,
         kDstAlpha = 0x0304,
         kOneMinusDstAlpha = 0x0305,
         kConstantAlpha = 0x8003,
@@ -239,9 +242,19 @@ uniform int uAtst;
 uniform float uAref;
 uniform int uAfailPass;
 uniform int uFba;
-out vec4 oColor;
+uniform int uDate;       // -1 none, else the alpha bit 7 a pixel of the target must have (DATM)
+uniform sampler2D uDst;  // a copy of the target before the draw
+layout(location = 0, index = 0) out vec4 oColor;
+layout(location = 0, index = 1) out vec4 oBlend; // the alpha the blend uses: the source alpha before FBA
 void main()
 {
+    if (uDate >= 0)
+    {
+        // the alpha is kept as value/128: 128 and up (bit 7 set) is stored as 1.0, 127 as 253/255
+        bool bit7 = texelFetch(uDst, ivec2(gl_FragCoord.xy), 0).a * 255.0 > 254.0;
+        if (bit7 != (uDate != 0))
+            discard;
+    }
     vec4 f = floor(vColor * 255.0 + 0.5);
     vec4 c = f;
     if (uTme != 0)
@@ -281,8 +294,10 @@ void main()
         if (pass == (uAfailPass != 0))
             discard;
     }
+    // FBA sets the top bit of the alpha written, not of the one blended with
     float a = uFba != 0 ? max(c.a, 128.0) : c.a;
     oColor = vec4(c.rgb / 255.0, a / 128.0);
+    oBlend = vec4(0.0, 0.0, 0.0, c.a / 128.0);
 }
 )";
 
@@ -309,6 +324,7 @@ void main()
         uint32_t texKind; // 0 none, 1 a decoded texture, 2 a colour target
         uint32_t texId;   // the decoded texture's id, or the target's FBP
         uint32_t texW, texH;
+        uint32_t date, datm; // the destination alpha test: on, and the bit 7 a pixel must have to be drawn
     };
 
     enum class CmdKind : uint8_t
@@ -684,7 +700,8 @@ void main()
         GLuint m_program = 0, m_vao = 0, m_vbo = 0;
         GLuint m_samplers[8] = {};
         GLint m_uInvSize = -1, m_uTme = -1, m_uTfx = -1, m_uTcc = -1, m_uTexScale = -1, m_uTexAlpha = -1, m_uFge = -1,
-              m_uFogColor = -1, m_uAtst = -1, m_uAref = -1, m_uAfailPass = -1, m_uFba = -1, m_uTex = -1;
+              m_uFogColor = -1, m_uAtst = -1, m_uAref = -1, m_uAfailPass = -1, m_uFba = -1, m_uTex = -1, m_uDate = -1,
+              m_uDst = -1;
         std::unordered_map<uint32_t, GlTarget> m_glTargets;
         std::unordered_map<uint32_t, GlDepth> m_glDepths;
         std::unordered_map<uint64_t, GLuint> m_fbos;
@@ -935,6 +952,8 @@ void main()
         key.atst = uint32_t((ctx.test >> 1) & 7u);
         key.aref = uint32_t((ctx.test >> 4) & 0xFFu);
         key.afail = uint32_t((ctx.test >> 12) & 3u);
+        key.date = uint32_t((ctx.test >> 14) & 1u);
+        key.datm = key.date ? uint32_t((ctx.test >> 15) & 1u) : 0u;
         if (!key.ate || key.atst == 1u)
             key.ate = key.atst = key.aref = key.afail = 0u;
         else if (key.atst == 0u && key.afail == 0u)
@@ -1110,7 +1129,7 @@ void main()
                           << uint32_t(tx.psm) << " " << uint32_t(tx.tw) << "x" << uint32_t(tx.th) << " cbp " << tx.cbp
                           << " cpsm " << uint32_t(tx.cpsm) << " tfx " << uint32_t(tx.tfx) << " tcc "
                           << uint32_t(tx.tcc) << " kind " << key.texKind << " clamp " << ctx.clamp << " fge "
-                          << key.fge << " fba " << key.fba << std::dec << " ofs " << ctx.xyoffset.ofx << "," << ctx.xyoffset.ofy << " v0 " << vs[0].x << "," << vs[0].y
+                          << key.fge << " fba " << key.fba << " date " << key.date << key.datm << std::dec << " ofs " << ctx.xyoffset.ofx << "," << ctx.xyoffset.ofy << " v0 " << vs[0].x << "," << vs[0].y
                           << " rgba " << uint32_t(vs[0].r) << "," << uint32_t(vs[0].g) << "," << uint32_t(vs[0].b)
                           << "," << uint32_t(vs[0].a) << " fst " << uint32_t(st.prim.fst) << " stq " << vs[0].s
                           << "," << vs[0].t << "," << vs[0].q << " uv " << vs[0].u << "," << vs[0].v << " fog "
@@ -1226,6 +1245,8 @@ void main()
         m_uAfailPass = m_gl.GetUniformLocation(m_program, "uAfailPass");
         m_uFba = m_gl.GetUniformLocation(m_program, "uFba");
         m_uTex = m_gl.GetUniformLocation(m_program, "uTex");
+        m_uDate = m_gl.GetUniformLocation(m_program, "uDate");
+        m_uDst = m_gl.GetUniformLocation(m_program, "uDst");
 
         m_gl.GenVertexArrays(1, &m_vao);
         m_gl.GenBuffers(1, &m_vbo);
@@ -1410,9 +1431,9 @@ void main()
         case GSNative::Factor::Zero: return kZero;
         case GSNative::Factor::One: return kOne;
         case GSNative::Factor::C:
-            return c == GSNative::Source::As ? kSrcAlpha : c == GSNative::Source::Ad ? kDstAlpha : kConstantAlpha;
+            return c == GSNative::Source::As ? kSrc1Alpha : c == GSNative::Source::Ad ? kDstAlpha : kConstantAlpha;
         case GSNative::Factor::OneMinusC:
-            return c == GSNative::Source::As   ? kOneMinusSrcAlpha
+            return c == GSNative::Source::As   ? kOneMinusSrc1Alpha
                    : c == GSNative::Source::Ad ? kOneMinusDstAlpha
                                                : kOneMinusConstantAlpha;
         }
@@ -1430,7 +1451,31 @@ void main()
         const bool depthUsed = !(k.ztst == 1u && k.zmask);
         const GLuint depthTex = depthUsed ? depthFor(k.zbp, t.glW, t.glH).tex : 0u;
 
-        // a texture read from the target drawn into: from a copy
+        // a copy of the target as it is before the draw (a texture read from it, the destination alpha test)
+        GLuint copy = 0;
+        auto copyOfTarget = [&]() -> GLuint
+        {
+            if (copy)
+                return copy;
+            if (m_scratchW != t.glW || m_scratchH != t.glH)
+            {
+                if (m_scratch)
+                    m_gl.DeleteTextures(1, &m_scratch);
+                m_scratchW = t.glW;
+                m_scratchH = t.glH;
+                m_scratch = newTexture(m_scratchW, m_scratchH, kRgba8, kRgba, kUnsignedByte, nullptr);
+            }
+            m_gl.BindFramebuffer(kReadFramebuffer, m_readFbo);
+            m_gl.FramebufferTexture2D(kReadFramebuffer, kColorAttachment0, kTexture2D, t.tex, 0);
+            m_gl.BindFramebuffer(kDrawFramebuffer, m_drawFbo);
+            m_gl.FramebufferTexture2D(kDrawFramebuffer, kColorAttachment0, kTexture2D, m_scratch, 0);
+            m_gl.Disable(kScissorTest);
+            m_gl.BlitFramebuffer(0, 0, GLint(t.glW), GLint(t.glH), 0, 0, GLint(t.glW), GLint(t.glH), kColorBufferBit,
+                                 kNearest);
+            m_boundFbo = ~0u;
+            copy = m_scratch;
+            return copy;
+        };
         GLuint texture = 0;
         float texScaleX = 1.0f, texScaleY = 1.0f, texAlpha = 255.0f;
         if (k.texKind == 1u)
@@ -1449,27 +1494,18 @@ void main()
                 texScaleY = float(k.texH) / float(src.h);
                 texAlpha = 128.0f;
                 if (src.tex == t.tex)
-                {
-                    if (m_scratchW != src.glW || m_scratchH != src.glH)
-                    {
-                        if (m_scratch)
-                            m_gl.DeleteTextures(1, &m_scratch);
-                        m_scratchW = src.glW;
-                        m_scratchH = src.glH;
-                        m_scratch = newTexture(m_scratchW, m_scratchH, kRgba8, kRgba, kUnsignedByte, nullptr);
-                    }
-                    m_gl.BindFramebuffer(kReadFramebuffer, m_readFbo);
-                    m_gl.FramebufferTexture2D(kReadFramebuffer, kColorAttachment0, kTexture2D, src.tex, 0);
-                    m_gl.BindFramebuffer(kDrawFramebuffer, m_drawFbo);
-                    m_gl.FramebufferTexture2D(kDrawFramebuffer, kColorAttachment0, kTexture2D, m_scratch, 0);
-                    m_gl.Disable(kScissorTest);
-                    m_gl.BlitFramebuffer(0, 0, GLint(src.glW), GLint(src.glH), 0, 0, GLint(src.glW), GLint(src.glH),
-                                         kColorBufferBit, kNearest);
-                    m_boundFbo = ~0u;
-                    texture = m_scratch;
-                }
+                    texture = copyOfTarget();
             }
         }
+
+        if (k.date)
+        {
+            m_gl.ActiveTexture(kTexture1);
+            m_gl.BindTexture(kTexture2D, copyOfTarget());
+            m_gl.BindSampler(1, m_samplers[3]);
+            m_gl.ActiveTexture(kTexture0);
+        }
+        m_gl.Uniform1i(m_uDate, k.date ? GLint(k.datm) : -1);
 
         const GLuint fbo = fboFor(t.tex, depthTex);
         if (m_boundFbo != fbo)
@@ -1573,6 +1609,7 @@ void main()
         }
         m_gl.UseProgram(m_program);
         m_gl.Uniform1i(m_uTex, 0);
+        m_gl.Uniform1i(m_uDst, 1);
         m_gl.BindVertexArray(m_vao);
         m_gl.ActiveTexture(kTexture0);
         m_gl.Disable(kCullFace);
@@ -1783,6 +1820,7 @@ void main()
         m_gl.BindVertexArray(GLuint(prevVao));
         m_gl.BindBuffer(kArrayBuffer, GLuint(prevBuffer));
         m_gl.BindSampler(0, 0);
+        m_gl.BindSampler(1, 0);
         m_gl.BindTexture(kTexture2D, GLuint(prevTexture));
         m_gl.ActiveTexture(GLenum(prevActive));
         m_gl.ColorMask(1, 1, 1, 1);
