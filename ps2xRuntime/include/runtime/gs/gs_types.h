@@ -314,10 +314,14 @@ struct PresentationFrame
     std::vector<uint8_t> previousPixels;
     uint32_t previousParity = 0;
     uint64_t previousBuffer = 0;
+    // MKSM: the picture as a GL texture of the window's context (the native backend), in the place of the pixels.
+    uint32_t gpuTexture = 0;
+    uint32_t gpuWidth = 0;
+    uint32_t gpuHeight = 0;
 
     explicit operator bool() const
     {
-        return !pixels.empty() && width != 0u && height != 0u;
+        return (!pixels.empty() || gpuTexture != 0u) && width != 0u && height != 0u;
     }
 };
 

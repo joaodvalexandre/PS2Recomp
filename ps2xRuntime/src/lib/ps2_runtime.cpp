@@ -8,6 +8,7 @@
 #ifdef PS2X_GS_PARALLEL
 #include "runtime/gs/gs_parallel_backend.h"
 #include "runtime/gs/gs_threaded_backend.h" // MKSM
+#include "runtime/gs/gs_native_backend.h"   // MKSM
 #endif
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_guest_trace.h" // MKSM
@@ -457,6 +458,9 @@ namespace
     }
 }
 
+// MKSM: the picture of a backend that draws on the GPU (the native backend), drawn in the place of the frame texture
+static Texture2D g_gpuFrame{};
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -485,6 +489,38 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
         outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
         return;
+    }
+
+    {
+        uint32_t gpuTexture = 0u, gpuWidth = 0u, gpuHeight = 0u;
+        if (rt->gs().latchedGpuFrame(gpuTexture, gpuWidth, gpuHeight))
+        {
+            g_gpuFrame = Texture2D{gpuTexture, static_cast<int>(gpuWidth), static_cast<int>(gpuHeight), 1,
+                                   PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            static const ps2_picture_shots::Settings shots = ps2_picture_shots::fromEnvironment();
+            static double nextShot = 0.0;
+            if (!shots.folder.empty() && ps2_picture_shots::due(GetTime(), nextShot, shots.every))
+            {
+                const std::string path = shots.folder + "/" +
+                                         ps2_picture_shots::fileName(GetTime(), ps2_frame_counter::displayedFrames());
+                Image image = LoadImageFromTexture(g_gpuFrame);
+                std::thread([image, path]() mutable
+                {
+                    uint8_t *pixels = static_cast<uint8_t *>(image.data);
+                    for (size_t i = 3; pixels && i < static_cast<size_t>(image.width) * image.height * 4u; i += 4)
+                        pixels[i] = 0xFFu;
+                    ExportImage(image, path.c_str());
+                    UnloadImage(image);
+                }).detach();
+            }
+            outWidth = s_lastWidth = gpuWidth;
+            outHeight = s_lastHeight = gpuHeight;
+            s_hasUploadedFrame = true;
+            s_hasPicture = true;
+            s_missedFrames = 0u;
+            return;
+        }
+        g_gpuFrame.id = 0u;
     }
 
     s_scratch.clear();
@@ -1078,7 +1114,15 @@ bool PS2Runtime::initialize(const char *title)
         {
             const char *choice = std::getenv("PS2X_GS_BACKEND");
             const bool cpu = choice && (std::string(choice) == "cpu" || std::string(choice) == "CPU");
-            if (!cpu)
+            // MKSM: PS2X_GS_BACKEND=native draws with the window's OpenGL (gs_native_backend.h), on the game's threads
+            // and the window's: not on a thread of its own.
+            const bool native = choice && std::string(choice) == "native";
+            if (native)
+            {
+                m_gs.setRasterBackend(CreateNativeGSBackend());
+                std::cerr << "[gs] native backend (OpenGL, the window's context)" << std::endl;
+            }
+            else if (!cpu)
             {
                 try
                 {
@@ -2983,6 +3027,15 @@ void PS2Runtime::run()
 #endif
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+        {
+            // MKSM: the native backend draws at the size the picture is shown at, in the window's pixels
+            const float dpiX = GetScreenWidth() > 0 ? float(GetRenderWidth()) / float(GetScreenWidth()) : 1.0f;
+            const float dpiY = GetScreenHeight() > 0 ? float(GetRenderHeight()) / float(GetScreenHeight()) : 1.0f;
+            const Ps2HostPictureRect shown = ps2HostPictureRect(float(GetScreenWidth()), float(GetScreenHeight()),
+                                                                m_displayAspect.load(std::memory_order_relaxed));
+            NativeGSSetPictureSize(uint32_t(std::max(0.0f, shown.width * dpiX)),
+                                   uint32_t(std::max(0.0f, shown.height * dpiY)));
+        }
         UploadFrame(frameTex, this, presentWidth, presentHeight);
         if (ps2HostSmoothScaling() != smoothScaling)
         {
@@ -3006,7 +3059,7 @@ void PS2Runtime::run()
         }
         const Rectangle srcRect{0.0f, 0.0f, srcWidth, srcHeight};
         const Rectangle dstRect{picture.x, picture.y, picture.width, picture.height};
-        DrawTexturePro(frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+        DrawTexturePro(g_gpuFrame.id != 0u ? g_gpuFrame : frameTex, srcRect, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
         if (m_debugUiInitialized && m_debugUiDrawCallback)
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);

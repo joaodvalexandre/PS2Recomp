@@ -741,6 +741,9 @@ void GS::latchHostPresentationFrame()
     const bool usedPreferred = frame.usedPreferred;
     {
         std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        m_hostGpuTexture = hasFrame ? frame.gpuTexture : 0u;
+        m_hostGpuWidth = frame.gpuWidth;
+        m_hostGpuHeight = frame.gpuHeight;
         m_hostPresentationFrame = std::move(frame.pixels);
         m_hostPresentationWidth = width;
         m_hostPresentationHeight = height;
@@ -770,6 +773,15 @@ void GS::vblank()
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
     if (m_backend)
         m_backend->VBlank(request);
+}
+
+bool GS::latchedGpuFrame(uint32_t &texture, uint32_t &width, uint32_t &height) const
+{
+    std::lock_guard<std::mutex> lock(m_presentationMutex);
+    texture = m_hasHostPresentationFrame ? m_hostGpuTexture : 0u;
+    width = m_hostGpuWidth;
+    height = m_hostGpuHeight;
+    return texture != 0u && width != 0u && height != 0u;
 }
 
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,

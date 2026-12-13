@@ -144,6 +144,8 @@ public:
                                           uint32_t *outDisplayFbp = nullptr,
                                           uint32_t *outSourceFbp = nullptr,
                                           bool *outUsedPreferred = nullptr) const;
+    // MKSM: the latched picture when a backend hands it over as a GL texture (the native backend): false otherwise.
+    bool latchedGpuFrame(uint32_t &texture, uint32_t &width, uint32_t &height) const;
     bool clearFramebufferContext(uint32_t contextIndex, uint32_t rgba);
     bool clearActiveFramebuffer(uint32_t rgba);
     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }
@@ -237,6 +239,9 @@ private:
     uint32_t m_hostPresentationSourceFbp = 0;
     bool m_hostPresentationUsedPreferred = false;
     bool m_hasHostPresentationFrame = false;
+    uint32_t m_hostGpuTexture = 0; // MKSM: PresentationFrame::gpuTexture of the latched picture
+    uint32_t m_hostGpuWidth = 0;
+    uint32_t m_hostGpuHeight = 0;
     GsFieldBlend m_fieldBlend;                 // MKSM: only latchHostPresentationFrame (the host thread) uses it
     uint64_t m_lastWovenField = 0;             // MKSM: the last scanned field the weave got (fieldSequence)
     std::atomic<bool> m_fieldBlending{true};

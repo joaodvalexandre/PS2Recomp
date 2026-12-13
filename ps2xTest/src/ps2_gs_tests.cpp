@@ -17,6 +17,7 @@
 #include "runtime/gs/gs_texture_replacer.h"
 #include "runtime/gs/gs_texture_residency.h"
 #include "runtime/gs/gs_texture_overlay.h" // MKSM: patch 0101
+#include "runtime/gs/gs_native_rules.h"   // MKSM: patch 0102
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 #include "ps2_host_aspect.h"
@@ -6672,6 +6673,71 @@ void register_ps2_gs_tests()
             t.IsTrue(out[0] == 0x00 && out[2] == 0xFF && out[3] == 0x80 && out[15] == 0x40, "texels as RGBA, PS2 alpha");
             upscale(out, w, h, 4);
             t.IsTrue(w == 8 && h == 8 && out[3] == 0x80, "scaled 4x, the corners keep their texel");
+        });
+
+        // MKSM: patch 0102, the native backend's rules
+        tc.Run("native backend: the GS blend equations map to fixed-function blending", [](TestCase &t)
+        {
+            using namespace GSNative;
+            auto alpha = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t fix = 0)
+            { return uint64_t(a | b << 2 | c << 4 | d << 6) | uint64_t(fix) << 32; };
+            Blend x = blendOf(alpha(0, 1, 0, 1)); // (Cs-Cd)*As+Cd
+            t.IsTrue(x.src == Factor::C && x.dst == Factor::OneMinusC && x.equation == Equation::Add &&
+                         x.c == Source::As && x.exact, "(Cs-Cd)*As+Cd is a mix by source alpha");
+            x = blendOf(alpha(0, 2, 1, 1)); // (Cs-0)*Ad+Cd
+            t.IsTrue(x.src == Factor::C && x.dst == Factor::One && x.c == Source::Ad, "(Cs-0)*Ad+Cd adds");
+            x = blendOf(alpha(2, 0, 2, 1, 0x13)); // (0-Cs)*FIX+Cd
+            t.IsTrue(x.equation == Equation::ReverseSubtract && x.src == Factor::C && x.dst == Factor::One &&
+                         x.c == Source::Fix && x.fix == 0x13, "(0-Cs)*FIX+Cd subtracts from the target");
+            x = blendOf(alpha(0, 1, 2, 2, 0x80)); // (Cs-Cd)*FIX+0
+            t.IsTrue(x.equation == Equation::Subtract && x.src == Factor::C && x.dst == Factor::C,
+                     "(Cs-Cd)*FIX+0 subtracts the target");
+            x = blendOf(alpha(2, 2, 2, 1)); // (0-0)*FIX+Cd
+            t.IsTrue(x.src == Factor::Zero && x.dst == Factor::One, "(0-0)*FIX+Cd keeps the target");
+            x = blendOf(alpha(0, 2, 2, 2)); // (Cs-0)*FIX+0
+            t.IsTrue(x.src == Factor::C && x.dst == Factor::Zero, "(Cs-0)*FIX+0 scales the source");
+            x = blendOf(alpha(0, 1, 0, 0)); // (Cs-Cd)*As+Cs: 1 + As
+            t.IsTrue(!x.exact, "(Cs-Cd)*As+Cs is approximated");
+        });
+
+        tc.Run("native backend: a rectangle covers the pages of its format", [](TestCase &t)
+        {
+            std::vector<uint32_t> pages;
+            GSNative::pagesOfRect(0, 10, GS_PSM_CT32, 0, 0, 640, 224, pages); // a 640x224 field buffer
+            t.Equals(pages.size(), size_t(70), "640x224 CT32 is 70 pages");
+            pages.clear();
+            GSNative::pagesOfRect(0x46 * 32, 10, GS_PSM_CT32, 0, 0, 64, 32, pages);
+            t.IsTrue(pages.size() == 1 && pages[0] == 0x46, "one page at FBP 0x46");
+            pages.clear();
+            GSNative::pagesOfRect(0x2000, 4, GS_PSM_T8, 0, 0, 256, 128, pages); // T8 pages are 128x64
+            t.Equals(pages.size(), size_t(4), "a 256x128 T8 texture is 4 pages");
+            pages.clear();
+            GSNative::pagesOfRect(0x2001, 4, GS_PSM_T8, 0, 0, 128, 64, pages);
+            t.Equals(pages.size(), size_t(2), "a base inside a page reaches into the next");
+        });
+
+        tc.Run("native backend: the shown rectangle of a field buffer", [](TestCase &t)
+        {
+            const uint64_t dispfb = 0x46u | (10u << 9);
+            const uint64_t display = (uint64_t(2559) << 32) | (uint64_t(447) << 44) | (uint64_t(3) << 23);
+            GSNative::DisplayRect r = GSNative::displayRect(dispfb, display, 3u);
+            t.IsTrue(r.fbp == 0x46 && r.fbw == 10 && r.width == 640 && r.height == 224 && r.fieldBuffer,
+                     "interlaced FFMD: 640x224, a field buffer");
+            r = GSNative::displayRect(dispfb, display, 1u);
+            t.IsTrue(r.height == 448 && !r.fieldBuffer, "interlaced frame: 448 lines");
+        });
+
+        tc.Run("native backend: the texture functions", [](TestCase &t)
+        {
+            const uint32_t f[4] = {0x80, 0x40, 0xFF, 0x40};
+            const uint32_t tx[4] = {0x80, 0x80, 0x80, 0x80};
+            uint32_t o[4];
+            GSNative::textureFunction(0, true, f, tx, o);
+            t.IsTrue(o[0] == 0x80 && o[1] == 0x40 && o[2] == 0xFF && o[3] == 0x40, "modulate by 0x80 keeps the colour");
+            GSNative::textureFunction(1, false, f, tx, o);
+            t.IsTrue(o[0] == 0x80 && o[3] == 0x40, "decal: the texture's colour, the vertex alpha without TCC");
+            GSNative::textureFunction(3, true, f, tx, o);
+            t.IsTrue(o[0] == 0xC0 && o[2] == 0xFF && o[3] == 0x80, "highlight 2 adds the vertex alpha, clamped");
         });
     });
 }
