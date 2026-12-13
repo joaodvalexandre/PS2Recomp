@@ -32,13 +32,14 @@ namespace PS2PadBindings
         const char *environment; // PS2X_PAD_<NAME>
         uint16_t mask;           // in the pad's button word (active low)
         const char *defaults;
+        const char *menuDefaults = nullptr; // MKSM 0098: in menus, when not the same (menuFromEnvironment)
     };
 
     inline constexpr ButtonInfo kButtons[Count] = {
-        {"up", "Up", "PS2X_PAD_UP", 0x0010, "UP W PAD_UP"},
-        {"down", "Down", "PS2X_PAD_DOWN", 0x0040, "DOWN S PAD_DOWN"},
-        {"left", "Left", "PS2X_PAD_LEFT", 0x0080, "LEFT A PAD_LEFT"},
-        {"right", "Right", "PS2X_PAD_RIGHT", 0x0020, "RIGHT D PAD_RIGHT"},
+        {"up", "Up", "PS2X_PAD_UP", 0x0010, "UP PAD_UP", "UP W PAD_UP"},
+        {"down", "Down", "PS2X_PAD_DOWN", 0x0040, "DOWN PAD_DOWN", "DOWN S PAD_DOWN"},
+        {"left", "Left", "PS2X_PAD_LEFT", 0x0080, "LEFT PAD_LEFT", "LEFT A PAD_LEFT"},
+        {"right", "Right", "PS2X_PAD_RIGHT", 0x0020, "RIGHT PAD_RIGHT", "RIGHT D PAD_RIGHT"},
         {"cross", "Cross", "PS2X_PAD_CROSS", 0x4000, "X SPACE PAD_SOUTH"},
         {"circle", "Circle", "PS2X_PAD_CIRCLE", 0x2000, "C ESCAPE PAD_EAST"},
         {"square", "Square", "PS2X_PAD_SQUARE", 0x8000, "Z KP_0 PAD_WEST"},
@@ -51,6 +52,35 @@ namespace PS2PadBindings
         {"r3", "R3", "PS2X_PAD_R3", 0x0004, "PAD_R3"},
         {"start", "Start", "PS2X_PAD_START", 0x0008, "ENTER PAD_START"},
         {"select", "Select", "PS2X_PAD_SELECT", 0x0001, "TAB PAD_SELECT"},
+    };
+
+    // MKSM 0098: keys (or gamepad buttons) that push a stick to its end in one direction, PS2X_PAD_<STICK>; a
+    // gamepad's own sticks always count. In the pad's data, bytes 4, 5 the right stick (x, y), 6, 7 the left; 0x00
+    // is up or left, 0xFF down or right. Not applied while a menu is open (its d-pad bindings move there).
+    enum Stick
+    {
+        LeftStickUp, LeftStickDown, LeftStickLeft, LeftStickRight,
+        RightStickUp, RightStickDown, RightStickLeft, RightStickRight, StickCount
+    };
+
+    struct StickInfo
+    {
+        const char *name;
+        const char *environment;
+        int byte;      // in the pad's data
+        uint8_t value; // the stick's end
+        const char *defaults;
+    };
+
+    inline constexpr StickInfo kSticks[StickCount] = {
+        {"lstick_up", "PS2X_PAD_LSTICK_UP", 7, 0x00, "W"},
+        {"lstick_down", "PS2X_PAD_LSTICK_DOWN", 7, 0xFF, "S"},
+        {"lstick_left", "PS2X_PAD_LSTICK_LEFT", 6, 0x00, "A"},
+        {"lstick_right", "PS2X_PAD_LSTICK_RIGHT", 6, 0xFF, "D"},
+        {"rstick_up", "PS2X_PAD_RSTICK_UP", 5, 0x00, "I"},
+        {"rstick_down", "PS2X_PAD_RSTICK_DOWN", 5, 0xFF, "K"},
+        {"rstick_left", "PS2X_PAD_RSTICK_LEFT", 4, 0x00, "J"},
+        {"rstick_right", "PS2X_PAD_RSTICK_RIGHT", 4, 0xFF, "L"},
     };
 
     struct Name
@@ -172,6 +202,7 @@ namespace PS2PadBindings
     struct Map
     {
         Binding buttons[Count];
+        Binding sticks[StickCount]; // MKSM 0098
     };
 
     inline Map defaults()
@@ -179,32 +210,39 @@ namespace PS2PadBindings
         Map m;
         for (int i = 0; i < Count; ++i)
             parse(kButtons[i].defaults, m.buttons[i]);
+        for (int i = 0; i < StickCount; ++i)
+            parse(kSticks[i].defaults, m.sticks[i]);
         return m;
     }
 
     // From PS2X_PAD_<BUTTON>; a button whose variable is unset or does not parse keeps its default (the bad name in
     // problems).
+    inline void bindingFromEnvironment(const char *variable, Binding &binding, std::string *problems)
+    {
+        const char *v = std::getenv(variable);
+        if (!v)
+            return;
+        Binding b;
+        std::string bad;
+        if (parse(v, b, &bad))
+            binding = b;
+        else if (problems)
+            *problems += std::string(problems->empty() ? "" : ", ") + variable + ": " + bad;
+    }
+
     inline Map fromEnvironment(std::string *problems = nullptr)
     {
         Map m = defaults();
         for (int i = 0; i < Count; ++i)
-        {
-            const char *v = std::getenv(kButtons[i].environment);
-            if (!v)
-                continue;
-            Binding b;
-            std::string bad;
-            if (parse(v, b, &bad))
-                m.buttons[i] = b;
-            else if (problems)
-                *problems += std::string(problems->empty() ? "" : ", ") + kButtons[i].environment + ": " + bad;
-        }
+            bindingFromEnvironment(kButtons[i].environment, m.buttons[i], problems);
+        for (int i = 0; i < StickCount; ++i)
+            bindingFromEnvironment(kSticks[i].environment, m.sticks[i], problems);
         return m;
     }
 
     // MKSM: menus have bindings of their own, used while the game says a menu is open (PSPadBackend::markMenu): the
-    // d-pad and the four face buttons, from PS2X_PAD_MENU_<BUTTON> (the same defaults as the gameplay's); the other
-    // buttons keep their gameplay binding in menus too.
+    // d-pad and the four face buttons, from PS2X_PAD_MENU_<BUTTON> (the same defaults as the gameplay's, menuDefaults
+    // where given); the other buttons keep their gameplay binding in menus too.
     inline bool menuButton(int button) { return button >= Up && button <= Triangle; }
 
     inline std::string menuEnvironment(int button)
@@ -215,22 +253,12 @@ namespace PS2PadBindings
     inline Map menuFromEnvironment(const Map &gameplay, std::string *problems = nullptr)
     {
         Map m = gameplay;
-        const Map base = defaults();
         for (int i = 0; i < Count; ++i)
         {
             if (!menuButton(i))
                 continue;
-            m.buttons[i] = base.buttons[i];
-            const std::string name = menuEnvironment(i);
-            const char *v = std::getenv(name.c_str());
-            if (!v)
-                continue;
-            Binding b;
-            std::string bad;
-            if (parse(v, b, &bad))
-                m.buttons[i] = b;
-            else if (problems)
-                *problems += std::string(problems->empty() ? "" : ", ") + name + ": " + bad;
+            parse(kButtons[i].menuDefaults ? kButtons[i].menuDefaults : kButtons[i].defaults, m.buttons[i]);
+            bindingFromEnvironment(menuEnvironment(i).c_str(), m.buttons[i], problems);
         }
         return m;
     }

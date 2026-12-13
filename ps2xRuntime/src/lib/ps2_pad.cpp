@@ -112,7 +112,8 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     data[3] = 0xFF;
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
 
-    const PS2PadBindings::Map &bindings = currentBindings(nowMs() < g_menuUntil.load());
+    const bool menu = nowMs() < g_menuUntil.load();
+    const PS2PadBindings::Map &bindings = currentBindings(menu);
     const bool keyboard = port == 0;
     const int gamepad = port == 0 ? (g_player2FirstPad ? -1 : 0) : (g_player2FirstPad ? 0 : port);
     const bool useGamepad = gamepad >= 0 && IsGamepadAvailable(gamepad);
@@ -142,6 +143,27 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
         data[7] = static_cast<uint8_t>(128 + ly * 127);
         data[4] = static_cast<uint8_t>(128 + rx * 127);
         data[5] = static_cast<uint8_t>(128 + ry * 127);
+    }
+
+    // MKSM: keys that push a stick (PS2X_PAD_<STICK>), in play only; opposite directions together leave it
+    for (int i = 0; i < PS2PadBindings::StickCount && !menu; i += 2)
+    {
+        bool pushed[2] = {false, false};
+        for (int side = 0; side < 2; ++side)
+        {
+            const PS2PadBindings::Binding &b = bindings.sticks[i + side];
+            if (keyboard)
+                for (int key : b.keys)
+                    pushed[side] = pushed[side] || IsKeyDown(key);
+            if (useGamepad)
+                for (int button : b.pads)
+                    pushed[side] = pushed[side] || IsGamepadButtonDown(gamepad, button);
+        }
+        if (pushed[0] != pushed[1])
+        {
+            const PS2PadBindings::StickInfo &stick = PS2PadBindings::kSticks[i + (pushed[0] ? 0 : 1)];
+            data[stick.byte] = stick.value;
+        }
     }
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);

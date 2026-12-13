@@ -653,6 +653,20 @@ void register_pad_input_tests()
                      "a menu variable that does not parse: the default kept, the problem named");
             t.IsTrue(menu.buttons[L1] == m.buttons[L1] && menu.buttons[Start] == m.buttons[Start],
                      "the other buttons: the gameplay's bindings");
+
+            // MKSM: patch 0098: keys on the sticks, and the d-pad's own defaults in menus
+            t.IsTrue(format(d.sticks[LeftStickUp]) == "W" && format(d.sticks[RightStickRight]) == "L",
+                     "the left stick on WASD, the right on IJKL");
+            t.IsTrue(format(d.buttons[Up]) == "UP PAD_UP" && format(menu.buttons[Up]) == "UP W PAD_UP",
+                     "W moves in play, and is up in menus");
+            t.IsTrue(kSticks[LeftStickUp].byte == 7 && kSticks[LeftStickUp].value == 0x00 &&
+                         kSticks[RightStickRight].byte == 4 && kSticks[RightStickRight].value == 0xFF,
+                     "a stick direction's byte and end");
+            setVariable("PS2X_PAD_LSTICK_UP", "UP PAD_NORTH");
+            const Map sticks = fromEnvironment();
+            setVariable("PS2X_PAD_LSTICK_UP", nullptr);
+            t.IsTrue(format(sticks.sticks[LeftStickUp]) == "UP PAD_NORTH" && sticks.sticks[LeftStickDown] == d.sticks[LeftStickDown],
+                     "a stick direction from its variable, the others their defaults");
         });
     });
 }
