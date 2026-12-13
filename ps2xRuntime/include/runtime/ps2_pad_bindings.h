@@ -1,0 +1,206 @@
+#ifndef PS2_PAD_BINDINGS_H
+#define PS2_PAD_BINDINGS_H
+
+// MKSM: the keys and gamepad buttons that press each button of the PS2 pad (ps2_pad.cpp), remappable: each button's
+// binding is a list of names, from PS2X_PAD_<BUTTON> (PS2X_PAD_CROSS="X SPACE PAD_SOUTH"), the defaults otherwise.
+// Key names are raylib's KEY_ names without the prefix (X, SPACE, LEFT_SHIFT, KP_0, F5); gamepad buttons are named
+// by position, PAD_SOUTH, PAD_EAST, PAD_WEST, PAD_NORTH (the face buttons: cross, circle, square, triangle on a
+// PlayStation pad, A, B, X, Y on an Xbox pad), PAD_UP/DOWN/LEFT/RIGHT (the d-pad), PAD_L1, PAD_R1, PAD_L2, PAD_R2,
+// PAD_L3, PAD_R3, PAD_SELECT, PAD_START. "none" binds nothing. The codes are raylib's KeyboardKey and GamepadButton
+// values (checked against raylib in ps2_pad.cpp); no raylib header is needed here, so the launcher shares the table.
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace PS2PadBindings
+{
+    enum Button
+    {
+        Up, Down, Left, Right, Cross, Circle, Square, Triangle, L1, R1, L2, R2, L3, R3, Start, Select, Count
+    };
+
+    struct ButtonInfo
+    {
+        const char *name;        // the settings' name (controls.<name>)
+        const char *label;       // shown to the player
+        const char *environment; // PS2X_PAD_<NAME>
+        uint16_t mask;           // in the pad's button word (active low)
+        const char *defaults;
+    };
+
+    inline constexpr ButtonInfo kButtons[Count] = {
+        {"up", "Up", "PS2X_PAD_UP", 0x0010, "UP W PAD_UP"},
+        {"down", "Down", "PS2X_PAD_DOWN", 0x0040, "DOWN S PAD_DOWN"},
+        {"left", "Left", "PS2X_PAD_LEFT", 0x0080, "LEFT A PAD_LEFT"},
+        {"right", "Right", "PS2X_PAD_RIGHT", 0x0020, "RIGHT D PAD_RIGHT"},
+        {"cross", "Cross", "PS2X_PAD_CROSS", 0x4000, "X SPACE PAD_SOUTH"},
+        {"circle", "Circle", "PS2X_PAD_CIRCLE", 0x2000, "C ESCAPE PAD_EAST"},
+        {"square", "Square", "PS2X_PAD_SQUARE", 0x8000, "Z KP_0 PAD_WEST"},
+        {"triangle", "Triangle", "PS2X_PAD_TRIANGLE", 0x1000, "V KP_1 PAD_NORTH"},
+        {"l1", "L1", "PS2X_PAD_L1", 0x0400, "Q PAD_L1"},
+        {"r1", "R1", "PS2X_PAD_R1", 0x0800, "E PAD_R1"},
+        {"l2", "L2", "PS2X_PAD_L2", 0x0100, "LEFT_SHIFT PAD_L2"},
+        {"r2", "R2", "PS2X_PAD_R2", 0x0200, "RIGHT_SHIFT PAD_R2"},
+        {"l3", "L3", "PS2X_PAD_L3", 0x0002, "PAD_L3"},
+        {"r3", "R3", "PS2X_PAD_R3", 0x0004, "PAD_R3"},
+        {"start", "Start", "PS2X_PAD_START", 0x0008, "ENTER PAD_START"},
+        {"select", "Select", "PS2X_PAD_SELECT", 0x0001, "TAB PAD_SELECT"},
+    };
+
+    struct Name
+    {
+        const char *name;
+        int code;
+    };
+
+    // raylib's KeyboardKey values
+    inline constexpr Name kKeys[] = {
+        {"SPACE", 32}, {"APOSTROPHE", 39}, {"COMMA", 44}, {"MINUS", 45}, {"PERIOD", 46}, {"SLASH", 47},
+        {"ZERO", 48}, {"ONE", 49}, {"TWO", 50}, {"THREE", 51}, {"FOUR", 52}, {"FIVE", 53}, {"SIX", 54},
+        {"SEVEN", 55}, {"EIGHT", 56}, {"NINE", 57}, {"SEMICOLON", 59}, {"EQUAL", 61},
+        {"A", 65}, {"B", 66}, {"C", 67}, {"D", 68}, {"E", 69}, {"F", 70}, {"G", 71}, {"H", 72}, {"I", 73}, {"J", 74},
+        {"K", 75}, {"L", 76}, {"M", 77}, {"N", 78}, {"O", 79}, {"P", 80}, {"Q", 81}, {"R", 82}, {"S", 83}, {"T", 84},
+        {"U", 85}, {"V", 86}, {"W", 87}, {"X", 88}, {"Y", 89}, {"Z", 90},
+        {"LEFT_BRACKET", 91}, {"BACKSLASH", 92}, {"RIGHT_BRACKET", 93}, {"GRAVE", 96},
+        {"ESCAPE", 256}, {"ENTER", 257}, {"TAB", 258}, {"BACKSPACE", 259}, {"INSERT", 260}, {"DELETE", 261},
+        {"RIGHT", 262}, {"LEFT", 263}, {"DOWN", 264}, {"UP", 265}, {"PAGE_UP", 266}, {"PAGE_DOWN", 267},
+        {"HOME", 268}, {"END", 269}, {"CAPS_LOCK", 280}, {"SCROLL_LOCK", 281}, {"NUM_LOCK", 282},
+        {"PRINT_SCREEN", 283}, {"PAUSE", 284},
+        {"F1", 290}, {"F2", 291}, {"F3", 292}, {"F4", 293}, {"F5", 294}, {"F6", 295}, {"F7", 296}, {"F8", 297},
+        {"F9", 298}, {"F10", 299}, {"F11", 300}, {"F12", 301},
+        {"KP_0", 320}, {"KP_1", 321}, {"KP_2", 322}, {"KP_3", 323}, {"KP_4", 324}, {"KP_5", 325}, {"KP_6", 326},
+        {"KP_7", 327}, {"KP_8", 328}, {"KP_9", 329}, {"KP_DECIMAL", 330}, {"KP_DIVIDE", 331},
+        {"KP_MULTIPLY", 332}, {"KP_SUBTRACT", 333}, {"KP_ADD", 334}, {"KP_ENTER", 335}, {"KP_EQUAL", 336},
+        {"LEFT_SHIFT", 340}, {"LEFT_CONTROL", 341}, {"LEFT_ALT", 342}, {"LEFT_SUPER", 343},
+        {"RIGHT_SHIFT", 344}, {"RIGHT_CONTROL", 345}, {"RIGHT_ALT", 346}, {"RIGHT_SUPER", 347}, {"KB_MENU", 348},
+    };
+
+    // raylib's GamepadButton values
+    inline constexpr Name kPadButtons[] = {
+        {"PAD_UP", 1}, {"PAD_RIGHT", 2}, {"PAD_DOWN", 3}, {"PAD_LEFT", 4},
+        {"PAD_NORTH", 5}, {"PAD_EAST", 6}, {"PAD_SOUTH", 7}, {"PAD_WEST", 8},
+        {"PAD_L1", 9}, {"PAD_L2", 10}, {"PAD_R1", 11}, {"PAD_R2", 12},
+        {"PAD_SELECT", 13}, {"PAD_START", 15}, {"PAD_L3", 16}, {"PAD_R3", 17},
+    };
+
+    // F-keys the window keeps for itself (F1 debug panel, F2 settings overlay, F3 frame panel, F4 aspect, F11
+    // fullscreen): bindable, but the launcher warns about them
+    inline bool reservedKey(int code) { return code == 290 || code == 291 || code == 292 || code == 293 || code == 300; }
+
+    template <size_t N>
+    inline int codeOf(const Name (&table)[N], const std::string &name)
+    {
+        for (const Name &n : table)
+            if (name == n.name)
+                return n.code;
+        return -1;
+    }
+
+    template <size_t N>
+    inline const char *nameOf(const Name (&table)[N], int code)
+    {
+        for (const Name &n : table)
+            if (n.code == code)
+                return n.name;
+        return nullptr;
+    }
+
+    inline int keyCode(const std::string &name) { return codeOf(kKeys, name); }
+    inline int padCode(const std::string &name) { return codeOf(kPadButtons, name); }
+    inline const char *keyName(int code) { return nameOf(kKeys, code); }
+    inline const char *padName(int code) { return nameOf(kPadButtons, code); }
+
+    struct Binding
+    {
+        std::vector<int> keys;
+        std::vector<int> pads;
+        bool operator==(const Binding &o) const { return keys == o.keys && pads == o.pads; }
+    };
+
+    // "X SPACE PAD_SOUTH" (spaces or commas between, any case; "none" or empty: nothing); false for an unknown name,
+    // the names before it kept
+    inline bool parse(const std::string &text, Binding &out, std::string *bad = nullptr)
+    {
+        out = Binding{};
+        std::string spaced = text;
+        for (char &c : spaced)
+            c = c == ',' ? ' ' : char(std::toupper(static_cast<unsigned char>(c)));
+        std::istringstream in(spaced);
+        std::string word;
+        while (in >> word)
+        {
+            if (word == "NONE")
+                continue;
+            if (const int key = keyCode(word); key >= 0)
+            {
+                if (std::find(out.keys.begin(), out.keys.end(), key) == out.keys.end())
+                    out.keys.push_back(key);
+            }
+            else if (const int pad = padCode(word); pad >= 0)
+            {
+                if (std::find(out.pads.begin(), out.pads.end(), pad) == out.pads.end())
+                    out.pads.push_back(pad);
+            }
+            else
+            {
+                if (bad)
+                    *bad = word;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    inline std::string format(const Binding &b)
+    {
+        std::string out;
+        for (int k : b.keys)
+            if (const char *n = keyName(k))
+                out += (out.empty() ? "" : " ") + std::string(n);
+        for (int p : b.pads)
+            if (const char *n = padName(p))
+                out += (out.empty() ? "" : " ") + std::string(n);
+        return out.empty() ? "none" : out;
+    }
+
+    struct Map
+    {
+        Binding buttons[Count];
+    };
+
+    inline Map defaults()
+    {
+        Map m;
+        for (int i = 0; i < Count; ++i)
+            parse(kButtons[i].defaults, m.buttons[i]);
+        return m;
+    }
+
+    // From PS2X_PAD_<BUTTON>; a button whose variable is unset or does not parse keeps its default (the bad name in
+    // problems).
+    inline Map fromEnvironment(std::string *problems = nullptr)
+    {
+        Map m = defaults();
+        for (int i = 0; i < Count; ++i)
+        {
+            const char *v = std::getenv(kButtons[i].environment);
+            if (!v)
+                continue;
+            Binding b;
+            std::string bad;
+            if (parse(v, b, &bad))
+                m.buttons[i] = b;
+            else if (problems)
+                *problems += std::string(problems->empty() ? "" : ", ") + kButtons[i].environment + ": " + bad;
+        }
+        return m;
+    }
+}
+
+#endif

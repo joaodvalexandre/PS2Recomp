@@ -11,6 +11,7 @@ public:
     ~PSPadBackend() = default;
 
     bool readState(int port, int slot, uint8_t *data, size_t size);
+    static void reloadBindings(); // MKSM: PS2X_PAD_<BUTTON> read again at the next read (ps2_pad_bindings.h)
 };
 
 #endif

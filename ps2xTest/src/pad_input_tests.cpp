@@ -2,6 +2,8 @@
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
 #include "Stubs/Pad.h"
+#include "runtime/ps2_pad_bindings.h"
+#include <cstdlib>
 
 #include <vector>
 #include <cstdint>
@@ -593,6 +595,47 @@ void register_pad_input_tests()
             ps2_stubs::scePadReqIntToStr(rdram.data(), &ctx, nullptr);
             const char *reqStr = reinterpret_cast<const char *>(rdram.data() + kPadDataAddr + 64);
             t.IsTrue(std::string(reqStr).find("COMPLETE") != std::string::npos, "req string should include COMPLETE");
+        });
+
+        // MKSM: patch 0096: the keys and gamepad buttons bound to each PS2 button
+        tc.Run("pad bindings parse, format and come from PS2X_PAD_<BUTTON> with the defaults kept otherwise", [](TestCase &t)
+        {
+            using namespace PS2PadBindings;
+            const Map d = defaults();
+            t.IsTrue(format(d.buttons[Cross]) == "X SPACE PAD_SOUTH", "cross: X, Space and the south face button");
+            t.IsTrue(format(d.buttons[L3]) == "PAD_L3", "L3: the left stick's button only");
+            Binding b;
+            t.IsTrue(parse("left_control, kp_5 pad_east", b) && b.keys.size() == 2 && b.pads.size() == 1 &&
+                         format(b) == "LEFT_CONTROL KP_5 PAD_EAST", "names in any case, commas or spaces");
+            t.IsTrue(parse("none", b) && b.keys.empty() && b.pads.empty() && format(b) == "none", "none binds nothing");
+            t.IsTrue(parse("X X PAD_SOUTH PAD_SOUTH", b) && b.keys.size() == 1 && b.pads.size() == 1, "each name once");
+            std::string bad;
+            t.IsTrue(!parse("X BANANA", b, &bad) && bad == "BANANA", "an unknown name refused");
+            for (int i = 0; i < Count; ++i)
+            {
+                Binding again;
+                t.IsTrue(parse(format(d.buttons[i]), again) && again == d.buttons[i], std::string("round trip: ") + kButtons[i].name);
+            }
+            const auto setVariable = [](const char *name, const char *value) {
+#ifdef _WIN32
+                _putenv_s(name, value ? value : "");
+#else
+                if (value)
+                    setenv(name, value, 1);
+                else
+                    unsetenv(name);
+#endif
+            };
+            setVariable("PS2X_PAD_CROSS", "K PAD_EAST");
+            setVariable("PS2X_PAD_CIRCLE", "NOT_A_KEY");
+            std::string problems;
+            const Map m = fromEnvironment(&problems);
+            setVariable("PS2X_PAD_CROSS", nullptr);
+            setVariable("PS2X_PAD_CIRCLE", nullptr);
+            t.IsTrue(format(m.buttons[Cross]) == "K PAD_EAST", "cross from its variable");
+            t.IsTrue(m.buttons[Circle] == d.buttons[Circle] && problems.find("PS2X_PAD_CIRCLE") != std::string::npos,
+                     "a variable that does not parse: the default kept, the problem named");
+            t.IsTrue(m.buttons[Square] == d.buttons[Square], "the others: their defaults");
         });
     });
 }

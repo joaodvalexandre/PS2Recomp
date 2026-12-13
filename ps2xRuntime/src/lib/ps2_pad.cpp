@@ -1,6 +1,12 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
+#include "runtime/ps2_pad_bindings.h" // MKSM
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 namespace
 {
@@ -25,7 +31,59 @@ namespace
     constexpr uint16_t PAD_L2 = 0x0100u;
 }
 
-bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
+// MKSM: the bindings of ps2_pad_bindings.h (PS2X_PAD_<BUTTON>, read again after reloadBindings()); the keyboard and the
+// gamepad press together; player 1 (port 0) has the keyboard and the first gamepad, player 2 (port 1) the second
+// gamepad (PS2X_PAD_PLAYER2=pad1: the first gamepad, player 1 keeping the keyboard alone).
+static_assert(KEY_SPACE == 32 && KEY_A == 65 && KEY_ESCAPE == 256 && KEY_F1 == 290 && KEY_KP_0 == 320 &&
+                  KEY_LEFT_SHIFT == 340 && KEY_KB_MENU == 348,
+              "ps2_pad_bindings.h's key codes are raylib's");
+static_assert(GAMEPAD_BUTTON_LEFT_FACE_UP == 1 && GAMEPAD_BUTTON_RIGHT_FACE_DOWN == 7 &&
+                  GAMEPAD_BUTTON_LEFT_TRIGGER_1 == 9 && GAMEPAD_BUTTON_MIDDLE_RIGHT == 15 &&
+                  GAMEPAD_BUTTON_RIGHT_THUMB == 17,
+              "ps2_pad_bindings.h's gamepad codes are raylib's");
+
+namespace
+{
+    using PS2PadBindings::kButtons;
+    static_assert(kButtons[PS2PadBindings::Up].mask == PAD_UP && kButtons[PS2PadBindings::Down].mask == PAD_DOWN &&
+                      kButtons[PS2PadBindings::Left].mask == PAD_LEFT && kButtons[PS2PadBindings::Right].mask == PAD_RIGHT &&
+                      kButtons[PS2PadBindings::Cross].mask == PAD_CROSS && kButtons[PS2PadBindings::Circle].mask == PAD_CIRCLE &&
+                      kButtons[PS2PadBindings::Square].mask == PAD_SQUARE &&
+                      kButtons[PS2PadBindings::Triangle].mask == PAD_TRIANGLE && kButtons[PS2PadBindings::L1].mask == PAD_L1 &&
+                      kButtons[PS2PadBindings::R1].mask == PAD_R1 && kButtons[PS2PadBindings::L2].mask == PAD_L2 &&
+                      kButtons[PS2PadBindings::R2].mask == PAD_R2 && kButtons[PS2PadBindings::L3].mask == PAD_L3 &&
+                      kButtons[PS2PadBindings::R3].mask == PAD_R3 && kButtons[PS2PadBindings::Start].mask == PAD_START &&
+                      kButtons[PS2PadBindings::Select].mask == PAD_SELECT,
+                  "the bindings' masks are the pad's");
+
+    std::atomic<bool> g_bindingsStale{true};
+    std::mutex g_bindingsMutex;
+    PS2PadBindings::Map g_bindings;
+    bool g_player2FirstPad = false;
+
+    const PS2PadBindings::Map &currentBindings()
+    {
+        if (g_bindingsStale.exchange(false))
+        {
+            std::string problems;
+            PS2PadBindings::Map map = PS2PadBindings::fromEnvironment(&problems);
+            const char *player2 = std::getenv("PS2X_PAD_PLAYER2");
+            std::lock_guard<std::mutex> lock(g_bindingsMutex);
+            g_bindings = map;
+            g_player2FirstPad = player2 && std::strcmp(player2, "pad1") == 0;
+            if (!problems.empty())
+                std::fprintf(stderr, "[pad] bindings not understood, defaults kept: %s\n", problems.c_str());
+        }
+        return g_bindings;
+    }
+}
+
+void PSPadBackend::reloadBindings()
+{
+    g_bindingsStale = true;
+}
+
+bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
 {
     if (!data || size < 32)
         return false;
@@ -37,86 +95,36 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[3] = 0xFF;
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
 
+    const PS2PadBindings::Map &bindings = currentBindings();
+    const bool keyboard = port == 0;
+    const int gamepad = port == 0 ? (g_player2FirstPad ? -1 : 0) : (g_player2FirstPad ? 0 : port);
+    const bool useGamepad = gamepad >= 0 && IsGamepadAvailable(gamepad);
+
     uint16_t btns = 0xFFFFu;
-    constexpr int kGamepad = 0;
-    const bool useGamepad = IsGamepadAvailable(kGamepad);
-    auto clearBit = [&btns](uint16_t mask)
-    { btns &= ~mask; };
+    for (int i = 0; i < PS2PadBindings::Count; ++i)
+    {
+        const PS2PadBindings::Binding &b = bindings.buttons[i];
+        bool down = false;
+        if (keyboard)
+            for (int key : b.keys)
+                down = down || IsKeyDown(key);
+        if (useGamepad)
+            for (int button : b.pads)
+                down = down || IsGamepadButtonDown(gamepad, button);
+        if (down)
+            btns &= static_cast<uint16_t>(~PS2PadBindings::kButtons[i].mask);
+    }
 
     if (useGamepad)
     {
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
-            clearBit(PAD_UP);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
-            clearBit(PAD_DOWN);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
-            clearBit(PAD_LEFT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
-            clearBit(PAD_RIGHT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
-            clearBit(PAD_CROSS);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
-            clearBit(PAD_CIRCLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
-            clearBit(PAD_SQUARE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
-            clearBit(PAD_TRIANGLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
-            clearBit(PAD_L1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
-            clearBit(PAD_R1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
-            clearBit(PAD_L2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
-            clearBit(PAD_R2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
-            clearBit(PAD_START);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
-            clearBit(PAD_SELECT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
-            clearBit(PAD_L3);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
-            clearBit(PAD_R3);
-
-        float lx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_X);
-        float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
-        float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
-        float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
+        float lx = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_X);
+        float ly = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_LEFT_Y);
+        float rx = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_X);
+        float ry = GetGamepadAxisMovement(gamepad, GAMEPAD_AXIS_RIGHT_Y);
         data[6] = static_cast<uint8_t>(128 + lx * 127);
         data[7] = static_cast<uint8_t>(128 + ly * 127);
         data[4] = static_cast<uint8_t>(128 + rx * 127);
         data[5] = static_cast<uint8_t>(128 + ry * 127);
-    }
-    else
-    {
-        if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W))
-            clearBit(PAD_UP);
-        if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S))
-            clearBit(PAD_DOWN);
-        if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A))
-            clearBit(PAD_LEFT);
-        if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D))
-            clearBit(PAD_RIGHT);
-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
-            clearBit(PAD_CROSS);
-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
-            clearBit(PAD_CIRCLE);
-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
-            clearBit(PAD_SQUARE);
-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
-            clearBit(PAD_TRIANGLE);
-        if (IsKeyDown(KEY_Q))
-            clearBit(PAD_L1);
-        if (IsKeyDown(KEY_E))
-            clearBit(PAD_R1);
-        if (IsKeyDown(KEY_LEFT_SHIFT))
-            clearBit(PAD_L2);
-        if (IsKeyDown(KEY_RIGHT_SHIFT))
-            clearBit(PAD_R2);
-        if (IsKeyDown(KEY_ENTER))
-            clearBit(PAD_START);
-        if (IsKeyDown(KEY_TAB))
-            clearBit(PAD_SELECT);
     }
 
     data[2] = static_cast<uint8_t>(btns & 0xFF);
