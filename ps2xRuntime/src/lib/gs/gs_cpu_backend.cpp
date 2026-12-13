@@ -1513,6 +1513,78 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
         m_transferState.y = m_transfer.trxpos.dsay + (m_transferState.copiedPixels / rrw);
     };
 
+    // MKSM: the formats of whole bytes are copied a run of a row at a time: the position is advanced once per run
+    // instead of a division and a modulo per pixel (a menu's texture uploads took a third of the VIF1 thread)
+    uint32_t bytesPerPixel = 0u;
+    switch (dpsm)
+    {
+    case GS_PSM_CT32:
+    case GS_PSM_Z32:
+        bytesPerPixel = 4u;
+        break;
+    case GS_PSM_CT24:
+    case GS_PSM_Z24:
+        bytesPerPixel = 3u;
+        break;
+    case GS_PSM_CT16:
+    case GS_PSM_CT16S:
+    case GS_PSM_Z16:
+    case GS_PSM_Z16S:
+        bytesPerPixel = 2u;
+        break;
+    case GS_PSM_T8:
+    case GS_PSM_T8H:
+        bytesPerPixel = 1u;
+        break;
+    default:
+        break;
+    }
+    if (bytesPerPixel != 0u)
+    {
+        const auto write = m_writeVramFuncs[dpsm & 0x3Fu];
+        while (sizeBytes - offset >= bytesPerPixel && m_transferState.direction == 0u)
+        {
+            const uint32_t column = m_transferState.x - dsax;
+            const uint32_t rowLeft = column < rrw ? rrw - column : 1u;
+            const uint32_t left = m_transferState.totalPixels - m_transferState.copiedPixels;
+            const uint32_t run = std::min<uint32_t>(std::min<uint32_t>(rowLeft, left),
+                                                    (sizeBytes - offset) / bytesPerPixel);
+            const uint32_t x0 = m_transferState.x, y = m_transferState.y;
+            const uint8_t *src = data + offset;
+            switch (bytesPerPixel)
+            {
+            case 4u:
+                for (uint32_t i = 0; i < run; ++i, src += 4)
+                {
+                    uint32_t value;
+                    std::memcpy(&value, src, sizeof(value));
+                    write(m_vram, dbp, dbw, x0 + i, y, value);
+                }
+                break;
+            case 3u:
+                for (uint32_t i = 0; i < run; ++i, src += 3)
+                    write(m_vram, dbp, dbw, x0 + i, y,
+                          uint32_t(src[0]) | (uint32_t(src[1]) << 8u) | (uint32_t(src[2]) << 16u));
+                break;
+            case 2u:
+                for (uint32_t i = 0; i < run; ++i, src += 2)
+                {
+                    uint16_t value;
+                    std::memcpy(&value, src, sizeof(value));
+                    write(m_vram, dbp, dbw, x0 + i, y, value);
+                }
+                break;
+            default:
+                for (uint32_t i = 0; i < run; ++i)
+                    write(m_vram, dbp, dbw, x0 + i, y, src[i]);
+                break;
+            }
+            offset += run * bytesPerPixel;
+            advancePixel(run);
+        }
+        return;
+    }
+
     while (offset < sizeBytes && m_transferState.direction == 0u)
     {
         switch (dpsm)

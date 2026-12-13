@@ -735,7 +735,7 @@ void register_ps2_gs_tests()
         // MKSM: libgraph's display modes. sceGsResetGraph sets SMODE1 for the video mode (a GS emulation that models the CRTC,
         // paraLLEl-GS, reads the mode from it) and the display registers directly; sceGsSetDefDBuff fills DISPLAY in output
         // clocks and raster lines as libgraph does; the CPU backend shows half of DH's lines per field in interlaced frame
-        // mode, so Shaolin Monks' 640x256 PAL fields are still presented at their own height.
+        // mode, so MKSM's 640x256 PAL fields are still presented at their own height.
         tc.Run("libgraph's PAL display modes: SMODE1, DISPLAY in clocks and lines, a field's height", [](TestCase &t)
         {
             PS2Runtime runtime;
@@ -2241,6 +2241,38 @@ void register_ps2_gs_tests()
                 }
             }
             t.IsTrue(imageOk, "odd REGLIST payload should not corrupt alignment of the following IMAGE tag");
+        });
+
+        // MKSM: an upload of whole-byte texels is copied a run of a row at a time
+        tc.Run("IMAGE upload of PSMT8 rows at an offset lands every texel", [](TestCase &t)
+        {
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), nullptr);
+
+            constexpr uint32_t kW = 5u, kH = 3u, kX = 3u, kY = 2u, kBw = 2u;
+            const uint64_t bitblt = (static_cast<uint64_t>(kBw) << 48) | (static_cast<uint64_t>(GS_PSM_T8) << 56);
+            gs.writeRegister(GS_REG_BITBLTBUF, bitblt);
+            gs.writeRegister(GS_REG_TRXPOS, (static_cast<uint64_t>(kX) << 32) | (static_cast<uint64_t>(kY) << 48));
+            gs.writeRegister(GS_REG_TRXREG, static_cast<uint64_t>(kW) | (static_cast<uint64_t>(kH) << 32));
+            gs.writeRegister(GS_REG_TRXDIR, 0ull);
+
+            std::vector<uint8_t> packet;
+            appendU64(packet, makeGifTag(1u, GIF_FMT_IMAGE, 0u, true));
+            appendU64(packet, 0ull);
+            uint8_t payload[16];
+            for (uint32_t i = 0; i < 16u; ++i)
+                payload[i] = static_cast<uint8_t>(0x40u + i);
+            packet.insert(packet.end(), payload, payload + sizeof(payload));
+            gs.processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
+
+            bool ok = true;
+            for (uint32_t y = 0; y < kH; ++y)
+                for (uint32_t x = 0; x < kW; ++x)
+                    ok = ok && vram[GSPSMT8::addrPSMT8(0u, kBw, kX + x, kY + y)] == payload[y * kW + x];
+            t.IsTrue(ok, "each texel of a 5x3 PSMT8 upload at (3, 2) should be at its swizzled address");
+            t.Equals(static_cast<uint32_t>(vram[GSPSMT8::addrPSMT8(0u, kBw, kX + kW, kY)]), 0u,
+                     "the texel after a row's end should stay untouched");
         });
 
         tc.Run("GIF REGLIST NREG=0 is treated as sixteen descriptors", [](TestCase &t)
@@ -4588,7 +4620,7 @@ void register_ps2_gs_tests()
         });
 
         // MKSM: field rendering is shown as the TV picture: the displayed field and the one before it woven at twice the
-        // height, in the order that combs least, each row blended with its neighbours. Shaolin Monks draws every other
+        // height, in the order that combs least, each row blended with its neighbours. MKSM draws every other
         // field half a line lower in its own vertices; shown one after the other, the picture moved a line every frame.
         // MKSM: a 2x field of paraLLEl-GS's field-aware scanout keeps its own rows (the even ones), which the weave
         // then interleaves as at 1x: the woven high-resolution picture (PS2X_GS_RESOLUTION=2).
