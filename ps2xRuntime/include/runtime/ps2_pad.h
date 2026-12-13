@@ -23,6 +23,9 @@ public:
     // mouse (F10, a click in play, menus, the focus), its buttons and wheel, and its speed for the right stick
     static void windowFrame();
     static bool mouseCaptured();
+    // MKSM 0112: the game is in Ko-op or Versus (told by the game's override): with PS2X_PAD_PLAYER2=auto and one
+    // gamepad, that gamepad plays player 2
+    static void setMultiplayer(bool multiplayer);
 };
 
 #endif

@@ -481,6 +481,47 @@ namespace PS2PadBindings
         return 0;
     }
 
+    // MKSM 0112: the gamepad each player's port reads. PS2X_PAD_PLAYER2: auto (unset too), pad2, pad1.
+    //   pad2: player 1 has the keyboard and the first gamepad, player 2 the second;
+    //   pad1: player 1 the keyboard alone, player 2 the first gamepad;
+    //   auto: as pad2, but when the game enters Ko-op or Versus (PSPadBackend::setMultiplayer) with one gamepad
+    //   only, that gamepad plays player 2 and player 1 the keyboard (a second gamepad connected later then joins
+    //   player 1), until the game leaves the mode; decided once on entering it, so no player's gamepad changes hands.
+    enum Player2 { Player2Auto, Player2SecondPad, Player2FirstPad };
+
+    inline int player2Named(const char *value)
+    {
+        if (value && std::strcmp(value, "pad2") == 0)
+            return Player2SecondPad;
+        if (value && std::strcmp(value, "pad1") == 0)
+            return Player2FirstPad;
+        return Player2Auto;
+    }
+
+    struct PortPads
+    {
+        bool multiplayer = false;
+        bool firstPadToPlayer2 = false; // auto's decision
+    };
+
+    // the gamepads of ports 0 and 1 (-1: none)
+    inline void portPads(int player2, PortPads &s, bool multiplayer, bool secondPad, int &pad0, int &pad1)
+    {
+        if (player2 == Player2FirstPad)
+        {
+            pad0 = -1;
+            pad1 = 0;
+            return;
+        }
+        if (player2 == Player2Auto && multiplayer && !s.multiplayer)
+            s.firstPadToPlayer2 = !secondPad;
+        s.multiplayer = multiplayer;
+        if (!multiplayer || player2 != Player2Auto)
+            s.firstPadToPlayer2 = false;
+        pad0 = s.firstPadToPlayer2 ? 1 : 0;
+        pad1 = s.firstPadToPlayer2 ? 0 : 1;
+    }
+
     // MKSM 0110: which device the prompts follow after a read: 0 none yet, 1 keyboard, 2 gamepad (PSPadBackend::
     // InputDevice). Only player 1's port (0) decides; the keyboard wins when both were used; a gamepad that went away
     // (not useGamepad) hands the prompts back to the keyboard.

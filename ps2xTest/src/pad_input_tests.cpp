@@ -887,5 +887,34 @@ void register_pad_input_tests()
                          mouseCaptureStep(c, false, true, false, true, true) == 0,
                      "the mouse camera off: given back, never taken");
         });
+
+        // MKSM: patch 0112: the gamepads of the two ports, Ko-op and Versus with one gamepad
+        tc.Run("player 2's gamepad: pad2, pad1, and auto from the game's mode", [](TestCase &t)
+        {
+            using namespace PS2PadBindings;
+            t.IsTrue(player2Named(nullptr) == Player2Auto && player2Named("auto") == Player2Auto &&
+                         player2Named("pad2") == Player2SecondPad && player2Named("pad1") == Player2FirstPad,
+                     "the setting's names");
+            PortPads s;
+            int p0 = 9, p1 = 9;
+            portPads(Player2FirstPad, s, false, true, p0, p1);
+            t.IsTrue(p0 == -1 && p1 == 0, "pad1: player 1 the keyboard alone, player 2 the first gamepad");
+            portPads(Player2SecondPad, s, true, false, p0, p1);
+            t.IsTrue(p0 == 0 && p1 == 1, "pad2: always the first and the second gamepad");
+
+            s = PortPads{};
+            portPads(Player2Auto, s, false, false, p0, p1);
+            t.IsTrue(p0 == 0 && p1 == 1, "auto, one player: the first gamepad is player 1's");
+            portPads(Player2Auto, s, true, false, p0, p1);
+            t.IsTrue(p0 == 1 && p1 == 0, "auto, two players and one gamepad: it plays player 2");
+            portPads(Player2Auto, s, true, true, p0, p1);
+            t.IsTrue(p0 == 1 && p1 == 0, "a second gamepad connected later joins player 1; the first stays player 2's");
+            portPads(Player2Auto, s, false, true, p0, p1);
+            t.IsTrue(p0 == 0 && p1 == 1, "one player again: back as it was");
+            portPads(Player2Auto, s, true, true, p0, p1);
+            t.IsTrue(p0 == 0 && p1 == 1, "two players with two gamepads: one each");
+            portPads(Player2Auto, s, true, false, p0, p1);
+            t.IsTrue(p0 == 0 && p1 == 1, "the second gamepad gone during the mode: nothing changes hands");
+        });
     });
 }

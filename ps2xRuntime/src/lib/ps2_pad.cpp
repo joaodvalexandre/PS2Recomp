@@ -72,7 +72,8 @@ namespace
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
     }
-    bool g_player2FirstPad = false;
+    int g_player2 = PS2PadBindings::Player2Auto; // MKSM 0112
+    std::atomic<bool> g_multiplayer{false};
 
     // MKSM 0111: the mouse, written by the window's thread (PSPadBackend::windowFrame), read by the pad reads
     std::atomic<bool> g_mouseStale{true};
@@ -95,7 +96,7 @@ namespace
             std::lock_guard<std::mutex> lock(g_bindingsMutex);
             g_bindings = map;
             g_menuBindings = menu;
-            g_player2FirstPad = player2 && std::strcmp(player2, "pad1") == 0;
+            g_player2 = PS2PadBindings::player2Named(player2);
             g_escapeButton[0] = PS2PadBindings::buttonNamed(std::getenv("PS2X_PAD_ESCAPE"));
             g_escapeButton[1] = PS2PadBindings::buttonNamed(std::getenv("PS2X_PAD_MENU_ESCAPE"));
             if (!problems.empty())
@@ -109,6 +110,11 @@ void PSPadBackend::reloadBindings()
 {
     g_bindingsStale = true;
     g_mouseStale = true;
+}
+
+void PSPadBackend::setMultiplayer(bool multiplayer)
+{
+    g_multiplayer = multiplayer;
 }
 
 bool PSPadBackend::mouseCaptured()
@@ -237,7 +243,17 @@ bool PSPadBackend::readState(int port, int /*slot*/, uint8_t *data, size_t size)
     const bool menu = nowMs() < g_menuUntil.load();
     const PS2PadBindings::Map &bindings = currentBindings(menu);
     const bool keyboard = port == 0;
-    const int gamepad = port == 0 ? (g_player2FirstPad ? -1 : 0) : (g_player2FirstPad ? 0 : port);
+    // MKSM 0112: which gamepad this port reads
+    static PS2PadBindings::PortPads portState;
+    int pads[2] = {0, 1};
+    const bool multiplayer = g_multiplayer.load();
+    const bool wasFirstToPlayer2 = portState.firstPadToPlayer2;
+    PS2PadBindings::portPads(g_player2, portState, multiplayer, IsGamepadAvailable(1), pads[0], pads[1]);
+    if (portState.firstPadToPlayer2 != wasFirstToPlayer2)
+        std::fprintf(stderr, portState.firstPadToPlayer2
+                                 ? "[pad] two players with one gamepad: the gamepad plays player 2, player 1 the keyboard\n"
+                                 : "[pad] one player again: the first gamepad plays player 1\n");
+    const int gamepad = port < 2 ? pads[port] : port;
     const bool useGamepad = gamepad >= 0 && IsGamepadAvailable(gamepad);
 
     struct RaylibSource
