@@ -235,6 +235,55 @@ namespace
         }
     }
 
+    // MKSM: hookFunction. A function that suspends at a call and is resumed through its resume entry, hooked.
+    constexpr uint32_t kHookStartPc = 0x00160800u;
+    constexpr uint32_t kHookResumePc = 0x00160810u;
+    constexpr uint32_t kHookEndPc = 0x00160820u;
+    constexpr uint32_t kHookReturnPc = 0x00160900u;
+    constexpr uint32_t kHookFirstWord = 0x27BDFFE0u;
+    int g_hookOriginalStarts = 0;
+    int g_hookOriginalResumes = 0;
+    int g_hookBefore = 0;
+    int g_hookAfter = 0;
+
+    void hookOriginalFunction(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kHookStartPc)
+        {
+            ++g_hookOriginalStarts;
+            ctx->pc = kHookResumePc;
+            EeScheduler &scheduler = runtime->eeScheduler();
+            scheduler.waitVSync(scheduler.currentVSyncTick());
+            return;
+        }
+        ++g_hookOriginalResumes;
+        ctx->pc = getRegU32(ctx, 31);
+    }
+
+    void hookNeighborFunction(uint8_t *, R5900Context *, PS2Runtime *)
+    {
+    }
+
+    void hookReturnFunction(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void hookBefore(uint8_t *, R5900Context *)
+    {
+        ++g_hookBefore;
+    }
+
+    void hookAfter(uint8_t *, R5900Context *ctx)
+    {
+        // the call has returned: the pc is the caller's address
+        if (ctx->pc == kHookReturnPc)
+        {
+            ++g_hookAfter;
+        }
+    }
+
     constexpr uint32_t kSpinningGuestPc = 0x00160300u;
     std::atomic<bool> g_spinSawVSync{false};
     std::chrono::steady_clock::time_point g_spinStart{};
@@ -776,6 +825,74 @@ void register_ps2_runtime_interrupt_tests()
             t.Equals(g_wrapOriginalResumes, 1, "the original was resumed once");
             t.Equals(g_wrapperCalls, 2, "the wrapper ran at the start and again at the resume");
             t.Equals(g_wrapperAfter, 1, "the wrapper's after code ran once, when the function finished");
+        });
+
+        tc.Run("hookFunction runs before and after once per outer call, not again at a resume entry", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kHookStartPc, hookOriginalFunction);
+            env.runtime.registerFunction(kHookResumePc, hookOriginalFunction);
+            env.runtime.registerFunction(kHookEndPc, hookNeighborFunction);
+            env.runtime.registerFunction(kHookReturnPc, hookReturnFunction);
+            const uint32_t word = kHookFirstWord;
+            std::memcpy(env.runtime.memory().getRDRAM() + kHookStartPc, &word, sizeof(word));
+
+            PS2Runtime::FunctionHook hook;
+            hook.address = kHookStartPc;
+            hook.end = kHookEndPc;
+            hook.firstWord = kHookFirstWord;
+            hook.name = "test hook";
+            hook.before = hookBefore;
+            hook.after = hookAfter;
+            t.IsTrue(env.runtime.hookFunction(hook), "the hook is installed");
+            t.IsTrue(env.runtime.lookupFunction(kHookResumePc) != hookOriginalFunction, "the resume entry is wrapped");
+            t.IsTrue(env.runtime.lookupFunction(kHookEndPc) == hookNeighborFunction, "the next function is untouched");
+
+            g_hookOriginalStarts = g_hookOriginalResumes = g_hookBefore = g_hookAfter = 0;
+            R5900Context mainContext{};
+            mainContext.pc = kHookStartPc;
+            mainContext.r[31] = _mm_set_epi64x(0, static_cast<int64_t>(kHookReturnPc));
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+            env.runtime.eeScheduler().run();
+
+            t.Equals(g_hookOriginalStarts, 1, "the original ran once from its start");
+            t.Equals(g_hookOriginalResumes, 1, "the original was resumed once");
+            t.Equals(g_hookBefore, 1, "before ran once, at the entry only");
+            t.Equals(g_hookAfter, 1, "after ran once, when the call returned");
+        });
+
+        tc.Run("hookFunction refuses a wrong first word, a missing function and an address outside RAM", [](TestCase &t)
+        {
+            TestEnv env;
+            t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+            env.runtime.registerFunction(kHookStartPc + 0x100u, hookOriginalFunction);
+            env.runtime.registerFunction(kHookEndPc + 0x100u, hookNeighborFunction);
+            const uint32_t word = kHookFirstWord;
+            std::memcpy(env.runtime.memory().getRDRAM() + kHookStartPc + 0x100u, &word, sizeof(word));
+
+            PS2Runtime::FunctionHook hook;
+            hook.address = kHookStartPc + 0x100u;
+            hook.end = kHookEndPc + 0x100u;
+            hook.firstWord = kHookFirstWord ^ 1u;
+            hook.name = "wrong word";
+            t.IsTrue(!env.runtime.hookFunction(hook), "a wrong first word refuses");
+            t.IsTrue(env.runtime.lookupFunction(hook.address) == hookOriginalFunction, "nothing was wrapped");
+
+            hook.firstWord = kHookFirstWord;
+            hook.address = 0x00170000u;
+            hook.end = 0x00170010u;
+            hook.name = "no function";
+            std::memcpy(env.runtime.memory().getRDRAM() + hook.address, &word, sizeof(word));
+            t.IsTrue(!env.runtime.hookFunction(hook), "no generated function at the address refuses");
+
+            hook.address = PS2_RAM_SIZE;
+            t.IsTrue(!env.runtime.hookFunction(hook), "an address outside RAM refuses");
+
+            hook.address = kHookStartPc + 0x100u;
+            hook.end = kHookEndPc + 0x100u;
+            hook.name = "no callbacks";
+            t.IsTrue(env.runtime.hookFunction(hook), "a hook without callbacks installs");
         });
 
         tc.Run("a guest loop that spends host time still receives the VBlank", [](TestCase &t)

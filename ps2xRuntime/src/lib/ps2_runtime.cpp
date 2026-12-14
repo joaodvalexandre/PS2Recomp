@@ -35,6 +35,8 @@
 #include <fstream>
 #include <algorithm>
 #include <array>
+#include <cstdio>
+#include <utility>
 #include <cstring>
 #include <limits>
 #include <chrono>
@@ -1563,6 +1565,98 @@ size_t PS2Runtime::replaceFunctionWithResumes(uint32_t start, uint32_t end, Reco
     return replaced;
 }
 
+// MKSM: hookFunction. The recompiled function table holds plain function pointers, so each hook gets one of a fixed
+// pool of trampolines (a template on the slot number) that finds its state in a static array.
+namespace
+{
+    struct FunctionHookSlot
+    {
+        PS2Runtime::FunctionHook hook;
+        PS2Runtime::RecompiledFunction original = nullptr;
+        uint32_t pendingReturn = 0u;
+        bool used = false;
+    };
+
+    FunctionHookSlot g_functionHooks[PS2Runtime::kMaxFunctionHooks];
+
+    template <size_t I>
+    void functionHookTrampoline(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        FunctionHookSlot &slot = g_functionHooks[I];
+        if (ctx->pc == slot.hook.address)
+        {
+            slot.pendingReturn = getRegU32(ctx, 31);
+            if (slot.hook.before != nullptr)
+            {
+                slot.hook.before(rdram, ctx);
+            }
+        }
+        slot.original(rdram, ctx, runtime);
+        if (slot.pendingReturn != 0u && ctx->pc == slot.pendingReturn)
+        {
+            slot.pendingReturn = 0u;
+            if (slot.hook.after != nullptr)
+            {
+                slot.hook.after(rdram, ctx);
+            }
+        }
+    }
+
+    template <size_t... I>
+    constexpr std::array<PS2Runtime::RecompiledFunction, sizeof...(I)> makeFunctionHookTrampolines(
+        std::index_sequence<I...>)
+    {
+        return {&functionHookTrampoline<I>...};
+    }
+
+    constexpr auto g_functionHookTrampolines =
+        makeFunctionHookTrampolines(std::make_index_sequence<PS2Runtime::kMaxFunctionHooks>{});
+}
+
+bool PS2Runtime::hookFunction(const FunctionHook &hook)
+{
+    const char *name = hook.name != nullptr ? hook.name : "";
+    uint32_t word = 0u;
+    uint8_t *const rdram = m_memory.getRDRAM();
+    if (rdram == nullptr || hook.address >= PS2_RAM_SIZE || hook.address + 4u > PS2_RAM_SIZE)
+    {
+        std::fprintf(stderr, "[ps2x-hook] %s not found at 0x%08X\n", name, hook.address);
+        return false;
+    }
+    std::memcpy(&word, rdram + hook.address, sizeof(word));
+    if (word != hook.firstWord)
+    {
+        std::fprintf(stderr, "[ps2x-hook] %s not found at 0x%08X (word 0x%08X, expected 0x%08X)\n", name,
+                     hook.address, word, hook.firstWord);
+        return false;
+    }
+    size_t index = kMaxFunctionHooks;
+    for (size_t i = 0u; i < kMaxFunctionHooks; ++i)
+    {
+        if (!g_functionHooks[i].used)
+        {
+            index = i;
+            break;
+        }
+    }
+    if (index == kMaxFunctionHooks)
+    {
+        std::fprintf(stderr, "[ps2x-hook] %s: no free hook slot\n", name);
+        return false;
+    }
+    FunctionHookSlot &slot = g_functionHooks[index];
+    slot.hook = hook;
+    slot.pendingReturn = 0u;
+    slot.original = nullptr;
+    if (replaceFunctionWithResumes(hook.address, hook.end, g_functionHookTrampolines[index], &slot.original) == 0u)
+    {
+        std::fprintf(stderr, "[ps2x-hook] %s could not be wrapped\n", name);
+        return false;
+    }
+    slot.used = true;
+    return true;
+}
+
 bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)
 {
     return replaceFunction(address, func);
@@ -3037,6 +3131,7 @@ void PS2Runtime::run()
 #endif
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+#ifdef PS2X_GS_PARALLEL // MKSM: the native backend is part of the GPU build only (the Linux test build has the CPU one)
         {
             // MKSM: the native backend draws at the screen resolution (display.screen_resolution, the monitor's own by
             // default): the picture as it would fill such a screen, in a window too (scaled down to it)
@@ -3051,6 +3146,7 @@ void PS2Runtime::run()
                                                                 m_displayAspect.load(std::memory_order_relaxed));
             NativeGSSetPictureSize(uint32_t(std::max(0.0f, shown.width)), uint32_t(std::max(0.0f, shown.height)));
         }
+#endif
         UploadFrame(frameTex, this, presentWidth, presentHeight);
         if (ps2HostSmoothScaling() != smoothScaling)
         {

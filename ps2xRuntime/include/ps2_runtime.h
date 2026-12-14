@@ -358,6 +358,24 @@ public:
     // `start` outside the table, a null wrapper or end <= start).
     size_t replaceFunctionWithResumes(uint32_t start, uint32_t end, RecompiledFunction wrapper,
                                       RecompiledFunction *original = nullptr);
+    // MKSM: a hook on a generated function (the idiom of a game override module): `before` runs once at the entry
+    // (pc == address) and `after` once when the call that entered at the start returns to its caller; neither runs
+    // again when the function is resumed through one of its resume entries (patches/0075). `firstWord` is checked
+    // against the instruction at `address` first (a wrong disc region or release): on a mismatch, or when the
+    // function cannot be wrapped, nothing is hooked, a line is logged and false is returned. `end` is the next
+    // function's address. Either callback may be null. At most kMaxFunctionHooks hooks; a function hooked again is
+    // wrapped again (the later hook runs outside the earlier one).
+    struct FunctionHook
+    {
+        uint32_t address = 0u;
+        uint32_t end = 0u;
+        uint32_t firstWord = 0u;
+        const char *name = "";
+        void (*before)(uint8_t *, R5900Context *) = nullptr;
+        void (*after)(uint8_t *, R5900Context *) = nullptr;
+    };
+    static constexpr size_t kMaxFunctionHooks = 128u;
+    bool hookFunction(const FunctionHook &hook);
     bool hasFunction(uint32_t address) const;
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,
