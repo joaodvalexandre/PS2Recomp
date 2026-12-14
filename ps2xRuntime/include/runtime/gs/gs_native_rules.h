@@ -5,6 +5,7 @@
 // rectangle of a circuit.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -142,6 +143,23 @@ namespace GSNative
     inline bool dateBit7(uint8_t stored)
     {
         return stored > 254u;
+    }
+
+    // MKSM 0121: CLAMP's region modes along one axis (WMS or WMT), on a coordinate in texels: region clamp (2) keeps it
+    // within the texels MIN..MAX, half a texel inside their edges so that bilinear filtering reads none outside; region
+    // repeat (3) makes the texel (texel & MIN) | MAX, the position within it kept. Repeat (0) and clamp (1) are the
+    // sampler's. The fragment shader does the same.
+    inline float regionCoord(uint32_t mode, float coord, uint32_t minimum, uint32_t maximum)
+    {
+        if (mode == 2u)
+            return std::min(std::max(coord, float(minimum) + 0.5f), float(maximum) + 0.5f);
+        if (mode == 3u)
+        {
+            const float texel = std::floor(coord);
+            const int32_t wrapped = (int32_t(texel) & int32_t(minimum)) | int32_t(maximum);
+            return float(wrapped) + (coord - texel);
+        }
+        return coord;
     }
 
     // The field a buffer's pictures are for: each new picture shown votes with the field it was first shown on; the

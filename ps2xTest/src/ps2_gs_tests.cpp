@@ -6893,6 +6893,25 @@ void register_ps2_gs_tests()
             t.IsTrue(!GSNative::dateBit7(254) && GSNative::dateBit7(255), "the threshold: above 254");
         });
 
+        tc.Run("native backend: CLAMP's region modes (patch 0121)", [](TestCase &t)
+        {
+            using GSNative::regionCoord;
+            t.IsTrue(regionCoord(0u, 37.25f, 8u, 15u) == 37.25f && regionCoord(1u, -3.0f, 8u, 15u) == -3.0f,
+                     "repeat and clamp are left to the sampler");
+            t.IsTrue(regionCoord(2u, 3.0f, 8u, 15u) == 8.5f && regionCoord(2u, 20.0f, 8u, 15u) == 15.5f &&
+                         regionCoord(2u, 11.25f, 8u, 15u) == 11.25f,
+                     "region clamp: within MIN..MAX, half a texel inside their edges");
+            t.IsTrue(regionCoord(3u, 37.25f, 15u, 32u) == 37.25f && regionCoord(3u, 18.5f, 15u, 32u) == 34.5f,
+                     "region repeat: (texel & MIN) | MAX, the position within the texel kept");
+            bool inside = true;
+            for (int i = -64; i < 128; ++i)
+            {
+                const float c = regionCoord(3u, float(i) + 0.5f, 7u, 16u);
+                inside = inside && c >= 16.0f && c < 24.0f;
+            }
+            t.IsTrue(inside, "region repeat with MIN 7, MAX 16 stays in the texels 16..23, negative coordinates too");
+        });
+
         tc.Run("native backend: the field vote", [](TestCase &t)
         {
             GSNative::FieldVote v;

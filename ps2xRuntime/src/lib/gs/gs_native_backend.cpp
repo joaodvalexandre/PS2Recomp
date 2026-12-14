@@ -254,6 +254,9 @@ uniform int uTme;
 uniform int uTfx;
 uniform int uTcc;
 uniform vec2 uTexScale;
+uniform vec2 uWrap;    // MKSM 0121: CLAMP's WMS and WMT when a region mode (2, 3), else 0
+uniform vec4 uRegion;  // MINU, MAXU, MINV, MAXV
+uniform vec2 uTexSize; // the game texture's size, in texels
 uniform float uTexAlpha;
 uniform int uFge;
 uniform vec3 uFogColor;
@@ -265,6 +268,18 @@ uniform int uDate;       // -1 none, else the alpha bit 7 a pixel of the target 
 uniform sampler2D uDst;  // a copy of the target before the draw
 layout(location = 0, index = 0) out vec4 oColor;
 layout(location = 0, index = 1) out vec4 oBlend; // the alpha the blend uses: the source alpha before FBA
+// GSNative::regionCoord
+float regionCoord(float mode, float coord, float lo, float hi)
+{
+    if (mode == 2.0)
+        return clamp(coord, lo + 0.5, hi + 0.5);
+    if (mode == 3.0)
+    {
+        float texel = floor(coord);
+        return float((int(texel) & int(lo)) | int(hi)) + (coord - texel);
+    }
+    return coord;
+}
 void main()
 {
     if (uDate >= 0)
@@ -278,7 +293,15 @@ void main()
     vec4 c = f;
     if (uTme != 0)
     {
-        vec4 s = texture(uTex, vTex.xy / vTex.z * uTexScale);
+        vec2 uv = vTex.xy / vTex.z;
+        if (uWrap.x >= 2.0 || uWrap.y >= 2.0)
+        {
+            vec2 tx = uv * uTexSize;
+            tx.x = regionCoord(uWrap.x, tx.x, uRegion.x, uRegion.y);
+            tx.y = regionCoord(uWrap.y, tx.y, uRegion.z, uRegion.w);
+            uv = tx / uTexSize;
+        }
+        vec4 s = texture(uTex, uv * uTexScale);
         vec4 t = floor(vec4(s.rgb * 255.0, s.a * uTexAlpha) + 0.5);
         if (uTfx == 1)
             c.rgb = t.rgb;
@@ -338,6 +361,7 @@ void main()
         uint32_t ate, atst, aref, afail;
         uint32_t abe, alphaLo, alphaHi;
         uint32_t tme, tfx, tcc, linear, wrapU, wrapV;
+        uint32_t regionU, regionV, region[4]; // MKSM 0121: CLAMP's region modes (2, 3; else 0) and MINU..MAXV
         uint32_t fge, fogColor, fba;
         uint32_t scissor[4];
         uint32_t texKind; // 0 none, 1 a decoded texture, 2 a colour target
@@ -771,7 +795,7 @@ void main()
         GLuint m_samplers[8] = {};
         GLint m_uInvSize = -1, m_uTme = -1, m_uTfx = -1, m_uTcc = -1, m_uTexScale = -1, m_uTexAlpha = -1, m_uFge = -1,
               m_uFogColor = -1, m_uAtst = -1, m_uAref = -1, m_uAfailPass = -1, m_uFba = -1, m_uTex = -1, m_uDate = -1,
-              m_uDst = -1;
+              m_uDst = -1, m_uWrap = -1, m_uRegion = -1, m_uTexSize = -1;
         std::unordered_map<uint32_t, GlTarget> m_glTargets;
         std::unordered_map<uint32_t, GlDepth> m_glDepths;
         std::unordered_map<uint64_t, GLuint> m_fbos;
@@ -1102,9 +1126,28 @@ void main()
             key.linear = st.linearFilter ? 1u : 0u;
             key.wrapU = uint32_t(ctx.clamp & 3u) == 0u ? 0u : 1u; // REPEAT, or a clamp (the region modes as clamps)
             key.wrapV = uint32_t((ctx.clamp >> 2) & 3u) == 0u ? 0u : 1u;
+            // MKSM 0121: the region modes in the shader (region repeat keeps the sampler's repeat)
+            const uint32_t wms = uint32_t(ctx.clamp & 3u), wmt = uint32_t((ctx.clamp >> 2) & 3u);
+            if (wms >= 2u || wmt >= 2u)
+            {
+                key.regionU = wms >= 2u ? wms : 0u;
+                key.regionV = wmt >= 2u ? wmt : 0u;
+                key.region[0] = uint32_t((ctx.clamp >> 4) & 0x3FFu);
+                key.region[1] = uint32_t((ctx.clamp >> 14) & 0x3FFu);
+                key.region[2] = uint32_t((ctx.clamp >> 24) & 0x3FFu);
+                key.region[3] = uint32_t((ctx.clamp >> 34) & 0x3FFu);
+                if (wms == 3u)
+                    key.wrapU = 0u;
+                if (wmt == 3u)
+                    key.wrapV = 0u;
+            }
             resolveTexture(st, key);
             if (key.texKind == 0u)
+            {
                 key.tme = key.tfx = key.tcc = key.linear = key.wrapU = key.wrapV = 0u;
+                key.regionU = key.regionV = 0u;
+                std::memset(key.region, 0, sizeof(key.region));
+            }
         }
         key.fge = st.prim.fge ? 1u : 0u;
         if (key.fge)
@@ -1372,6 +1415,9 @@ void main()
         m_uFba = m_gl.GetUniformLocation(m_program, "uFba");
         m_uTex = m_gl.GetUniformLocation(m_program, "uTex");
         m_uDate = m_gl.GetUniformLocation(m_program, "uDate");
+        m_uWrap = m_gl.GetUniformLocation(m_program, "uWrap");
+        m_uRegion = m_gl.GetUniformLocation(m_program, "uRegion");
+        m_uTexSize = m_gl.GetUniformLocation(m_program, "uTexSize");
         m_uDst = m_gl.GetUniformLocation(m_program, "uDst");
 
         m_gl.GenVertexArrays(1, &m_vao);
@@ -1706,6 +1752,9 @@ void main()
         m_gl.Uniform1i(m_uTfx, GLint(k.tfx));
         m_gl.Uniform1i(m_uTcc, GLint(k.tcc));
         m_gl.Uniform2f(m_uTexScale, texScaleX, texScaleY);
+        m_gl.Uniform2f(m_uWrap, float(k.regionU), float(k.regionV));
+        m_gl.Uniform4f(m_uRegion, float(k.region[0]), float(k.region[1]), float(k.region[2]), float(k.region[3]));
+        m_gl.Uniform2f(m_uTexSize, float(std::max<uint32_t>(k.texW, 1u)), float(std::max<uint32_t>(k.texH, 1u)));
         m_gl.Uniform1f(m_uTexAlpha, texAlpha);
         m_gl.Uniform1i(m_uFge, GLint(k.fge));
         m_gl.Uniform3f(m_uFogColor, float(k.fogColor & 0xFFu), float((k.fogColor >> 8) & 0xFFu),
