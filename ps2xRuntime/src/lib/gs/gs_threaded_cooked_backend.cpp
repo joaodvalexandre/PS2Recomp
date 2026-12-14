@@ -28,6 +28,7 @@ namespace
             TextureFlush,
             Sync,
             VBlank,
+            Display, // MKSM: patch 0119
             Picture,
             WriteVram,
             Call,
@@ -144,6 +145,14 @@ namespace
         }
 
         PresentationFrame Present(const GSPresentationRequest &request) override { return m_inner->Present(request); }
+
+        void DisplayChanged(const GSPresentationRequest &request) override // MKSM: patch 0119
+        {
+            std::unique_lock<std::mutex> lock = queueLock();
+            m_fill.cmds.push_back({Batch::Kind::Display, uint32_t(m_fill.requests.size()), 0u});
+            m_fill.requests.push_back(request);
+            queued(lock);
+        }
 
         void WaitIdle() override
         {
@@ -274,6 +283,9 @@ namespace
                         break;
                     case Batch::Kind::VBlank:
                         m_inner->VBlank(work.requests[cmd.index]);
+                        break;
+                    case Batch::Kind::Display:
+                        m_inner->DisplayChanged(work.requests[cmd.index]);
                         break;
                     case Batch::Kind::Picture:
                         m_inner->SetPictureSettings(work.words[cmd.index][0], work.words[cmd.index][1] != 0u);

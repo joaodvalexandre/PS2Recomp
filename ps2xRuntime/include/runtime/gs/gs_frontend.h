@@ -147,6 +147,7 @@ public:
     // MKSM: the latched picture when a backend hands it over as a GL texture (the native backend): false otherwise.
     bool latchedGpuFrame(uint32_t &texture, uint32_t &width, uint32_t &height) const;
     void waitBackendIdle(); // MKSM: patch 0114
+    void displayChanged();  // MKSM: patch 0119: DISPFB changed (a flip), handed to the backend in order with the drawing
     bool clearFramebufferContext(uint32_t contextIndex, uint32_t rgba);
     bool clearActiveFramebuffer(uint32_t rgba);
     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }

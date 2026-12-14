@@ -783,6 +783,17 @@ void GS::waitBackendIdle()
         m_backend->WaitIdle();
 }
 
+// MKSM: patch 0119. The game flipped (DISPFB changed): the backend gets the display registers and the field as a
+// command in order with the drawing, so a backend that draws on a thread of its own shows a buffer once the drawing
+// queued before the flip is done (the registers already name it while its last passes are still queued). Under the
+// state lock, as the drawing calls: the lifetime lock is held by the window thread while it presents.
+void GS::displayChanged()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (m_privRegs && m_backend)
+        m_backend->DisplayChanged(buildPresentationRequestUnlocked());
+}
+
 bool GS::latchedGpuFrame(uint32_t &texture, uint32_t &width, uint32_t &height) const
 {
     std::lock_guard<std::mutex> lock(m_presentationMutex);

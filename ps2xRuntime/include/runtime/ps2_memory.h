@@ -338,10 +338,9 @@ public:
     // image that continues into the next VIF packet is sent on as it is, without the IMAGE tag the CPU frontend needs.
     void setGifPathsStateful(bool stateful) { m_gifPathsStateful = stateful; }
 
-    // MKSM: a write to a privileged GS register (the display's: DISPFB, DISPLAY, PMODE ...; not CSR) first waits for
-    // the GS backend to have run what it was given (patch 0114): the window must not show a buffer whose drawing is
-    // still queued on the backend's thread (the prologue cutscene's letterbox bars missing for a frame)
-    void setGsIdleWait(std::function<void()> wait) { m_gsIdleWait = std::move(wait); }
+    // MKSM: a store to DISPFB1 or DISPFB2 (a flip) is handed on as a command in order with the drawing (patch 0119,
+    // GS::displayChanged), so that the window shows a buffer once the drawing queued before the flip is done
+    void setGsDisplayWritten(std::function<void()> written) { m_gsDisplayWritten = std::move(written); }
 
     using Vu1MscalCallback = std::function<void(uint32_t startPC, uint32_t top, uint32_t itop)>;
     void setVu1MscalCallback(Vu1MscalCallback cb)
@@ -451,7 +450,7 @@ public:
     GifPacketCallback m_gifPacketCallback;
     GifArbiter *m_gifArbiter = nullptr;
     Vu1MscalCallback m_vu1MscalCallback;
-    std::function<void()> m_gsIdleWait; // MKSM: patch 0114
+    std::function<void()> m_gsDisplayWritten; // MKSM: patch 0119
     Vu1MscntCallback m_vu1MscntCallback;
 
     uint8_t *m_vu0Code = nullptr;

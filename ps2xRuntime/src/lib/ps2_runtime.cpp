@@ -1031,7 +1031,7 @@ bool PS2Runtime::syncCoreSubsystems()
     m_gifArbiter.setProcessPacketFn([this](GifPathId path, const uint8_t *data, uint32_t size)
                                     { m_gs.processGIFPacket(data, size, static_cast<uint32_t>(path)); });
     m_memory.setGifArbiter(&m_gifArbiter);
-    m_memory.setGsIdleWait([this] { m_gs.waitBackendIdle(); }); // MKSM: patch 0114
+    m_memory.setGsDisplayWritten([this] { m_gs.displayChanged(); }); // MKSM: patch 0119
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
                                      // MKSM: not the scheduler's map from the VIF1 worker

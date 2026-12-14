@@ -52,4 +52,9 @@ public:
     // MKSM: returns once every call made before it has run (a backend on a thread of its own, patch 0114); the others
     // run their calls at once.
     virtual void WaitIdle() {}
+
+    // MKSM: patch 0119. DISPFB changed (the game flipped), in order with the drawing calls, with the display registers
+    // and the field at the flip. A backend that keeps its own record of the drawing shows the buffer the last flip it
+    // has drawn up to names, not the one the registers name now (whose drawing may still be queued).
+    virtual void DisplayChanged(const GSPresentationRequest &) {}
 };

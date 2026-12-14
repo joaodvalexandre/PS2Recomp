@@ -354,6 +354,7 @@ void main()
         WriteRect,
         DropTarget,
         Reset,
+        Display, // MKSM: patch 0119, a flip: index into displays
     };
     struct Cmd
     {
@@ -398,6 +399,7 @@ void main()
         std::vector<TexCmd> textures;
         std::vector<RectCmd> rects;
         std::vector<uint32_t> values; // FreeTexture ids, DropTarget FBPs
+        std::vector<GSPresentationRequest> displays; // the flips (patch 0119)
 
         void clear()
         {
@@ -407,6 +409,7 @@ void main()
             textures.clear();
             rects.clear();
             values.clear();
+            displays.clear();
         }
     };
 
@@ -635,6 +638,7 @@ void main()
         void TextureFlush() override {}
         void Sync(GSSyncReason) override {}
         PresentationFrame Present(const GSPresentationRequest &request) override;
+        void DisplayChanged(const GSPresentationRequest &request) override; // patch 0119
 
         bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override
         {
@@ -759,6 +763,8 @@ void main()
 
         // window thread
         Record m_replay;
+        GSPresentationRequest m_flip{}; // patch 0119: the last flip replayed
+        bool m_haveFlip = false;
         GL m_gl;
         bool m_glTried = false, m_glReady = false;
         GLuint m_program = 0, m_vao = 0, m_vbo = 0;
@@ -1810,6 +1816,8 @@ void main()
                 }
                 break;
             }
+            case CmdKind::Display: // patch 0119: Present reads the flips before the replay
+                break;
             case CmdKind::Reset:
                 dropAllTargets();
                 for (auto &kv : m_glTextures)
@@ -1821,7 +1829,14 @@ void main()
         }
     }
 
-    PresentationFrame GSNativeBackend::Present(const GSPresentationRequest &request)
+    void GSNativeBackend::DisplayChanged(const GSPresentationRequest &request)
+    {
+        std::lock_guard<std::mutex> lock(m_recMutex);
+        m_rec.cmds.push_back({CmdKind::Display, uint32_t(m_rec.displays.size())});
+        m_rec.displays.push_back(request);
+    }
+
+    PresentationFrame GSNativeBackend::Present(const GSPresentationRequest &registers)
     {
         PresentationFrame frame{};
         if (!m_glTried)
@@ -1833,6 +1848,25 @@ void main()
             m_haveLastKey = false;
             ++m_presents;
             m_traceNow = m_traceAt != 0u && (m_presents == m_traceAt || m_presents == m_traceAt + 1u);
+        }
+        // MKSM: patch 0119. The buffer shown is the one the last flip in the record names: the drawing queued before
+        // the flip comes before it in the record, so that buffer is finished, while the registers may already name one
+        // whose last passes (the cutscenes' glow and letterbox bars) are still queued on the GS thread. Its field is
+        // the one it was flipped in. The registers' own until a flip comes this way.
+        for (const Cmd &c : m_replay.cmds)
+        {
+            if (c.kind == CmdKind::Display)
+            {
+                m_flip = m_replay.displays[c.index];
+                m_haveFlip = true;
+            }
+        }
+        GSPresentationRequest request = registers;
+        if (m_haveFlip)
+        {
+            request.dispfb1 = m_flip.dispfb1;
+            request.dispfb2 = m_flip.dispfb2;
+            request.field = m_flip.field;
         }
         if (!m_glReady)
             return frame;

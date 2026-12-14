@@ -2022,6 +2022,7 @@ namespace
         regs.dispfb2 = env.dispfb;
         regs.display2 = env.display;
         regs.bgcolor = env.bgcolor;
+        runtime->gs().displayChanged(); // MKSM: patch 0119, the flip in order with the drawing
     }
 
     static void applyGsRegPairs(PS2Runtime *runtime, const GsRegPairMem *pairs, size_t pairCount)

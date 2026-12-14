@@ -109,6 +109,7 @@ namespace
     }
 
     constexpr uint32_t kGsCsrRegOffset = 0x1000u;
+    constexpr uint32_t kGsDispfb1RegOffset = 0x70u, kGsDispfb2RegOffset = 0x90u; // MKSM: patch 0119
 
     // Atomically apply a 32-bit write to one half (off=0 low dword, off=4 high
     // dword) of the GS CSR register. Bits 0..1 of the low dword (SIGNAL/FINISH) are
@@ -1008,8 +1009,6 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
     if (isGsPrivReg(address))
     {
         syncVif1Worker(); // MKSM: the worker's GS packets
-        if (m_gsIdleWait && ((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset)
-            m_gsIdleWait(); // MKSM: patch 0114
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -1024,6 +1023,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
             uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
             *reg = newVal;
         }
+        if (m_gsDisplayWritten && (regOff == kGsDispfb1RegOffset || regOff == kGsDispfb2RegOffset))
+            m_gsDisplayWritten(); // MKSM: patch 0119, the flip in order with the drawing
         return;
     }
 
@@ -1071,8 +1072,6 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
     if (isGsPrivReg(address))
     {
         syncVif1Worker(); // MKSM: the worker's GS packets
-        if (m_gsIdleWait && ((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset)
-            m_gsIdleWait(); // MKSM: patch 0114
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -1084,6 +1083,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         {
             *reg = value;
         }
+        if (m_gsDisplayWritten && (regOff == kGsDispfb1RegOffset || regOff == kGsDispfb2RegOffset))
+            m_gsDisplayWritten(); // MKSM: patch 0119, the flip in order with the drawing
         return;
     }
 

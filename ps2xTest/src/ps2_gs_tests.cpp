@@ -606,6 +606,10 @@ namespace
         {
             events.push_back({4, request.field, {}, std::this_thread::get_id()});
         }
+        void DisplayChanged(const GSPresentationRequest &request) override // MKSM: patch 0119
+        {
+            events.push_back({6, static_cast<uint32_t>(request.dispfb1), {}, std::this_thread::get_id()});
+        }
         std::thread::id initThread;
         mutable std::thread::id readThread;
     };
@@ -615,6 +619,24 @@ void register_ps2_gs_tests()
 {
     MiniTest::Case("PS2GS", [](TestCase &tc)
     {
+        tc.Run("a store to DISPFB1 or DISPFB2 is handed on as a flip; the other display registers are not (patch 0119)",
+               [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            int flips = 0;
+            mem.setGsDisplayWritten([&flips] { ++flips; });
+            mem.write64(0x12000070u, 0x1400u); // DISPFB1
+            t.Equals(flips, 1, "DISPFB1, 64 bits");
+            mem.write64(0x12000080u, 0x1BF9FF0183227Cull); // DISPLAY1
+            mem.write64(0x12000000u, 1u);                 // PMODE
+            mem.write64(0x12001000u, 0u);                 // CSR
+            t.Equals(flips, 1, "DISPLAY1, PMODE and CSR are not flips");
+            mem.write32(0x12000090u, 0x1400u); // DISPFB2, low half
+            t.Equals(flips, 2, "DISPFB2, 32 bits");
+            t.Equals(static_cast<uint32_t>(mem.gs().dispfb2), 0x1400u, "the register holds the value when the flip is handed on");
+        });
+
         tc.Run("GS CSR/IMR support coherent 64-bit and 32-bit access", [](TestCase &t)
         {
             PS2Memory mem;
@@ -6936,6 +6958,13 @@ void register_ps2_gs_tests()
                     gs->VBlank(request);
                     ++expected;
                 }
+                if (i % 89u == 0u) // MKSM: patch 0119, a flip after the primitive i
+                {
+                    GSPresentationRequest request{};
+                    request.dispfb1 = i;
+                    gs->DisplayChanged(request);
+                    ++expected;
+                }
             }
             gs->WaitIdle(); // returns once every call before it has run
             t.Equals(static_cast<uint32_t>(record.events.size()), expected, "WaitIdle waits for every call queued before it");
@@ -6946,8 +6975,8 @@ void register_ps2_gs_tests()
             t.Equals(gs->ReadVram(0u, 0u, 1u, 0u, 0u), expected, "ReadVram runs after every call queued before it");
             t.IsTrue(gs->ClearFramebuffer(GSContext{}, 0u), "ClearFramebuffer returns the wrapped backend's answer");
             t.Equals(static_cast<uint32_t>(record.events.size()), expected, "every call reached the wrapped backend");
-            bool ordered = true, copies = true, oneThread = true;
-            uint32_t nextPrim = 0;
+            bool ordered = true, copies = true, oneThread = true, flipsInPlace = true;
+            uint32_t nextPrim = 0, flips = 0;
             const std::thread::id worker = record.initThread;
             for (const RecordingCookedBackend::Event &e : record.events)
             {
@@ -6957,7 +6986,13 @@ void register_ps2_gs_tests()
                 if (e.op == 2)
                     for (uint8_t b : e.data)
                         copies = copies && b != 0xEEu;
+                if (e.op == 6)
+                {
+                    flipsInPlace = flipsInPlace && nextPrim == e.value + 1u; // right after its primitive, before the next
+                    ++flips;
+                }
             }
+            t.IsTrue(flipsInPlace && flips == 57u, "a flip (DisplayChanged) arrives in order with the drawing");
             t.IsTrue(ordered, "the primitives arrive in the order submitted");
             t.IsTrue(copies, "an upload's data is the caller's at the call, not after");
             t.IsTrue(oneThread && worker != std::this_thread::get_id() && record.readThread == worker,
