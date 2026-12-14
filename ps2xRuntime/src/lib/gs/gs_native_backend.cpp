@@ -8,6 +8,7 @@
 #include "runtime/gs/gs_texture_overlay.h"
 #include "runtime/gs/gs_texture_pack_index.h"
 #include "runtime/gs/gs_texture_replacements.h"
+#include "ps2_frame_counter.h"
 
 #include <algorithm>
 #include <atomic>
@@ -557,6 +558,7 @@ void main()
             if (const char *s = std::getenv("PS2X_NATIVE_FIELD_SHIFT"))
                 m_fieldShift = std::atoi(s);
             m_traceDisplay = std::getenv("PS2X_NATIVE_TRACE_DISPLAY") != nullptr;
+            m_traceDisplayEvery = m_traceDisplay && std::atoi(std::getenv("PS2X_NATIVE_TRACE_DISPLAY")) >= 2;
             if (const char *s = std::getenv("PS2X_NATIVE_TRACE"))
                 m_traceAt = std::strtoull(s, nullptr, 10);
         }
@@ -745,6 +747,7 @@ void main()
         std::unordered_map<uint32_t, TargetInfo> m_depths;
         DrawKey m_lastKey{};
         bool m_haveLastKey = false;
+        bool m_traceDisplayEvery = false; // =2: every present, with the shown buffer's draws (the shots' frame number)
         bool m_loggedFormat[64] = {};
         bool m_traceDisplay = false; // PS2X_NATIVE_TRACE_DISPLAY: each change of the shown buffer and display
         uint64_t m_lastDispfb = 0, m_lastDisplay = 0, m_lastSmode2 = 0;
@@ -1917,6 +1920,10 @@ void main()
         {
             const uint32_t fbw = shown.fbw ? shown.fbw : m_glTargets[shown.fbp].fbw;
             GlTarget &t = targetFor(shown.fbp, fbw, shown.psm, shown.y + shown.height);
+            if (m_traceDisplayEvery)
+                std::cerr << "[gs-native] present " << m_presents << " frame " << ps2_frame_counter::displayedFrames()
+                          << " field " << (request.field & 1u) << " fbp " << shown.fbp << " draws " << t.drawGen
+                          << std::endl;
             if (!t.drawn)
             {
                 // a buffer only the transfers write (a movie): as memory holds it now

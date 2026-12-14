@@ -1143,7 +1143,7 @@ namespace ps2_stubs
         // MKSM: libgraph's sceGsLoadImage is the GIF packet itself (6 quadwords): a PACKED A+D tag (NLOOP 4, no EOP) with
         // BITBLTBUF (DBP as given, in 64-word units), TRXPOS, TRXREG and TRXDIR (host to local), then the IMAGE tag (EOP)
         // whose NLOOP is the image size in quadwords; it returns 6. A game may send such a packet itself. Upstream kept
-        // a private record in its place, whose DBP sceGsExecLoadImage scaled by 8: Shaolin Monks' CLUT uploads landed
+        // a private record in its place, whose DBP sceGsExecLoadImage scaled by 8: MKSM's CLUT uploads landed
         // outside GS memory. All eight arguments are registers (EE ABI): dbp, dbw, dpsm in $a1-$a3, x, y, w, h in
         // $t0-$t3 (decodeGsSetDefImageArgs turned to the stack when w and h were both zero).
         (void)runtime;

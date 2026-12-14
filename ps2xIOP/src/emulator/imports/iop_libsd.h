@@ -121,9 +121,9 @@ namespace ps2x::iop::detail
         uint32_t m_fallbackOrdinals = 0u;
         bool m_warnedRead = false;
 
-        // MKSM_TRACE_LIBSD=1: the first calls and transfer interrupts, then per-ordinal counts every 5 s of IOP time
+        // PS2X_TRACE_LIBSD=1: the first calls and transfer interrupts, then per-ordinal counts every 5 s of IOP time
         bool m_trace = false;
-        bool m_traceVoices = false;            // MKSM_TRACE_SPU2_VOICES: the sound core's voice trace (core/iop_spu2.h)
+        bool m_traceVoices = false;            // PS2X_TRACE_SPU2_VOICES: the sound core's voice trace (core/iop_spu2.h)
         uint64_t m_spu2WritesReported = 0u;    // register writes counted when last reported
         uint64_t m_spu2WriteReportCycle = 0u;
         uint32_t m_traceLines = 0u;

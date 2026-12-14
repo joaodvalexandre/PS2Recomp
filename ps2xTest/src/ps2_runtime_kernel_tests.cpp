@@ -995,7 +995,7 @@ void register_ps2_runtime_kernel_tests()
         });
 
         // MKSM: a private guest heap keeps the runtime's own allocations out of the heap SetupHeap names, which the game's
-        // own malloc may manage (Shaolin Monks: SIF command and GS upload packets landed on its data).
+        // own malloc may manage (MKSM: SIF command and GS upload packets landed on its data).
         tc.Run("a private guest heap is left alone by SetupHeap", [](TestCase &t)
         {
             TestEnv env;
@@ -1016,7 +1016,7 @@ void register_ps2_runtime_kernel_tests()
         });
 
         // MKSM: with the runtime's guest area moved below the game, a heap that takes the rest of RAM ends at the main
-        // thread's stack as with the real kernel (Shaolin Monks: 0x1FF0000, not 0x1F00000; a cutscene's 434 KB
+        // thread's stack as with the real kernel (MKSM: 0x1FF0000, not 0x1F00000; a cutscene's 434 KB
         // stream buffer did not fit in the smaller heap and the room stayed black).
         tc.Run("a moved runtime guest area gives the game its heap up to the main stack", [](TestCase &t)
         {

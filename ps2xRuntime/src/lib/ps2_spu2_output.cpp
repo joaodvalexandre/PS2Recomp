@@ -41,16 +41,16 @@ PS2Spu2Output::PS2Spu2Output(uint32_t latencyMs, NowFunction now)
     m_ring.assign(static_cast<size_t>(m_capacity) * 2u, int16_t{0});
     m_lastReadNs.store(kNever, std::memory_order_relaxed);
 
-    const char *trace = std::getenv("MKSM_TRACE_AUDIO");
+    const char *trace = std::getenv("PS2X_TRACE_AUDIO");
     m_trace = trace && *trace && *trace != '0';
-    const char *wav = std::getenv("MKSM_AUDIO_WAV");
+    const char *wav = std::getenv("PS2X_AUDIO_WAV");
     if (wav && *wav)
     {
         m_wav = std::fopen(wav, "wb");
         if (m_wav)
             writeWavHeader();
         else
-            std::fprintf(stderr, "[mksm-audio] MKSM_AUDIO_WAV: cannot write %s\n", wav);
+            std::fprintf(stderr, "[ps2x-audio] PS2X_AUDIO_WAV: cannot write %s\n", wav);
     }
 }
 
@@ -233,7 +233,7 @@ PS2Spu2Output::Stats PS2Spu2Output::stats() const noexcept
     return stats;
 }
 
-// MKSM_TRACE_AUDIO=1: every five seconds, what was mixed, played and missed since the last line, and the lowest and
+// PS2X_TRACE_AUDIO=1: every five seconds, what was mixed, played and missed since the last line, and the lowest and
 // highest level of the ring at the moments the SPU2 asked.
 void PS2Spu2Output::traceLine(int64_t now, uint64_t level) noexcept
 {
@@ -245,7 +245,7 @@ void PS2Spu2Output::traceLine(int64_t now, uint64_t level) noexcept
         return;
     const Stats current = stats();
     std::fprintf(stderr,
-                 "[mksm-audio] mixed=%llu played=%llu discarded=%llu missing=%llu gaps=%llu overflowed=%llu "
+                 "[ps2x-audio] mixed=%llu played=%llu discarded=%llu missing=%llu gaps=%llu overflowed=%llu "
                  "level=%llu-%llu of %u frames, drained by the %s\n",
                  static_cast<unsigned long long>(current.framesMixed - m_traceLast.framesMixed),
                  static_cast<unsigned long long>(current.framesPlayed - m_traceLast.framesPlayed),
@@ -261,7 +261,7 @@ void PS2Spu2Output::traceLine(int64_t now, uint64_t level) noexcept
     m_traceNextNs = now + kTraceEveryNs;
 }
 
-// MKSM_AUDIO_WAV=<file>: the frames as the SPU2 made them. The header is brought up to date once a second of sound,
+// PS2X_AUDIO_WAV=<file>: the frames as the SPU2 made them. The header is brought up to date once a second of sound,
 // so the file is whole when the process is ended from outside.
 void PS2Spu2Output::recordFrames(const int16_t *stereo, size_t frames) noexcept
 {

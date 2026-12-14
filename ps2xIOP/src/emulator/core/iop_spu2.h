@@ -13,7 +13,7 @@
 // Voice volumes in sweep mode slide toward their target as psx-spx describes (MKSM, patches/0085; PS2X_SPU2_SWEEP=0
 // applies the target at once as before). Not modelled yet: reverb (its parameters are stored; PS2X_SPU2_WET_AS_DRY=1
 // plays a voice sent to the effect bus only through the dry mix, a diagnostic), noise, pitch modulation and IRQA.
-// MKSM_TRACE_SPU2_VOICES=1 (read by IopLibsd) logs each key-on and each voice that ends without having been heard.
+// PS2X_TRACE_SPU2_VOICES=1 (read by IopLibsd) logs each key-on and each voice that ends without having been heard.
 
 #include <array>
 #include <cstddef>
@@ -60,7 +60,7 @@ namespace ps2x::iop::detail
             // MKSM: the volume as it is now (-0x7FFF..0x7FFF, 0x7FFF = 1.0): the fixed value, or where a sweep has got to
             struct Slide { int32_t level = 0; uint32_t counter = 0; };
             Slide slideL, slideR;
-            // diagnostics (MKSM_TRACE_SPU2_VOICES)
+            // diagnostics (PS2X_TRACE_SPU2_VOICES)
             uint32_t lifeFrames = 0;
             bool sawSample = false; // the ADPCM and envelope gave a non-zero sample at some frame
             bool heard = false;     // the sample reached the dry mix with a non-zero volume

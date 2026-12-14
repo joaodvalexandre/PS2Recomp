@@ -53,7 +53,7 @@
 
 namespace
 {
-    // MKSM: MKSM_CRASH_TRACE=1 prints the faulting thread's stack, with symbols from the runner's PDB, when the process
+    // MKSM: PS2X_CRASH_TRACE=1 prints the faulting thread's stack, with symbols from the runner's PDB, when the process
     // crashes ([gs-crash] lines): AMD's Vulkan driver crashed (amdvlk64.dll, 0xC0000005) one to two minutes in.
     LONG WINAPI crashTrace(EXCEPTION_POINTERS *info)
     {
@@ -102,11 +102,11 @@ namespace
 
     void installCrashTrace()
     {
-        const char *setting = std::getenv("MKSM_CRASH_TRACE");
+        const char *setting = std::getenv("PS2X_CRASH_TRACE");
         if (setting && std::atoi(setting) != 0)
         {
             SetUnhandledExceptionFilter(crashTrace);
-            std::fprintf(stderr, "[gs-crash] crash trace installed (MKSM_CRASH_TRACE)" "\n");
+            std::fprintf(stderr, "[gs-crash] crash trace installed (PS2X_CRASH_TRACE)" "\n");
         }
     }
 }
@@ -280,7 +280,7 @@ namespace
 
     // MKSM: diagnostic (PS2X_HD_PROBE=<folder of a PCSX2 replacement pack>): names every texture the game selects
     // (TEX0) as PCSX2 would (gs_texture_hash.h) and counts how many of them the pack has, to prove the hashing before
-    // any texture is replaced. Reads GS memory back after each upload (slow). Tagged [mksm-hd].
+    // any texture is replaced. Reads GS memory back after each upload (slow). Tagged [ps2x-hd].
     struct TextureProbe
     {
         bool enabled = false;
@@ -327,7 +327,7 @@ namespace
                 textures.insert(stem.substr(0, stem.find('-')));
             }
             enabled = true;
-            std::printf("[mksm-hd] probe: %zu names in %s\n", names.size(), folder);
+            std::printf("[ps2x-hd] probe: %zu names in %s\n", names.size(), folder);
         }
 
         void tex0(uint64_t value, uint32_t c)
@@ -442,7 +442,7 @@ namespace
                                 mipMatch = true;
                                 ++mipVariants[{first, last}];
                                 if (++mipFull <= 20)
-                                    std::printf("[mksm-hd] mip match %s (levels %u-%u of %u, tbp %u)\n", m.c_str(), first,
+                                    std::printf("[ps2x-hd] mip match %s (levels %u-%u of %u, tbp %u)\n", m.c_str(), first,
                                                 last, mxl, levels[first].tbp0);
                                 break;
                             }
@@ -453,19 +453,19 @@ namespace
                 if (names.count(n))
                 {
                     if (++full <= 20 || isPalette(t.psm))
-                        std::printf("[mksm-hd] match %s (tbp %u tbw %u psm %02x)\n", n.c_str(), t.tbp0, t.tbw, t.psm);
+                        std::printf("[ps2x-hd] match %s (tbp %u tbw %u psm %02x)\n", n.c_str(), t.tbp0, t.tbw, t.psm);
                 }
                 else if (textures.count(textureField))
                 {
                     if (++textureOnly <= 20)
-                        std::printf("[mksm-hd] texture only %s (cbp %u cpsm %u csm %u csa %u)\n", n.c_str(), clut.cbp,
+                        std::printf("[ps2x-hd] texture only %s (cbp %u cpsm %u csm %u csa %u)\n", n.c_str(), clut.cbp,
                                     clut.cpsm, clut.csm, t.csa);
                 }
                 else
                 {
                     ++namesPerTbp[t.tbp0 | (t.psm << 16)];
                     if (++none <= 10 || isPalette(t.psm))
-                        std::printf("[mksm-hd] no match %s (tbp %u tbw %u psm %02x %ux%u, tex1 %llx mip1 %llx)\n", n.c_str(),
+                        std::printf("[ps2x-hd] no match %s (tbp %u tbw %u psm %02x %ux%u, tex1 %llx mip1 %llx)\n", n.c_str(),
                                     t.tbp0, t.tbw, t.psm, 1u << t.tw, 1u << t.th, (unsigned long long)tex1,
                                     (unsigned long long)selected.state.mip1);
                 }
@@ -475,19 +475,19 @@ namespace
             if (now - lastReport >= std::chrono::seconds(10))
             {
                 lastReport = now;
-                std::printf("[mksm-hd] names %zu: full %llu, texture only %llu, none %llu; not handled %llu textures, "
+                std::printf("[ps2x-hd] names %zu: full %llu, texture only %llu, none %llu; not handled %llu textures, "
                             "%llu palettes; mip matches %llu\n", seenNames.size(), (unsigned long long)full,
                             (unsigned long long)textureOnly, (unsigned long long)none, (unsigned long long)unhandled,
                             (unsigned long long)unhandledPalette, (unsigned long long)mipFull);
                 for (const auto &f : unhandledFormats)
-                    std::printf("[mksm-hd]   not handled psm %02x: %llu\n", f.first, (unsigned long long)f.second);
+                    std::printf("[ps2x-hd]   not handled psm %02x: %llu\n", f.first, (unsigned long long)f.second);
                 for (const auto &v : mipVariants)
-                    std::printf("[mksm-hd]   mip levels %u-%u: %llu\n", v.first.first, v.first.second,
+                    std::printf("[ps2x-hd]   mip levels %u-%u: %llu\n", v.first.first, v.first.second,
                                 (unsigned long long)v.second);
                 std::vector<std::pair<uint32_t, uint32_t>> top(namesPerTbp.begin(), namesPerTbp.end());
                 std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
                 for (size_t i = 0; i < top.size() && i < 6; ++i)
-                    std::printf("[mksm-hd]   missed names at tbp %u psm %02x: %u\n", top[i].first & 0xffff,
+                    std::printf("[ps2x-hd]   missed names at tbp %u psm %02x: %u\n", top[i].first & 0xffff,
                                 top[i].first >> 16, top[i].second);
                 std::fflush(stdout);
             }
@@ -498,7 +498,7 @@ namespace
     // cached texture image it makes (gs_texture_replacement_hook.h); the replaceable ones are named as PCSX2 names them
     // from GS memory, read back before the next upload can change it (ProcessGIF), and a pack picture with that name is
     // decoded on a worker thread, made a GPU image on the GS thread, and bound instead of the cached image from then on.
-    // The original is shown until the picture is ready. Tagged [mksm-hd].
+    // The original is shown until the picture is ready. Tagged [ps2x-hd].
     struct TextureReplacer
     {
         struct Hd
@@ -620,7 +620,7 @@ namespace
                 if (stop.load(std::memory_order_relaxed))
                     return;
                 const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-                std::printf("[mksm-hd] cache in memory: %llu MB read ahead in %.1f s (%u)\n",
+                std::printf("[ps2x-hd] cache in memory: %llu MB read ahead in %.1f s (%u)\n",
                             (unsigned long long)(size >> 20), seconds, unsigned(sum & 1));
                 std::fflush(stdout);
             }
@@ -739,7 +739,7 @@ namespace
                 root = std::filesystem::path(folder);
                 if (!GSTexturePack::scanFolder(root, index) || index.entries.empty())
                 {
-                    std::printf("[mksm-hd] no replacement pictures in %s\n", folder);
+                    std::printf("[ps2x-hd] no replacement pictures in %s\n", folder);
                     pack = false;
                     index = {};
                 }
@@ -756,7 +756,7 @@ namespace
                 cached = cache.open(file, GSTextureCache::fingerprint(index), why);
                 if (cached)
                 {
-                    std::printf("[mksm-hd] cache: %zu pictures ready (%llu MB) in %s\n", cache.count(),
+                    std::printf("[ps2x-hd] cache: %zu pictures ready (%llu MB) in %s\n", cache.count(),
                                 (unsigned long long)(cache.dataBytes() >> 20), file.string().c_str());
                     // MKSM: patch 0095: kept in memory, read ahead
                     const char *memory = std::getenv("PS2X_HD_CACHE_MEMORY");
@@ -764,7 +764,7 @@ namespace
                         cache.useMemory(cacheMemory.base, cacheMemory.size);
                 }
                 else
-                    std::printf("[mksm-hd] cache not used (%s): %s; the pictures are decoded from the pack\n",
+                    std::printf("[ps2x-hd] cache not used (%s): %s; the pictures are decoded from the pack\n",
                                 why.c_str(), file.string().c_str());
             }
             if (pack)
@@ -785,10 +785,10 @@ namespace
             ParallelGS::textureReplacementHook.replacement = &TextureReplacer::onReplacement;
             g_textureReplacementsAvailable.store(pack, std::memory_order_relaxed);
             if (pack)
-                std::printf("[mksm-hd] replacements: %zu pictures in %s (%zu files, %zu not named as PCSX2 names)\n",
+                std::printf("[ps2x-hd] replacements: %zu pictures in %s (%zu files, %zu not named as PCSX2 names)\n",
                             index.entries.size(), folder, index.filesSeen, index.unparsed);
             if (overlays)
-                std::printf("[mksm-hd] texture overlays on%s\n", pack ? "" : " (no replacement pack)");
+                std::printf("[ps2x-hd] texture overlays on%s\n", pack ? "" : " (no replacement pack)");
         }
 
         void openScenes()
@@ -800,7 +800,7 @@ namespace
                 lines = scenes.read(in, index);
             }
             scenesOut.open(file, std::ios::app);
-            std::printf("[mksm-hd] scenes: %zu learned (%zu pictures) in %s\n", scenes.keys.size(), lines, file.string().c_str());
+            std::printf("[ps2x-hd] scenes: %zu learned (%zu pictures) in %s\n", scenes.keys.size(), lines, file.string().c_str());
         }
 
         // A picture of the pack as an image to load (queued once).
@@ -929,7 +929,7 @@ namespace
                 }
             }
             preloaded += queued;
-            std::printf("[mksm-hd] scene %u: %zu pictures used there before, %zu queued\n", scene, keys->size(), queued);
+            std::printf("[ps2x-hd] scene %u: %zu pictures used there before, %zu queued\n", scene, keys->size(), queued);
         }
 
         // MKSM: a picture released from GPU memory, queued to load again.
@@ -968,7 +968,7 @@ namespace
             }
             released += out.size();
             if (!out.empty() && trace)
-                std::printf("[mksm-hd] released %zu pictures (%llu MB), %llu MB in GPU memory\n", out.size(),
+                std::printf("[ps2x-hd] released %zu pictures (%llu MB), %llu MB in GPU memory\n", out.size(),
                             (unsigned long long)(freed >> 20), (unsigned long long)(residentBytes >> 20));
         }
 
@@ -1073,7 +1073,7 @@ namespace
                 {
                     const uint64_t what = (uint64_t(skip) << 56) | (c.regs[0] & 0x3fffffffffull);
                     if (self.skipSeen.insert(what).second && self.skipSeen.size() <= 60)
-                        std::printf("[mksm-hd] skip %s: tex0 %llx rect %u,%u %ux%u levels %u clamp %llx\n",
+                        std::printf("[ps2x-hd] skip %s: tex0 %llx rect %u,%u %ux%u levels %u clamp %llx\n",
                                     GSTextureReplace::skipName(skip), (unsigned long long)c.regs[0], c.rect[0],
                                     c.rect[1], c.rect[2], c.rect[3], c.rect[4], (unsigned long long)c.regs[3]);
                 }
@@ -1352,7 +1352,7 @@ namespace
                             {
                                 const uint32_t evp = blockTags.drawnEvent(c), ev = evp & 0x7fffffffu;
                                 const TargetEvent e = ev && ev <= targetEvents.size() ? targetEvents[ev - 1] : TargetEvent{};
-                                std::printf("[mksm-hd] drawn but in the pack: tex0 %llx clut-load %llx state %u target %d; "
+                                std::printf("[ps2x-hd] drawn but in the pack: tex0 %llx clut-load %llx state %u target %d; "
                                             "marked (%s) by drawing %u (of %zu): ctx %u frame %llx zbuf %llx scissor %llx\n",
                                             (unsigned long long)c.regs[0], (unsigned long long)c.regs[6], unsigned(state),
                                             int(readsTarget(c)), evp >> 31 ? "palette" : "texture", ev, targetEvents.size(), e.ctx,
@@ -1374,7 +1374,7 @@ namespace
                             if (a != b || (a && (mine.texHash != theirs.texHash || mine.clutHash != theirs.clutHash)))
                             {
                                 if (++shadowMismatches <= 20)
-                                    std::printf("[mksm-hd] copy differs: tex0 %llx clut-load %llx: copy %llx-%llx, "
+                                    std::printf("[ps2x-hd] copy differs: tex0 %llx clut-load %llx: copy %llx-%llx, "
                                                 "GPU %llx-%llx\n",
                                                 (unsigned long long)c.regs[0], (unsigned long long)c.regs[6],
                                                 (unsigned long long)mine.texHash, (unsigned long long)mine.clutHash,
@@ -1398,7 +1398,7 @@ namespace
                             ++(texOnly ? textureOnly : neither);
                             ++missesBySize[key.bits];
                             if (++traced <= 40)
-                                std::printf("[mksm-hd] miss %s: %llx-%llx-%08x tex0 %llx clut-load %llx rect %u,%u %ux%u "
+                                std::printf("[ps2x-hd] miss %s: %llx-%llx-%08x tex0 %llx clut-load %llx rect %u,%u %ux%u "
                                             "levels %u\n", texOnly ? "texture-only" : "neither",
                                             (unsigned long long)key.texHash, (unsigned long long)key.clutHash, key.bits,
                                             (unsigned long long)c.regs[0], (unsigned long long)c.regs[6], c.rect[0],
@@ -1419,7 +1419,7 @@ namespace
                         const bool fresh = !images.count(key);
                         hd = request(key, *entry);
                         if (fresh && trace)
-                            std::printf("[mksm-hd] match %s tex0 %llx rect %u,%u %ux%u levels %u\n",
+                            std::printf("[ps2x-hd] match %s tex0 %llx rect %u,%u %ux%u levels %u\n",
                                         entry->path.c_str(), (unsigned long long)c.regs[0], c.rect[0], c.rect[1],
                                         c.rect[2], c.rect[3], c.rect[4]);
                     }
@@ -1516,7 +1516,7 @@ namespace
                     uint8_t alphaMax = 0;
                     for (size_t i = 3; i < d.pixels.size(); i += 4)
                         alphaMax = std::max(alphaMax, d.pixels[i]);
-                    std::printf("[mksm-hd] loaded %ux%u (alpha up to %u)\n", d.width, d.height, unsigned(alphaMax));
+                    std::printf("[ps2x-hd] loaded %ux%u (alpha up to %u)\n", d.width, d.height, unsigned(alphaMax));
                 }
             }
             releaseIdle(); // MKSM
@@ -1529,7 +1529,7 @@ namespace
             if (now - lastReport < std::chrono::seconds(10))
                 return;
             lastReport = now;
-            std::printf("[mksm-hd] images: replaceable %llu (named %llu, unnamed %llu, in the pack %llu), loaded %llu "
+            std::printf("[ps2x-hd] images: replaceable %llu (named %llu, unnamed %llu, in the pack %llu), loaded %llu "
                         "(%llu MB, from the cache %llu in %llu ms, ahead %llu, again %llu), in GPU memory %llu MB (released %llu), failed %llu, bound %llu, GS memory reads %llu, named from the copy %llu (checked "
                         "%llu, differing %llu), drawn %llu (in the pack %llu), known %llu, new %llu; skipped:",
                         (unsigned long long)skips[0], (unsigned long long)named, (unsigned long long)unnamed,
@@ -1549,13 +1549,13 @@ namespace
             std::printf("\n");
             if (trace)
             {
-                std::printf("[mksm-hd] misses: texture-only %llu, neither %llu; by bits:", (unsigned long long)textureOnly,
+                std::printf("[ps2x-hd] misses: texture-only %llu, neither %llu; by bits:", (unsigned long long)textureOnly,
                             (unsigned long long)neither);
                 for (const auto &m : missesBySize)
                     std::printf(" %x:%llu", m.first, (unsigned long long)m.second);
                 std::printf("\n");
                 for (const auto &im : images)
-                    std::printf("[mksm-hd] picture %s: %ux%u, %llu images named, %llu binds\n", im.second.name.c_str(),
+                    std::printf("[ps2x-hd] picture %s: %ux%u, %llu images named, %llu binds\n", im.second.name.c_str(),
                                 im.second.width, im.second.height, (unsigned long long)im.second.cookies,
                                 (unsigned long long)im.second.binds);
             }
@@ -1788,7 +1788,7 @@ namespace
 
         explicit ParallelBackend(GSRegisters &registers) : priv(registers)
         {
-            installCrashTrace(); // MKSM: diagnostic (MKSM_CRASH_TRACE)
+            installCrashTrace(); // MKSM: diagnostic (PS2X_CRASH_TRACE)
             ParallelGS::GSOptions options{}; // MKSM: super-sampling (PictureSettings)
             options.super_sampling = settings.samples;
             // MKSM: the rate can change while the game runs (SetPictureSettings); paraLLEl-GS then sizes its sample

@@ -70,13 +70,13 @@ namespace ps2x::iop::detail
 
         bool voiceTraceEnabled()
         {
-            const char *flag = std::getenv("MKSM_TRACE_SPU2_VOICES");
+            const char *flag = std::getenv("PS2X_TRACE_SPU2_VOICES");
             return flag && *flag && *flag != '0';
         }
 
         bool traceEnabled()
         {
-            const char *flag = std::getenv("MKSM_TRACE_LIBSD");
+            const char *flag = std::getenv("PS2X_TRACE_LIBSD");
             return flag && *flag && *flag != '0';
         }
     }
@@ -144,7 +144,7 @@ namespace ps2x::iop::detail
         return handled;
     }
 
-    // MKSM_TRACE_SPU2_VOICES: writes to the SPU2's registers made by IOP code (LIBSD.IRX's exports that have no native
+    // PS2X_TRACE_SPU2_VOICES: writes to the SPU2's registers made by IOP code (LIBSD.IRX's exports that have no native
     // form, or a driver that does not use libsd). They never reach the native sound core: whatever they set is lost.
     void IopLibsd::traceSpu2Writes(uint64_t cycle)
     {
@@ -154,7 +154,7 @@ namespace ps2x::iop::detail
         const bool first = m_spu2WritesReported == 0u;
         m_spu2WritesReported = writes;
         m_spu2WriteReportCycle = cycle + kTraceSummaryCycles;
-        std::string line = "[mksm-spu2] " + std::to_string(writes) +
+        std::string line = "[ps2x-spu2] " + std::to_string(writes) +
                            " writes to the SPU2 registers by IOP code (lost: the native sound core has no register file)";
         if (first)
         {
@@ -654,14 +654,14 @@ namespace ps2x::iop::detail
             else if (handled)
                 std::snprintf(result, sizeof(result), "0x%x", cpu.gpr[2]);
             char text[256];
-            std::snprintf(text, sizeof(text), "[mksm-libsd] #%u %s a0=0x%x a1=0x%x a2=0x%x a3=0x%x a4=0x%x -> %s cycle=%llu",
+            std::snprintf(text, sizeof(text), "[ps2x-libsd] #%u %s a0=0x%x a1=0x%x a2=0x%x a3=0x%x a4=0x%x -> %s cycle=%llu",
                           ordinal, ordinalName(ordinal), arguments[0], arguments[1], arguments[2], arguments[3],
                           arguments[4], result, static_cast<unsigned long long>(cycle));
             m_host.log(LogLevel::Info, text);
         }
         if (cycle < m_traceSummaryCycle)
             return;
-        std::string summary = "[mksm-libsd] calls in the last 5 s of IOP time:";
+        std::string summary = "[ps2x-libsd] calls in the last 5 s of IOP time:";
         for (size_t i = 0; i < m_traceCounts.size(); ++i)
         {
             if (m_traceCounts[i] != 0u)
@@ -684,7 +684,7 @@ namespace ps2x::iop::detail
         ++m_traceInterruptLines;
         char text[160];
         std::snprintf(text, sizeof(text),
-                      "[mksm-libsd] transfer interrupt channel=%u handler=0x%x arg=0x%x status=0x%x cycle=%llu", channel,
+                      "[ps2x-libsd] transfer interrupt channel=%u handler=0x%x arg=0x%x status=0x%x cycle=%llu", channel,
                       function, argument, blockTransStatus(channel), static_cast<unsigned long long>(cycle));
         m_host.log(LogLevel::Info, text);
     }

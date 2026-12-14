@@ -106,7 +106,7 @@ namespace ps2_discord_rpc
 
     struct Activity
     {
-        std::string details;    // first line ("Playing Mortal Kombat: Shaolin Monks")
+        std::string details;    // first line ("Playing MKSM")
         std::string state;      // second line, omitted when empty
         std::string largeImage; // key of an asset uploaded to the Discord application, omitted when empty
         std::string largeText;  // tooltip of the large image, omitted when empty

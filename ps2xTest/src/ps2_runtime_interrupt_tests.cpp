@@ -795,7 +795,7 @@ void register_ps2_runtime_interrupt_tests()
         });
 
         // MKSM: the vertical blank follows the video mode: PAL's 50 Hz once SMODE1 says PAL (SetGsCrt, sceGsResetGraph),
-        // NTSC's 60 Hz otherwise. Every game had 60 Hz, so Shaolin Monks (PAL only) ran a fifth too fast at full speed.
+        // NTSC's 60 Hz otherwise. Every game had 60 Hz, so MKSM (PAL only) ran a fifth too fast at full speed.
         tc.Run("the vertical blank comes at the video mode's rate", [](TestCase &t)
         {
             t.Equals(EeScheduler::vblankPeriodMicroseconds(0u), 16667ull, "no mode set yet: 60 Hz, as before");

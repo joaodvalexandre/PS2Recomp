@@ -20,7 +20,7 @@ namespace
     Activity sampleActivity()
     {
         Activity a;
-        a.details = "Playing Mortal Kombat: Shaolin Monks";
+        a.details = "Playing MKSM";
         a.startUnix = 1765000000;
         return a;
     }
@@ -169,7 +169,7 @@ void register_ps2_discord_rpc_tests()
                      "the handshake carries version 1 and the client id");
             t.Equals(setActivityJson(sampleActivity(), 4242, "1"),
                      std::string("{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":4242,\"activity\":{\"details\":"
-                                 "\"Playing Mortal Kombat: Shaolin Monks\",\"timestamps\":{\"start\":1765000000}}},"
+                                 "\"Playing MKSM\",\"timestamps\":{\"start\":1765000000}}},"
                                  "\"nonce\":\"1\"}"),
                      "details and start time, no empty fields");
             Activity a = sampleActivity();
@@ -195,7 +195,7 @@ void register_ps2_discord_rpc_tests()
             client.stop();
             t.Equals(fake.handshake, std::string("{\"v\":1,\"client_id\":\"987654321\"}"), "the handshake arrived");
             t.IsTrue(fake.activity.find("\"cmd\":\"SET_ACTIVITY\"") != std::string::npos, "the activity arrived");
-            t.IsTrue(fake.activity.find("Playing Mortal Kombat: Shaolin Monks") != std::string::npos,
+            t.IsTrue(fake.activity.find("Playing MKSM") != std::string::npos,
                      "the activity holds the text");
             t.IsTrue(fake.gotPong, "the PING was answered with a PONG");
             t.Equals(fake.pong, std::string("{\"n\":7}"), "the PONG repeats the PING's payload");

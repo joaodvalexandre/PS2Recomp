@@ -20,8 +20,8 @@
 // by default), the device gets silence, entered and left with a short ramp. The frames of that gap are not made up
 // afterwards: the sound unit stood still and goes on where it was.
 //
-// Diagnostics: MKSM_TRACE_AUDIO=1 logs a [mksm-audio] line every five seconds (frames mixed and played, gaps, the
-// ring's level); MKSM_AUDIO_WAV=<file> records what the SPU2 mixed (the gaps' silence is not in it).
+// Diagnostics: PS2X_TRACE_AUDIO=1 logs a [ps2x-audio] line every five seconds (frames mixed and played, gaps, the
+// ring's level); PS2X_AUDIO_WAV=<file> records what the SPU2 mixed (the gaps' silence is not in it).
 
 #include "ps2x/iop/iop_sound_sink.h"
 

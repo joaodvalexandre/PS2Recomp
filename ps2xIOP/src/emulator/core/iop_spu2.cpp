@@ -706,7 +706,7 @@ namespace ps2x::iop::detail
             empty = empty && m_ram[(v.ssa + i) & (RamHalfwords - 1u)] == 0u;
         char text[400];
         std::snprintf(text, sizeof(text),
-                      "[mksm-spu2] KON c%u v%u ssa=0x%x%s vol=0x%04x/0x%04x%s pitch=0x%x adsr=0x%04x/0x%04x dry=%c%c wet=%c%c "
+                      "[ps2x-spu2] KON c%u v%u ssa=0x%x%s vol=0x%04x/0x%04x%s pitch=0x%x adsr=0x%04x/0x%04x dry=%c%c wet=%c%c "
                       "non=%u pmon=%u mmix=0x%04x mvol=0x%04x/0x%04x",
                       coreIndex, index, v.ssa << 1u, empty ? " (the block there is all zero: bank not loaded?)" : "",
                       v.volL, v.volR, ((v.volL | v.volR) & 0x8000u) != 0u ? " (sweep)" : "", v.pitch, v.adsr1, v.adsr2,
@@ -723,7 +723,7 @@ namespace ps2x::iop::detail
         ++m_traceLines;
         char text[300];
         std::snprintf(text, sizeof(text),
-                      "[mksm-spu2] UNHEARD c%u v%u (%s) after %u frames: sample %s, routed dry %s, wet only %s, "
+                      "[ps2x-spu2] UNHEARD c%u v%u (%s) after %u frames: sample %s, routed dry %s, wet only %s, "
                       "volume now 0x%04x/0x%04x, envelope 0x%x",
                       coreIndex, index, why, v.lifeFrames, v.sawSample ? "non-zero" : "always zero",
                       v.wasRoutedDry ? "yes" : "no", v.wasWetOnly ? "yes" : "no",
