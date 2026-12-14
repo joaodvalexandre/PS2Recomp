@@ -431,7 +431,17 @@ void main()
         uint64_t lastUse = 0;
         uint32_t mean[4] = {}; // the decoded picture's mean RGBA (PS2X_NATIVE_TRACE)
         std::shared_ptr<HdImage> hd;
+        // MKSM: the pictures it held before, by their data's hash: a game that loads several textures into the same
+        // memory in turn (each character's, every frame) gets each back without decoding and uploading it again
+        struct Earlier
+        {
+            uint64_t hash = 0;
+            uint32_t id = 0, w = 0, h = 0;
+            std::shared_ptr<HdImage> hd;
+        };
+        std::vector<Earlier> earlier; // the most recent last
     };
+    constexpr size_t kTexEarlierMax = 8;
 
     // A buffer drawn into, as the producer knows it (to send the uploads into it to the GPU copy).
     struct TargetInfo
@@ -918,6 +928,28 @@ void main()
                 if (size_t(p + 1u) * 8192u <= m_vramSize)
                     h = hashBytes(m_vram + size_t(p) * 8192u, 8192u, h);
             h ^= k.texa;
+            if (h != e.hash || e.id == 0u)
+            {
+                // the picture it held before is kept; one held earlier with this data comes back
+                if (e.id != 0u)
+                    e.earlier.push_back({e.hash, e.id, e.w, e.h, e.hd});
+                e.id = 0u;
+                e.hd = nullptr;
+                for (auto it = e.earlier.begin(); it != e.earlier.end(); ++it)
+                    if (it->hash == h)
+                    {
+                        e.id = it->id, e.w = it->w, e.h = it->h, e.hd = it->hd, e.hash = h;
+                        e.earlier.erase(it);
+                        break;
+                    }
+                if (e.earlier.size() > kTexEarlierMax)
+                {
+                    std::lock_guard<std::mutex> lock(m_recMutex);
+                    m_rec.cmds.push_back({CmdKind::FreeTexture, uint32_t(m_rec.values.size())});
+                    m_rec.values.push_back(e.earlier.front().id);
+                    e.earlier.erase(e.earlier.begin());
+                }
+            }
             if (e.id == 0u || h != e.hash)
             {
                 TexCmd cmd{};
@@ -984,6 +1016,11 @@ void main()
                     {
                         m_rec.cmds.push_back({CmdKind::FreeTexture, uint32_t(m_rec.values.size())});
                         m_rec.values.push_back(it->second.id);
+                    }
+                    for (const TexEntry::Earlier &earlier : it->second.earlier)
+                    {
+                        m_rec.cmds.push_back({CmdKind::FreeTexture, uint32_t(m_rec.values.size())});
+                        m_rec.values.push_back(earlier.id);
                     }
                     it = m_textures.erase(it);
                 }
