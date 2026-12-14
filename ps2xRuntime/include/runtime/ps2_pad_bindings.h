@@ -133,10 +133,20 @@ namespace PS2PadBindings
     };
 
     // F-keys the window keeps for itself (F1 debug panel, F2 settings overlay, F3 frame panel, F4 aspect, F10 the
-    // mouse camera (MKSM 0111), F11 fullscreen): bindable, but the launcher warns about them
+    // mouse camera (MKSM 0111), F11 fullscreen): bindable, but the launcher warns about them. MKSM 0120: they are
+    // for debugging only, see debugKeys
     inline bool reservedKey(int code)
     {
         return code == 290 || code == 291 || code == 292 || code == 293 || code == 299 || code == 300;
+    }
+
+    // MKSM 0120: the window's function keys do something only for debugging, with PS2X_DEBUG_KEYS=1 (a player's game
+    // has none; the F1 panel also needs PS2X_DEBUG_PANEL)
+    inline bool debugKeysOn(const char *value) { return value && std::strcmp(value, "1") == 0; }
+    inline bool debugKeys()
+    {
+        static const bool on = debugKeysOn(std::getenv("PS2X_DEBUG_KEYS"));
+        return on;
     }
 
     // MKSM 0099: Esc is no binding's: it does not close the window, and presses the button PS2X_PAD_ESCAPE names in

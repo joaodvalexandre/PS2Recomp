@@ -863,6 +863,8 @@ void register_pad_input_tests()
                          !mouseCode(348) && !mouseCode(kWheelDown + 1),
                      "the mouse's codes are past raylib's keys");
             t.IsTrue(reservedKey(299) && !reservedKey(298), "F10 is the window's (the mouse camera)");
+            t.IsTrue(debugKeysOn("1") && !debugKeysOn(nullptr) && !debugKeysOn("0") && !debugKeysOn(""),
+                     "the function keys only with PS2X_DEBUG_KEYS=1 (patch 0120)");
 
             // a mouse button bound to an action presses it through compose's keyDown
             struct Fake

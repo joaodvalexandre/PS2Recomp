@@ -140,7 +140,7 @@ void PSPadBackend::windowFrame()
     const bool camera = g_mouseCamera.load();
     const bool focused = IsWindowFocused();
     const bool menu = now < g_menuUntil.load();
-    const bool toggle = IsKeyPressed(KEY_F10);
+    const bool toggle = PS2PadBindings::debugKeys() && IsKeyPressed(KEY_F10); // MKSM 0120: debugging only
     const bool click = IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
     const int step = mouseCaptureStep(state, camera, focused, menu, toggle, click);
     if (step > 0)
