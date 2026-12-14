@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace GSNative
@@ -143,6 +145,17 @@ namespace GSNative
     inline bool dateBit7(uint8_t stored)
     {
         return stored > 254u;
+    }
+
+    // MKSM 0122: the anisotropic filtering asked for (PS2X_NATIVE_ANISOTROPY): 2, 4, 8 or 16; anything else is off (1)
+    inline float anisotropyOf(const char *value)
+    {
+        if (!value)
+            return 1.0f;
+        for (const char *level : {"2", "4", "8", "16"})
+            if (std::strcmp(value, level) == 0)
+                return float(std::atoi(level));
+        return 1.0f;
     }
 
     // MKSM 0121: CLAMP's region modes along one axis (WMS or WMT), on a coordinate in texels: region clamp (2) keeps it

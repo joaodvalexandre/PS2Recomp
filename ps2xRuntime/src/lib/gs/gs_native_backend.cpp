@@ -74,6 +74,8 @@ namespace
         kTextureMaxLevel = 0x813D,
         kCompressedRgbaBptc = 0x8E8C,
         kNumExtensions = 0x821D,
+        kTextureMaxAnisotropy = 0x84FE,    // MKSM 0122: GL_EXT/ARB_texture_filter_anisotropic, core in 4.6
+        kMaxTextureMaxAnisotropy = 0x84FF,
         kExtensions = 0x1F03,
         kTexture0 = 0x84C0,
         kTexture1 = 0x84C1,
@@ -186,6 +188,8 @@ namespace
     X(void, DrawArrays, (GLenum, GLint, GLsizei))                                                                        \
     X(void, GenSamplers, (GLsizei, GLuint *))                                                                            \
     X(void, SamplerParameteri, (GLuint, GLenum, GLint))                                                                  \
+    X(void, SamplerParameterf, (GLuint, GLenum, GLfloat))                                                                \
+    X(void, GetFloatv, (GLenum, GLfloat *))                                                                              \
     X(void, BindSampler, (GLuint, GLuint))                                                                               \
     X(void, PixelStorei, (GLenum, GLint))
 
@@ -1455,10 +1459,33 @@ void main()
         }
         {
             GLint extensions = 0;
+            bool anisotropic = false;
             m_gl.GetIntegerv(kNumExtensions, &extensions);
-            for (GLint i = 0; i < extensions && !m_bptc; ++i)
+            for (GLint i = 0; i < extensions; ++i)
                 if (const unsigned char *e = m_gl.GetStringi(kExtensions, GLuint(i)))
-                    m_bptc = std::strcmp(reinterpret_cast<const char *>(e), "GL_ARB_texture_compression_bptc") == 0;
+                {
+                    const char *name = reinterpret_cast<const char *>(e);
+                    m_bptc = m_bptc || std::strcmp(name, "GL_ARB_texture_compression_bptc") == 0;
+                    anisotropic = anisotropic || std::strcmp(name, "GL_EXT_texture_filter_anisotropic") == 0 ||
+                                  std::strcmp(name, "GL_ARB_texture_filter_anisotropic") == 0;
+                }
+            // MKSM 0122: anisotropic filtering on the linear samplers (the HD pictures' with their mipmaps gain the
+            // most), PS2X_NATIVE_ANISOTROPY=2|4|8|16, at most what the GPU offers
+            const float wanted = GSNative::anisotropyOf(std::getenv("PS2X_NATIVE_ANISOTROPY"));
+            if (wanted > 1.0f && anisotropic)
+            {
+                GLfloat most = 1.0f;
+                m_gl.GetFloatv(kMaxTextureMaxAnisotropy, &most);
+                const GLfloat level = std::min<GLfloat>(wanted, std::max<GLfloat>(most, 1.0f));
+                for (int i = 4; i < 8; ++i)
+                {
+                    m_gl.SamplerParameterf(m_samplers[i], kTextureMaxAnisotropy, level);
+                    m_gl.SamplerParameterf(m_hdSamplers[i], kTextureMaxAnisotropy, level);
+                }
+                std::cerr << "[gs] native backend: anisotropic filtering " << level << "x" << std::endl;
+            }
+            else if (wanted > 1.0f)
+                std::cerr << "[gs] native backend: no anisotropic filtering on this GPU" << std::endl;
         }
         const unsigned char *version = m_gl.GetString(kVersion);
         std::cerr << "[gs] native backend: OpenGL " << (version ? reinterpret_cast<const char *>(version) : "?")

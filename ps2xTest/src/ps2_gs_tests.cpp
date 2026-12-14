@@ -6893,6 +6893,17 @@ void register_ps2_gs_tests()
             t.IsTrue(!GSNative::dateBit7(254) && GSNative::dateBit7(255), "the threshold: above 254");
         });
 
+        tc.Run("native backend: the anisotropic filtering asked for (patch 0122)", [](TestCase &t)
+        {
+            using GSNative::anisotropyOf;
+            t.IsTrue(anisotropyOf(nullptr) == 1.0f && anisotropyOf("") == 1.0f && anisotropyOf("1") == 1.0f &&
+                         anisotropyOf("3") == 1.0f && anisotropyOf("32") == 1.0f && anisotropyOf("x") == 1.0f,
+                     "unset, 1 and other values are off");
+            t.IsTrue(anisotropyOf("2") == 2.0f && anisotropyOf("4") == 4.0f && anisotropyOf("8") == 8.0f &&
+                         anisotropyOf("16") == 16.0f,
+                     "2, 4, 8 and 16");
+        });
+
         tc.Run("native backend: CLAMP's region modes (patch 0121)", [](TestCase &t)
         {
             using GSNative::regionCoord;
