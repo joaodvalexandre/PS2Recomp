@@ -146,6 +146,7 @@ public:
                                           bool *outUsedPreferred = nullptr) const;
     // MKSM: the latched picture when a backend hands it over as a GL texture (the native backend): false otherwise.
     bool latchedGpuFrame(uint32_t &texture, uint32_t &width, uint32_t &height) const;
+    void waitBackendIdle(); // MKSM: patch 0114
     bool clearFramebufferContext(uint32_t contextIndex, uint32_t rgba);
     bool clearActiveFramebuffer(uint32_t rgba);
     uint64_t nativeImageUploadCount() const { return m_nativeImageUploadCount; }

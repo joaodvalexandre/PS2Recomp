@@ -1008,6 +1008,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
     if (isGsPrivReg(address))
     {
         syncVif1Worker(); // MKSM: the worker's GS packets
+        if (m_gsIdleWait && ((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset)
+            m_gsIdleWait(); // MKSM: patch 0114
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -1069,6 +1071,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
     if (isGsPrivReg(address))
     {
         syncVif1Worker(); // MKSM: the worker's GS packets
+        if (m_gsIdleWait && ((address - PS2_GS_PRIV_REG_BASE) & ~0x7u) != kGsCsrRegOffset)
+            m_gsIdleWait(); // MKSM: patch 0114
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {

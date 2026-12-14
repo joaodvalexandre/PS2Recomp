@@ -5,6 +5,7 @@
 #include "ps2_syscalls.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_threaded_backend.h"
+#include "runtime/gs/gs_threaded_cooked_backend.h" // MKSM: patch 0114
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -554,6 +555,59 @@ namespace
         {
             events.push_back({3, request.field, request.vsyncTick, {}, std::this_thread::get_id()});
         }
+    };
+
+    // MKSM: a cooked backend that records its calls (patch 0114): op 1 primitive (its first vertex's x), 2 upload,
+    // 3 CLUT load, 4 vertical blank, 5 VRAM write; ReadVram returns how many calls it has seen
+    class RecordingCookedBackend final : public GSRasterBackend
+    {
+    public:
+        struct Event
+        {
+            int op = 0;
+            uint32_t value = 0;
+            std::vector<uint8_t> data;
+            std::thread::id thread;
+        };
+        std::vector<Event> events;
+        void Initialize(uint8_t *, uint32_t) override { initThread = std::this_thread::get_id(); }
+        void Reset() override {}
+        void Submit(const GSPrimitiveBatch &batch) override
+        {
+            events.push_back({1, static_cast<uint32_t>(batch.vertices[0].x), {}, std::this_thread::get_id()});
+        }
+        void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &) override
+        {
+            events.push_back({3, tex0.cbp, {}, std::this_thread::get_id()});
+        }
+        void BeginTransfer(const GSTransferCommand &) override {}
+        void UploadImage(const uint8_t *data, uint32_t size) override
+        {
+            events.push_back({2, size, std::vector<uint8_t>(data, data + size), std::this_thread::get_id()});
+        }
+        void Flush() override {}
+        void TextureFlush() override {}
+        void Sync(GSSyncReason) override {}
+        PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+        bool ClearFramebuffer(const GSContext &, uint32_t) override { return true; }
+        uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+        uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override
+        {
+            readThread = std::this_thread::get_id();
+            return static_cast<uint32_t>(events.size());
+        }
+        void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t value) override
+        {
+            events.push_back({5, value, {}, std::this_thread::get_id()});
+        }
+        void SnapshotVram(std::vector<uint8_t> &) const override {}
+        GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+        void VBlank(const GSPresentationRequest &request) override
+        {
+            events.push_back({4, request.field, {}, std::this_thread::get_id()});
+        }
+        std::thread::id initThread;
+        mutable std::thread::id readThread;
     };
 }
 
@@ -6791,6 +6845,71 @@ void register_ps2_gs_tests()
             t.IsTrue(o[0] == 0x80 && o[3] == 0x40, "decal: the texture's colour, the vertex alpha without TCC");
             GSNative::textureFunction(3, true, f, tx, o);
             t.IsTrue(o[0] == 0xC0 && o[2] == 0xFF && o[3] == 0x80, "highlight 2 adds the vertex alpha, clamped");
+        });
+        // MKSM: a cooked backend on its own thread (patch 0114).
+        tc.Run("the threaded cooked GS backend runs every call in order on one thread, with copies of their data",
+               [](TestCase &t)
+        {
+            auto recorder = std::make_unique<RecordingCookedBackend>();
+            RecordingCookedBackend &record = *recorder;
+            auto gs = CreateThreadedCookedGSBackend(std::move(recorder));
+            gs->Initialize(nullptr, 0u);
+            uint32_t expected = 0;
+            for (uint32_t i = 0; i < 5000u; ++i)
+            {
+                GSPrimitiveBatch prim{};
+                prim.vertices[0].x = static_cast<float>(i);
+                prim.vertexCount = 1;
+                gs->Submit(prim);
+                ++expected;
+                if (i % 7u == 0u)
+                {
+                    std::vector<uint8_t> image(1u + i % 13u, static_cast<uint8_t>(i % 200u)); // never 0xEE
+                    gs->UploadImage(image.data(), static_cast<uint32_t>(image.size()));
+                    image.assign(image.size(), 0xEEu); // the queue keeps its own copy
+                    ++expected;
+                }
+                if (i % 11u == 0u)
+                {
+                    GSTex0Reg tex0{};
+                    tex0.cbp = i;
+                    gs->LoadClut(tex0, GSTexClutReg{});
+                    ++expected;
+                }
+                if (i % 97u == 0u)
+                {
+                    GSPresentationRequest request{};
+                    request.field = i;
+                    gs->VBlank(request);
+                    ++expected;
+                }
+            }
+            gs->WaitIdle(); // returns once every call before it has run
+            t.Equals(static_cast<uint32_t>(record.events.size()), expected, "WaitIdle waits for every call queued before it");
+            gs->WaitIdle(); // and returns at once when nothing is queued
+            gs->WriteVram(0u, 0u, 1u, 0u, 0u, 1234u);
+            ++expected;
+            // a call that returns data waits for everything queued before it
+            t.Equals(gs->ReadVram(0u, 0u, 1u, 0u, 0u), expected, "ReadVram runs after every call queued before it");
+            t.IsTrue(gs->ClearFramebuffer(GSContext{}, 0u), "ClearFramebuffer returns the wrapped backend's answer");
+            t.Equals(static_cast<uint32_t>(record.events.size()), expected, "every call reached the wrapped backend");
+            bool ordered = true, copies = true, oneThread = true;
+            uint32_t nextPrim = 0;
+            const std::thread::id worker = record.initThread;
+            for (const RecordingCookedBackend::Event &e : record.events)
+            {
+                oneThread = oneThread && e.thread == worker;
+                if (e.op == 1)
+                    ordered = ordered && e.value == nextPrim++;
+                if (e.op == 2)
+                    for (uint8_t b : e.data)
+                        copies = copies && b != 0xEEu;
+            }
+            t.IsTrue(ordered, "the primitives arrive in the order submitted");
+            t.IsTrue(copies, "an upload's data is the caller's at the call, not after");
+            t.IsTrue(oneThread && worker != std::this_thread::get_id() && record.readThread == worker,
+                     "the wrapped backend runs only on the worker thread");
+            t.Equals(record.events.back().value, 1234u, "the last call queued runs last");
         });
     });
 }

@@ -8,6 +8,7 @@
 #ifdef PS2X_GS_PARALLEL
 #include "runtime/gs/gs_parallel_backend.h"
 #include "runtime/gs/gs_threaded_backend.h" // MKSM
+#include "runtime/gs/gs_threaded_cooked_backend.h" // MKSM: patch 0114
 #include "runtime/gs/gs_native_backend.h"   // MKSM
 #endif
 #include "runtime/ee_scheduler.h"
@@ -1027,6 +1028,7 @@ bool PS2Runtime::syncCoreSubsystems()
     m_gifArbiter.setProcessPacketFn([this](GifPathId path, const uint8_t *data, uint32_t size)
                                     { m_gs.processGIFPacket(data, size, static_cast<uint32_t>(path)); });
     m_memory.setGifArbiter(&m_gifArbiter);
+    m_memory.setGsIdleWait([this] { m_gs.waitBackendIdle(); }); // MKSM: patch 0114
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
                                      // MKSM: not the scheduler's map from the VIF1 worker
@@ -1119,8 +1121,16 @@ bool PS2Runtime::initialize(const char *title)
             const bool native = choice && std::string(choice) == "native";
             if (native)
             {
-                m_gs.setRasterBackend(CreateNativeGSBackend());
-                std::cerr << "[gs] native backend (OpenGL, the window's context)" << std::endl;
+                // MKSM: its work on its own thread unless PS2X_GS_THREAD=0 (patch 0114): beside the VU1 programs and
+                // the GIF parsing of the VIF1 thread instead of after them
+                std::unique_ptr<GSRasterBackend> backend = CreateNativeGSBackend();
+                const char *thread = std::getenv("PS2X_GS_THREAD");
+                const bool threaded = !(thread && std::string(thread) == "0");
+                if (threaded)
+                    backend = CreateThreadedCookedGSBackend(std::move(backend));
+                m_gs.setRasterBackend(std::move(backend));
+                std::cerr << "[gs] native backend (OpenGL, the window's context)" << (threaded ? ", on its own thread" : "")
+                          << std::endl;
             }
             else if (!cpu)
             {

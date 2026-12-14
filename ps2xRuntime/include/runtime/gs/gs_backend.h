@@ -48,4 +48,8 @@ public:
     // MKSM: picture settings changed while the game runs (a settings menu), from any thread: super-sampling (1, 2, 4, 8
     // or 16 samples) and the progressive scanout. A backend without them ignores the call.
     virtual void SetPictureSettings(uint32_t /*samples*/, bool /*progressive*/) {}
+
+    // MKSM: returns once every call made before it has run (a backend on a thread of its own, patch 0114); the others
+    // run their calls at once.
+    virtual void WaitIdle() {}
 };

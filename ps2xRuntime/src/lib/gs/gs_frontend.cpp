@@ -775,6 +775,14 @@ void GS::vblank()
         m_backend->VBlank(request);
 }
 
+// MKSM: waits until the backend has run every call made to it (patch 0114: a backend on a thread of its own)
+void GS::waitBackendIdle()
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (m_backend)
+        m_backend->WaitIdle();
+}
+
 bool GS::latchedGpuFrame(uint32_t &texture, uint32_t &width, uint32_t &height) const
 {
     std::lock_guard<std::mutex> lock(m_presentationMutex);
