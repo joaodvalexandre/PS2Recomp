@@ -6834,6 +6834,59 @@ void register_ps2_gs_tests()
             t.IsTrue(r.height == 448 && !r.fieldBuffer, "interlaced frame: 448 lines");
         });
 
+        // MKSM: the review of the native backend (docs/research/2026-12-14-native-renderer-review.md)
+        tc.Run("native backend: the blend factor's input", [](TestCase &t)
+        {
+            using namespace GSNative;
+            t.IsTrue(blendInput(Factor::Zero, Source::As) == BlendInput::Zero && blendInput(Factor::One, Source::Fix) == BlendInput::One,
+                     "zero and one do not depend on C");
+            t.IsTrue(blendInput(Factor::C, Source::As) == BlendInput::Src1Alpha, "As: the dual-source alpha, before FBA");
+            t.IsTrue(blendInput(Factor::C, Source::Ad) == BlendInput::DstAlpha, "Ad: the target's alpha");
+            t.IsTrue(blendInput(Factor::C, Source::Fix) == BlendInput::ConstantAlpha, "FIX: the blend constant");
+            t.IsTrue(blendInput(Factor::OneMinusC, Source::As) == BlendInput::OneMinusSrc1Alpha, "1 - As");
+            t.IsTrue(blendInput(Factor::OneMinusC, Source::Ad) == BlendInput::OneMinusDstAlpha, "1 - Ad");
+            t.IsTrue(blendInput(Factor::OneMinusC, Source::Fix) == BlendInput::OneMinusConstantAlpha, "1 - FIX");
+            // (Cs - Cd) * As + Cd is the usual alpha blend: source colour times As, destination times 1 - As
+            const Blend usual = blendOf(0u | (1u << 2) | (0u << 4) | (1u << 6));
+            t.IsTrue(blendInput(usual.src, usual.c) == BlendInput::Src1Alpha &&
+                         blendInput(usual.dst, usual.c) == BlendInput::OneMinusSrc1Alpha,
+                     "the usual blend reads the dual-source alpha on both sides");
+        });
+
+        tc.Run("native backend: the stored alpha and the destination alpha test agree for every alpha", [](TestCase &t)
+        {
+            bool agree = true, monotonic = true;
+            uint8_t previous = 0;
+            for (uint32_t alpha = 0; alpha < 256u; ++alpha)
+            {
+                const uint8_t stored = GSNative::storedAlpha(alpha);
+                agree = agree && GSNative::dateBit7(stored) == (alpha >= 128u);
+                monotonic = monotonic && stored >= previous;
+                previous = stored;
+            }
+            t.IsTrue(agree, "bit 7 read from the stored alpha is the GS's bit 7, for 0 to 255");
+            t.IsTrue(monotonic, "the stored alpha never decreases");
+            t.Equals(static_cast<int>(GSNative::storedAlpha(127)), 253, "127 is stored as 253 (just under the threshold)");
+            t.Equals(static_cast<int>(GSNative::storedAlpha(128)), 255, "128 is stored as 255");
+            t.IsTrue(!GSNative::dateBit7(254) && GSNative::dateBit7(255), "the threshold: above 254");
+        });
+
+        tc.Run("native backend: the field vote", [](TestCase &t)
+        {
+            GSNative::FieldVote v;
+            t.Equals(v.vote(1), 1u, "the first picture decides");
+            t.Equals(v.vote(0), 0u, "a tie is field 0");
+            t.Equals(v.vote(1), 1u, "the majority");
+            t.Equals(v.vote(3), 1u, "the field's low bit counts");
+            for (int i = 0; i < 20; ++i)
+                v.vote(0);
+            t.Equals(v.parity, 0u, "a change of rhythm is followed");
+            GSNative::FieldVote w;
+            for (int i = 0; i < 4097; ++i)
+                w.vote(1);
+            t.IsTrue(w.votes[1] == 2048u && w.votes[0] == 0u && w.parity == 1u, "the counts are halved above 4096");
+        });
+
         tc.Run("native backend: the texture functions", [](TestCase &t)
         {
             const uint32_t f[4] = {0x80, 0x40, 0xFF, 0x40};

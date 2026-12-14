@@ -96,6 +96,73 @@ namespace GSNative
         return out;
     }
 
+    // MKSM: which input the fixed-function blend takes a factor from. The source alpha the blend uses is the second
+    // output of the fragment shader (dual-source blending: the alpha before FBA changes the one written), the
+    // destination alpha is the target's own, and FIX is the blend constant.
+    enum class BlendInput : uint8_t
+    {
+        Zero,
+        One,
+        Src1Alpha,
+        DstAlpha,
+        ConstantAlpha,
+        OneMinusSrc1Alpha,
+        OneMinusDstAlpha,
+        OneMinusConstantAlpha,
+    };
+
+    inline BlendInput blendInput(Factor f, Source c)
+    {
+        switch (f)
+        {
+        case Factor::Zero:
+            return BlendInput::Zero;
+        case Factor::One:
+            return BlendInput::One;
+        case Factor::C:
+            return c == Source::As ? BlendInput::Src1Alpha : c == Source::Ad ? BlendInput::DstAlpha
+                                                                              : BlendInput::ConstantAlpha;
+        case Factor::OneMinusC:
+            return c == Source::As   ? BlendInput::OneMinusSrc1Alpha
+                   : c == Source::Ad ? BlendInput::OneMinusDstAlpha
+                                     : BlendInput::OneMinusConstantAlpha;
+        }
+        return BlendInput::One;
+    }
+
+    // The target keeps the alpha as value / 128 in an 8-bit channel (128 and up, the GS's bit 7, is 255, as the
+    // channel saturates at 1.0). The destination alpha test (DATE) reads bit 7 back from that: a stored value above
+    // 254 (the shader's `a * 255 > 254`).
+    inline uint8_t storedAlpha(uint32_t alpha)
+    {
+        const uint32_t scaled = (std::min<uint32_t>(alpha, 255u) * 255u + 64u) / 128u; // rounded, as the GPU does
+        return static_cast<uint8_t>(std::min<uint32_t>(scaled, 255u));
+    }
+
+    inline bool dateBit7(uint8_t stored)
+    {
+        return stored > 254u;
+    }
+
+    // The field a buffer's pictures are for: each new picture shown votes with the field it was first shown on; the
+    // majority wins (a tie is field 0), and the counts are halved above 4096 so that a change of rhythm is followed.
+    struct FieldVote
+    {
+        uint32_t votes[2] = {0, 0};
+        uint32_t parity = 0;
+
+        uint32_t vote(uint32_t field)
+        {
+            if (++votes[field & 1u] > 4096u)
+            {
+                votes[0] /= 2u;
+                votes[1] /= 2u;
+            }
+            parity = votes[1] > votes[0] ? 1u : 0u;
+            return parity;
+        }
+    };
+
     // The size of a page (8 KB) of a pixel format, in pixels.
     inline void pageSize(uint32_t psm, uint32_t &width, uint32_t &height)
     {

@@ -270,7 +270,7 @@ void main()
     if (uDate >= 0)
     {
         // the alpha is kept as value/128: 128 and up (bit 7 set) is stored as 1.0, 127 as 253/255
-        bool bit7 = texelFetch(uDst, ivec2(gl_FragCoord.xy), 0).a * 255.0 > 254.0;
+        bool bit7 = texelFetch(uDst, ivec2(gl_FragCoord.xy), 0).a * 255.0 > 254.0; // GSNative::dateBit7
         if (bit7 != (uDate != 0))
             discard;
     }
@@ -704,8 +704,7 @@ void main()
             GLuint tex = 0;
             bool drawn = false; // drawn into or written by a transfer; else read from memory at each picture
             uint64_t drawGen = 0, shownGen = ~0ull; // draws into it; the draws it had when first shown
-            uint32_t parity = 0;                    // the field its pictures are for (the vote's majority)
-            uint32_t fieldVotes[2] = {0, 0};        // the fields its new pictures were first shown on
+            GSNative::FieldVote field;              // the field its pictures are for (the majority of the fields its new pictures were first shown on)
         };
         struct GlDepth
         {
@@ -751,7 +750,7 @@ void main()
         bool m_loggedFormat[64] = {};
         bool m_traceDisplay = false; // PS2X_NATIVE_TRACE_DISPLAY: each change of the shown buffer and display
         uint64_t m_lastDispfb = 0, m_lastDisplay = 0, m_lastSmode2 = 0;
-        bool m_traceNow = false;     // PS2X_NATIVE_TRACE=<picture>: the draws of that picture
+        std::atomic<bool> m_traceNow{false}; // PS2X_NATIVE_TRACE=<picture>: the draws of that picture (set by Present, read by Submit)
         uint64_t m_presents = 0;
         uint64_t m_traceAt = 0;
         int m_fieldShift = 1; // PS2X_NATIVE_FIELD_SHIFT: 1 the fields lined up (progressive), 0 not, -1 the other way
@@ -1563,16 +1562,16 @@ void main()
 
     GLenum glFactor(GSNative::Factor f, GSNative::Source c)
     {
-        switch (f)
+        switch (GSNative::blendInput(f, c))
         {
-        case GSNative::Factor::Zero: return kZero;
-        case GSNative::Factor::One: return kOne;
-        case GSNative::Factor::C:
-            return c == GSNative::Source::As ? kSrc1Alpha : c == GSNative::Source::Ad ? kDstAlpha : kConstantAlpha;
-        case GSNative::Factor::OneMinusC:
-            return c == GSNative::Source::As   ? kOneMinusSrc1Alpha
-                   : c == GSNative::Source::Ad ? kOneMinusDstAlpha
-                                               : kOneMinusConstantAlpha;
+        case GSNative::BlendInput::Zero: return kZero;
+        case GSNative::BlendInput::One: return kOne;
+        case GSNative::BlendInput::Src1Alpha: return kSrc1Alpha;
+        case GSNative::BlendInput::DstAlpha: return kDstAlpha;
+        case GSNative::BlendInput::ConstantAlpha: return kConstantAlpha;
+        case GSNative::BlendInput::OneMinusSrc1Alpha: return kOneMinusSrc1Alpha;
+        case GSNative::BlendInput::OneMinusDstAlpha: return kOneMinusDstAlpha;
+        case GSNative::BlendInput::OneMinusConstantAlpha: return kOneMinusConstantAlpha;
         }
         return kOne;
     }
@@ -1960,14 +1959,9 @@ void main()
                     if (t.shownGen != t.drawGen)
                     {
                         t.shownGen = t.drawGen;
-                        if (++t.fieldVotes[request.field & 1u] > 4096u)
-                        {
-                            t.fieldVotes[0] /= 2u;
-                            t.fieldVotes[1] /= 2u;
-                        }
-                        t.parity = t.fieldVotes[1] > t.fieldVotes[0] ? 1u : 0u;
+                        t.field.vote(request.field);
                     }
-                    shift = (t.parity ? -0.25f : 0.25f) * t.sy * float(m_fieldShift);
+                    shift = (t.field.parity ? -0.25f : 0.25f) * t.sy * float(m_fieldShift);
                 }
                 m_gl.Disable(kScissorTest);
                 m_gl.Disable(kBlend);
