@@ -4,6 +4,7 @@
 #include "Stubs/Pad.h"
 #include "runtime/ps2_pad_bindings.h"
 #include "runtime/ps2_pad.h"
+#include "runtime/ps2_pad_script.h" // MKSM
 #include <algorithm>
 #include <cstdlib>
 
@@ -73,6 +74,32 @@ void register_pad_input_tests()
 {
     MiniTest::Case("PadInput", [](TestCase &tc)
                    {
+        tc.Run("the pad script parser reads times, buttons, holds, ports and sticks", [](TestCase &t)
+        {
+            std::vector<std::string> problems;
+            const auto script = ps2ParsePadScript("50:start:0.5,6:cross,9:cross+r1,12:lup,14:triangle@2:0.2", &problems);
+            t.IsTrue(problems.empty(), "no problems");
+            t.Equals(script.size(), static_cast<size_t>(5), "five presses");
+            t.IsTrue(script[0].at == 6.0 && script[0].mask == (1u << 14) && script[0].port == -1, "sorted by time: cross");
+            t.IsTrue(script[0].hold == 0.08, "the default hold");
+            t.IsTrue(script[1].mask == ((1u << 14) | (1u << 11)), "buttons join with +");
+            t.IsTrue(script[2].mask == 0u && script[2].ly == 0x00 && script[2].lx == 0x80, "a stick direction");
+            t.IsTrue(script[3].port == 1 && script[3].mask == (1u << 12) && script[3].hold == 0.2, "@2 and a hold");
+            t.IsTrue(script[4].at == 50.0 && script[4].mask == (1u << 3) && script[4].hold == 0.5, "start held 0.5 s");
+        });
+
+        tc.Run("the pad script parser reports what it cannot read", [](TestCase &t)
+        {
+            std::vector<std::string> problems;
+            const auto script = ps2ParsePadScript("1:cross,2,3:bogus,,4:a:b:c,5:down", &problems);
+            t.Equals(script.size(), static_cast<size_t>(2), "cross and down remain");
+            t.Equals(problems.size(), static_cast<size_t>(3), "a missing field, an unknown button, too many fields");
+            t.IsTrue(ps2ParsePadScript("", nullptr).empty(), "an empty script");
+            t.IsTrue(ps2PadHostDisabled("0") && !ps2PadHostDisabled("1") && !ps2PadHostDisabled("") &&
+                         !ps2PadHostDisabled(nullptr) && !ps2PadHostDisabled("00"),
+                     "only 0 turns the host pad off");
+        });
+
         tc.Run("scePadRead uses override state", [](TestCase &t)
                {
             std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0);

@@ -13,6 +13,7 @@
 #endif
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_guest_trace.h" // MKSM
+#include "runtime/ps2_pad_script.h" // MKSM
 #include "runtime/ps2_dma_address.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
@@ -2988,6 +2989,7 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
 
 void PS2Runtime::run()
 {
+    ps2StartPadScript(); // MKSM: PS2X_PAD_SCRIPT, PS2X_HOST_PAD
     m_stopRequested.store(false, std::memory_order_relaxed);
     ps2_stubs::resetSifState();
     resetIop();
