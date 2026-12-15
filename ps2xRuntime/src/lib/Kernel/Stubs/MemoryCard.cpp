@@ -1,6 +1,9 @@
 #include "Common.h"
 #include "MemoryCard.h"
 
+#include <chrono> // MKSM
+#include <thread> // MKSM
+
 namespace ps2_stubs
 {
     namespace
@@ -87,6 +90,9 @@ namespace ps2_stubs
         int32_t g_mcLastCmd = 0;
         bool g_mcCommandPending = false;
         int32_t g_mcLastResult = 0;
+        // MKSM: PS2X_MC_DELAY=<ms> makes every card command take that long, as a real card (or a slow disk) does:
+        // sceMcSync reports it running (no-wait mode) or waits for it (wait mode) until then. A diagnostic.
+        std::chrono::steady_clock::time_point g_mcReadyAt{};
         std::unordered_map<int32_t, McOpenFile> g_mcFiles;
         std::array<McPortState, 2> g_mcPorts{};
         int32_t g_cvMcFileCursor = 0;
@@ -365,6 +371,9 @@ namespace ps2_stubs
             g_mcLastCmd = cmd;
             g_mcLastResult = result;
             g_mcCommandPending = true;
+            const char *delay = std::getenv("PS2X_MC_DELAY"); // MKSM
+            const long delayMs = delay ? std::strtol(delay, nullptr, 10) : 0;
+            g_mcReadyAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs > 0 ? delayMs : 0);
         }
 
         void closeMcFilesLocked()
@@ -1192,6 +1201,22 @@ namespace ps2_stubs
 
     void sceMcSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        // MKSM: a command still running (PS2X_MC_DELAY): 0 in no-wait mode, else wait for it.
+        const bool noWait = getRegU32(ctx, 4) != 0u;
+        std::chrono::steady_clock::time_point readyAt{};
+        {
+            std::lock_guard<std::mutex> lock(g_mcStateMutex);
+            readyAt = g_mcCommandPending ? g_mcReadyAt : std::chrono::steady_clock::time_point{};
+        }
+        if (std::chrono::steady_clock::now() < readyAt)
+        {
+            if (noWait)
+            {
+                setReturnS32(ctx, 0);
+                return;
+            }
+            std::this_thread::sleep_until(readyAt);
+        }
         const uint32_t cmdPtr = getRegU32(ctx, 5);
         const uint32_t resultPtr = getRegU32(ctx, 6);
         int32_t cmd = 0;

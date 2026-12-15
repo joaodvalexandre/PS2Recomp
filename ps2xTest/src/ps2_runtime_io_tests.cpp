@@ -12,6 +12,7 @@
 #include <vector>
 #include <cstring>
 #include <chrono>
+#include <thread> // MKSM
 
 using namespace ps2_syscalls;
 
@@ -659,6 +660,59 @@ void register_ps2_runtime_io_tests()
             ps2_stubs::sceMcSync(test.rdram.data(), &syncCtx, nullptr);
             t.Equals(getRegS32(&syncCtx, 2), -1,
                      "sceMcSync after sceMcEnd should report that no command is active");
+        });
+
+        // MKSM
+        tc.Run("PS2X_MC_DELAY keeps a card command running until its time is up", [](TestCase &t)
+        {
+            TestContext test;
+            constexpr uint32_t dirAddr = GUEST_STRING_AREA_START + 0xC00;
+            const auto setDelay = [](const char *value)
+            {
+#ifdef _WIN32
+                _putenv_s("PS2X_MC_DELAY", value ? value : "");
+#else
+                if (value)
+                    setenv("PS2X_MC_DELAY", value, 1);
+                else
+                    unsetenv("PS2X_MC_DELAY");
+#endif
+            };
+            const auto mkdir = [&]()
+            {
+                writeGuestString(test.rdram.data(), dirAddr, "/DELAYED");
+                clearContext(test.ctx);
+                setRegU32(test.ctx, 4, 0u);
+                setRegU32(test.ctx, 5, 0u);
+                setRegU32(test.ctx, 6, dirAddr);
+                ps2_stubs::sceMcMkdir(test.rdram.data(), &test.ctx, nullptr);
+            };
+            const auto sync = [&](uint32_t mode)
+            {
+                R5900Context syncCtx{};
+                setRegU32(syncCtx, 4, mode);
+                setRegU32(syncCtx, 5, GUEST_MC_SYNC_CMD_ADDR);
+                setRegU32(syncCtx, 6, GUEST_MC_SYNC_RESULT_ADDR);
+                ps2_stubs::sceMcSync(test.rdram.data(), &syncCtx, nullptr);
+                return getRegS32(&syncCtx, 2);
+            };
+
+            setDelay("150");
+            mkdir();
+            t.Equals(sync(1u), 0, "no-wait sync: the command is still running");
+            t.Equals(sync(1u), 0, "and stays running on the next poll");
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            t.Equals(sync(1u), 1, "after the delay it has finished");
+            t.Equals(sync(1u), -1, "then no command is active");
+
+            mkdir();
+            const auto start = std::chrono::steady_clock::now();
+            t.Equals(sync(0u), 1, "wait-mode sync returns the finished command");
+            t.IsTrue(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(140), "after waiting for it");
+
+            setDelay(nullptr);
+            mkdir();
+            t.Equals(sync(1u), 1, "without the variable a command finishes at once");
         });
 
         tc.Run("sceIoctl cmd1 updates wait flag state", [](TestCase &t)
