@@ -412,6 +412,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_pad.cpp
     src/lib/ps2_pad_script.cpp # MKSM: PS2X_PAD_SCRIPT, PS2X_HOST_PAD
     src/lib/ps2_settings.cpp # MKSM: the settings file of a game port
+    src/lib/ps2_bringup_trace.cpp # MKSM: PS2X_TRACE_CALLS, PS2X_TRACE_WATCH, PS2X_PROFILE
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
