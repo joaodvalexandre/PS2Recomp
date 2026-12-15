@@ -104,6 +104,14 @@ EeScheduler::~EeScheduler()
 void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 {
     m_executorThread = std::this_thread::get_id();
+    {
+        const char *traceWaits = std::getenv("PS2X_TRACE_WAITS"); // MKSM
+        m_traceWaits = traceWaits && traceWaits[0] == '1' && traceWaits[1] == '\0';
+        m_waitBlockedAt.clear();
+        m_waitSums.start(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now().time_since_epoch())
+                                                   .count()));
+    }
     m_rdram = rdram;
     m_readyQueues = {};
     m_threads.clear();
@@ -194,6 +202,10 @@ void EeScheduler::run()
                 publishIdleDebugContext();
                 publishSnapshot();
                 waitForEvent();
+                if (m_runtime.iopWakeEnabled())
+                {
+                    m_runtime.servicePendingIopCommands(); // MKSM: PS2X_IOP_WAKE
+                }
                 continue;
             }
             if (next)
@@ -1822,6 +1834,10 @@ void EeScheduler::blockCurrent(EeWaitState wait)
     assert(self != nullptr);
     self->wait = std::move(wait);
     self->status = self->suspendCount == 0 ? EeThreadStatus::Waiting : EeThreadStatus::WaitingSuspended;
+    if (m_traceWaits)
+    {
+        traceWaitBlocked(*self); // MKSM
+    }
     m_currentThreadId = 0;
     publishSnapshot();
     throwTransfer(EeTransferKind::Block);
@@ -1829,6 +1845,10 @@ void EeScheduler::blockCurrent(EeWaitState wait)
 
 void EeScheduler::makeReady(GuestThread &item, int result, bool interruptSafe)
 {
+    if (m_traceWaits)
+    {
+        traceWaitReleased(item); // MKSM
+    }
     auto completion = std::move(item.wait.completion);
     item.wait = {};
     setReturnS32(&item.activeContext(), result);
@@ -2151,7 +2171,100 @@ void EeScheduler::writeGuestU32(uint32_t address, uint32_t value)
     std::memcpy(m_rdram + physical, &value, sizeof(value));
 }
 
+// MKSM: PS2X_TRACE_WAITS. The key of a blocked thread: its id, the wait kind and the object (semaphore, event flag,
+// external type), so a Windows run over a room load names the wait.
+void EeScheduler::traceWaitBlocked(const GuestThread &thread)
+{
+    m_waitBlockedAt[thread.id] = {thread.wait.reason, std::chrono::steady_clock::now()};
+}
+
+void EeScheduler::traceWaitReleased(const GuestThread &thread)
+{
+    const auto it = m_waitBlockedAt.find(thread.id);
+    if (it == m_waitBlockedAt.end())
+    {
+        return;
+    }
+    const EeWaitReason reason = it->second.first;
+    const auto waited = std::chrono::steady_clock::now() - it->second.second;
+    m_waitBlockedAt.erase(it);
+    std::string key = "thread " + std::to_string(thread.id) + " ";
+    switch (reason)
+    {
+    case EeWaitReason::Sleep:
+        key += "sleep";
+        break;
+    case EeWaitReason::Semaphore:
+        key += "sema " + std::to_string(std::get<EeSemaphoreWait>(thread.wait.payload).id);
+        break;
+    case EeWaitReason::EventFlag:
+        key += "eventflag " + std::to_string(std::get<EeEventFlagWait>(thread.wait.payload).id);
+        break;
+    case EeWaitReason::VSync:
+        key += "vsync";
+        break;
+    case EeWaitReason::External:
+    case EeWaitReason::Mpeg:
+        key += (reason == EeWaitReason::Mpeg ? "mpeg " : "external ") +
+               std::to_string(std::get<EeExternalWait>(thread.wait.payload).type);
+        break;
+    default:
+        key += "other";
+        break;
+    }
+    traceWaitAdd(key, waited);
+}
+
+void EeScheduler::traceWaitAdd(const std::string &key, std::chrono::steady_clock::duration waited)
+{
+    m_waitSums.add(key, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count()));
+    const uint64_t nowNs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    if (m_waitSums.due(nowNs))
+    {
+        for (const std::string &line : m_waitSums.flush(nowNs))
+        {
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+    }
+}
+
 void EeScheduler::waitForEvent()
+{
+    if (!m_traceWaits)
+    {
+        waitForEventUntimed();
+        return;
+    }
+    // MKSM: the idle time, by what ended it: a posted event (the IOP, DMA, a wake), a deadline of this event type, stop.
+    const auto begin = std::chrono::steady_clock::now();
+    const std::size_t eventsBefore = [this]()
+    {
+        std::lock_guard lock(m_eventMutex);
+        return m_events.size();
+    }();
+    waitForEventUntimed();
+    const auto waited = std::chrono::steady_clock::now() - begin;
+    std::string key = "idle:";
+    {
+        std::lock_guard lock(m_eventMutex);
+        if (m_stopRequested.load(std::memory_order_acquire))
+        {
+            key += "stop";
+        }
+        else if (!m_events.empty() || eventsBefore != 0u)
+        {
+            key += "posted-event";
+        }
+        else
+        {
+            key += "deadline";
+        }
+    }
+    traceWaitAdd(key, waited);
+}
+
+void EeScheduler::waitForEventUntimed()
 {
     std::unique_lock lock(m_eventMutex);
     if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))

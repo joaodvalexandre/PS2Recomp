@@ -569,6 +569,13 @@ private:
     void iopThreadLoop();
     void runIopToLocked(uint64_t eeCycle) noexcept;
     void drainIopSifCommands();
+public:
+    // MKSM: PS2X_IOP_WAKE=1. The IOP thread's SIF commands wake the EE scheduler when it is idle, and the game thread
+    // hands them to the EE at once, instead of at the next vertical blank (patches/0123).
+    void servicePendingIopCommands();
+    [[nodiscard]] bool iopWakeEnabled() const noexcept { return m_iopWake; }
+private:
+    bool m_iopWake = false;
     void resetIop();
 
     friend class PS2IopTransport;

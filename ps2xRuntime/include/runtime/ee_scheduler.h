@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ps2_runtime.h"
+#include "runtime/ps2_wait_trace.h"
 
 #include <array>
 #include <atomic>
@@ -11,6 +12,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <variant>
@@ -302,6 +304,7 @@ public:
     void run();
     void requestStop();
     void postEvent(EeEvent event);
+    [[nodiscard]] const ps2_wait_trace::WaitSums &waitSums() const noexcept { return m_waitSums; } // MKSM: PS2X_TRACE_WAITS
     [[nodiscard]] bool checkpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     void accountCycles(uint32_t cycles) noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
@@ -417,6 +420,7 @@ private:
     static int waitObjectId(const EeWaitState &wait);
     void writeGuestU32(uint32_t address, uint32_t value);
     void waitForEvent();
+    void waitForEventUntimed(); // MKSM: the original body of waitForEvent
     void scheduleEvent(uint64_t deadlineCycle, std::chrono::steady_clock::time_point hostDeadline, EeEvent event);
     void updateNextDeadline();
     [[nodiscard]] bool hasReadyAtOrAbovePriority(int priority) const;
@@ -463,6 +467,13 @@ private:
 
     mutable std::mutex m_eventMutex;
     std::condition_variable m_eventCv;
+    // MKSM: PS2X_TRACE_WAITS=1 (runtime/ps2_wait_trace.h): where the game thread's time goes while it waits.
+    bool m_traceWaits = false;
+    ps2_wait_trace::WaitSums m_waitSums;
+    std::unordered_map<int, std::pair<EeWaitReason, std::chrono::steady_clock::time_point>> m_waitBlockedAt;
+    void traceWaitBlocked(const GuestThread &thread);
+    void traceWaitReleased(const GuestThread &thread);
+    void traceWaitAdd(const std::string &key, std::chrono::steady_clock::duration waited);
     std::deque<EeEvent> m_events;
     std::vector<ScheduledEvent> m_deadlines;
     std::deque<GuestInvocation> m_pendingInvocations;

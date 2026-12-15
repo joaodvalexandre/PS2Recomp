@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string_view>
@@ -118,6 +119,18 @@ namespace
     uint32_t g_sliceIterations = 0u;
     uint32_t g_invocationQueueSp = 0u;
     bool g_invocationQueueSpChanged = false;
+
+    void setTraceWaits(bool on) // MKSM: PS2X_TRACE_WAITS
+    {
+#ifdef _WIN32
+        _putenv_s("PS2X_TRACE_WAITS", on ? "1" : "");
+#else
+        if (on)
+            setenv("PS2X_TRACE_WAITS", "1", 1);
+        else
+            unsetenv("PS2X_TRACE_WAITS");
+#endif
+    }
 
     void setRegU32(R5900Context &ctx, int reg, uint32_t value)
     {
@@ -766,6 +779,36 @@ void register_ps2_runtime_interrupt_tests()
             t.Equals(getRegS32(deleteCtx, 2), KE_OK, "DeleteEventFlag should succeed");
 
             cleanupRuntime(env);
+        });
+
+        // MKSM: PS2X_TRACE_WAITS sums the thread's wait for the vertical blank and nothing is summed without it.
+        tc.Run("PS2X_TRACE_WAITS sums the wait of a thread blocked for the VBlank", [](TestCase &t)
+        {
+            for (const bool traced : {true, false})
+            {
+                setTraceWaits(traced);
+                TestEnv env;
+                t.IsTrue(env.runtime.memory().initialize(), "runtime memory initialize should succeed");
+                env.runtime.registerFunction(kVSyncWaitPc, schedulerVSyncWait);
+                env.runtime.registerFunction(kVSyncResumePc, schedulerVSyncResume);
+                R5900Context mainContext{};
+                mainContext.pc = kVSyncWaitPc;
+                env.runtime.eeScheduler().reset(env.rdram.data(), mainContext);
+                env.runtime.eeScheduler().run();
+                const auto &entries = env.runtime.eeScheduler().waitSums().entries();
+                if (traced)
+                {
+                    bool sawIdle = false;
+                    for (const auto &[key, entry] : entries)
+                        sawIdle = sawIdle || key.rfind("idle:", 0) == 0;
+                    t.IsTrue(sawIdle, "the idle wait for the first VBlank is summed");
+                }
+                else
+                {
+                    t.IsTrue(entries.empty(), "nothing is summed without the variable");
+                }
+            }
+            setTraceWaits(false);
         });
 
         tc.Run("VBlank deadline resumes the waiter and publishes flag tick and FIELD atomically", [](TestCase &t)

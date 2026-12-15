@@ -888,6 +888,12 @@ void PS2Runtime::startIopThread()
         m_iopThreadStop.store(false, std::memory_order_release);
         m_iopThreadMode = 1;
     }
+    {
+        const char *wake = std::getenv("PS2X_IOP_WAKE");
+        m_iopWake = wake && wake[0] == '1' && wake[1] == '\0';
+        if (m_iopWake)
+            std::cerr << "[ps2x] the IOP's commands wake an idle EE (PS2X_IOP_WAKE=1)" << std::endl;
+    }
     m_iopThread = std::thread([this]()
                               {
                                   ThreadNaming::SetCurrentThreadName("IopThread"); // MKSM: named for the frame panel
@@ -953,7 +959,15 @@ bool PS2Runtime::queueIopSifCommand(uint32_t commandId, const void *packet, size
         m_iopSifCommands.push_back(command);
     }
     m_iopSifPending.store(true, std::memory_order_release);
+    if (m_iopWake && m_eeScheduler) // MKSM: an idle EE scheduler would sleep to its next deadline (a vertical blank)
+        m_eeScheduler->postEvent(EeEvent{EeEventType::Dmac, 0u, 0u}); // an event with no effect that wakes it
     return true;
+}
+
+void PS2Runtime::servicePendingIopCommands()
+{
+    if (m_iopSifPending.load(std::memory_order_acquire))
+        drainIopSifCommands();
 }
 
 void PS2Runtime::drainIopSifCommands()
