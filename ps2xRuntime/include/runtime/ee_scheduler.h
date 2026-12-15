@@ -2,6 +2,7 @@
 
 #include "ps2_runtime.h"
 #include "runtime/ps2_wait_trace.h"
+#include "runtime/ps2_load_turbo.h" // MKSM
 
 #include <array>
 #include <atomic>
@@ -469,6 +470,8 @@ private:
     std::condition_variable m_eventCv;
     // MKSM: PS2X_TRACE_WAITS=1 (runtime/ps2_wait_trace.h): where the game thread's time goes while it waits.
     bool m_traceWaits = false;
+    ps2_load_turbo::Rule m_loadTurbo; // MKSM: PS2X_LOAD_TURBO (runtime/ps2_load_turbo.h)
+    bool m_loadTurboActive = false;   // MKSM: decided at each vertical blank, read by waitForEventUntimed
     ps2_wait_trace::WaitSums m_waitSums;
     std::unordered_map<int, std::pair<EeWaitReason, std::chrono::steady_clock::time_point>> m_waitBlockedAt;
     void traceWaitBlocked(const GuestThread &thread);

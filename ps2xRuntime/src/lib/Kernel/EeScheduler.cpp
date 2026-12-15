@@ -107,6 +107,12 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     {
         const char *traceWaits = std::getenv("PS2X_TRACE_WAITS"); // MKSM
         m_traceWaits = traceWaits && traceWaits[0] == '1' && traceWaits[1] == '\0';
+        // MKSM: PS2X_LOAD_TURBO (runtime/ps2_load_turbo.h): faster vertical blanks while the picture stands still.
+        m_loadTurbo.configure(ps2_load_turbo::configFromValue(std::getenv("PS2X_LOAD_TURBO")));
+        m_loadTurboActive = false;
+        if (m_loadTurbo.config().enabled)
+            std::fprintf(stderr, "[ps2x-turbo] vertical blanks up to %ux faster while the picture stands still (PS2X_LOAD_TURBO)\n",
+                         m_loadTurbo.config().speed);
         m_waitBlockedAt.clear();
         m_waitSums.start(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                    std::chrono::steady_clock::now().time_since_epoch())
@@ -1967,6 +1973,14 @@ void EeScheduler::processDueDeadlines()
                 return;
             }
 
+            if (m_loadTurboActive) // MKSM: PS2X_LOAD_TURBO: a due event waits a fraction of the period, not its host time
+            {
+                const uint64_t vblankUs = vblankPeriodMicroseconds(m_runtime.memory().gs().smode1);
+                const auto soon = now + std::chrono::microseconds(vblankUs / std::max<uint32_t>(1u, m_loadTurbo.config().speed));
+                if (soon < pacingDeadline)
+                    pacingDeadline = soon;
+            }
+
             if (now < pacingDeadline)
             {
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
@@ -1983,7 +1997,7 @@ void EeScheduler::processDueDeadlines()
             auto firstFuture = std::partition(m_deadlines.begin(), m_deadlines.end(),
                                               [this, pacedNow](const ScheduledEvent &item)
                                               { return item.deadlineCycle <= m_eeCycle &&
-                                                       item.hostDeadline <= pacedNow; });
+                                                       (item.hostDeadline <= pacedNow || m_loadTurboActive); });
             due.insert(due.end(),
                        std::make_move_iterator(m_deadlines.begin()),
                        std::make_move_iterator(firstFuture));
@@ -2016,13 +2030,17 @@ void EeScheduler::processDueDeadlines()
         {
             if (scheduled.event.type == EeEventType::VBlankStart)
             {
+                // MKSM: PS2X_LOAD_TURBO: a vertical blank that came early starts the host clock's grid again from now,
+                // so the next ones keep the video rate once the turbo stops (no burst to catch up the grid).
+                const auto hostBase = m_loadTurboActive ? std::min(std::chrono::steady_clock::now(), scheduled.hostDeadline)
+                                                        : scheduled.hostDeadline;
                 scheduleEvent(scheduled.deadlineCycle + kVBlankDurationCycles,
-                              scheduled.hostDeadline + kVBlankDuration,
+                              hostBase + kVBlankDuration,
                               EeEvent{EeEventType::VBlankEnd, 0, m_vsyncTick + 1u});
                 // MKSM: the video mode's rate (vblankPeriodMicroseconds), PAL's 50 Hz included.
                 const uint64_t vblankUs = vblankPeriodMicroseconds(m_runtime.memory().gs().smode1);
                 scheduleEvent(scheduled.deadlineCycle + microsecondsToEeCycles(vblankUs),
-                              scheduled.hostDeadline + std::chrono::microseconds(vblankUs),
+                              hostBase + std::chrono::microseconds(vblankUs),
                               EeEvent{EeEventType::VBlankStart, 0, 0});
             }
             processEvent(scheduled.event);
@@ -2046,6 +2064,15 @@ void EeScheduler::processEvent(const EeEvent &event)
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
         // MKSM: the window title's frame counter; a display buffer change since the last vblank is a frame.
         ps2_frame_counter::noteVBlank(m_runtime.memory().gs().dispfb1, m_runtime.memory().gs().dispfb2);
+        if (m_loadTurbo.config().enabled) // MKSM: PS2X_LOAD_TURBO
+        {
+            const bool wasActive = m_loadTurboActive;
+            m_loadTurboActive = m_loadTurbo.onVBlank(ps2_frame_counter::displayedFrames());
+            if (wasActive && !m_loadTurboActive)
+                std::fprintf(stderr, "[ps2x-turbo] off after %u still vertical blanks (%llu fast so far, %llu turbos)\n",
+                             m_loadTurbo.stillVblanks(), static_cast<unsigned long long>(m_loadTurbo.fastVblanks()),
+                             static_cast<unsigned long long>(m_loadTurbo.turbos()));
+        }
         if ((m_vsyncTick & 1u) != 0u)
         {
             m_runtime.memory().gs().csr.fetch_or(0x2000ull, std::memory_order_acq_rel);
@@ -2306,6 +2333,14 @@ void EeScheduler::waitForEventUntimed()
         }
     }
 
+    if (m_loadTurboActive) // MKSM: PS2X_LOAD_TURBO: the picture stands still, the next deadline comes sooner
+    {
+        const uint64_t vblankUs = vblankPeriodMicroseconds(m_runtime.memory().gs().smode1);
+        const auto soon = std::chrono::steady_clock::now() +
+                          std::chrono::microseconds(vblankUs / std::max<uint32_t>(1u, m_loadTurbo.config().speed));
+        if (soon < hostDeadline)
+            hostDeadline = soon;
+    }
     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
                                                { return !m_events.empty() ||
                                                         m_stopRequested.load(std::memory_order_acquire); });

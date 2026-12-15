@@ -23,6 +23,7 @@ void register_ps2_float_semantics_tests();
 void register_ps2_spu2_output_tests(); // MKSM
 void register_ps2_iop_clock_tests(); // MKSM
 void register_ps2_wait_trace_tests(); // MKSM
+void register_ps2_load_turbo_tests(); // MKSM
 void register_ps2_bringup_trace_tests(); // MKSM
 void register_ps2_guest_trace_tests(); // MKSM
 void register_ps2_discord_rpc_tests(); // MKSM
@@ -53,6 +54,7 @@ int main()
     register_ps2_spu2_output_tests(); // MKSM
     register_ps2_iop_clock_tests(); // MKSM
     register_ps2_wait_trace_tests(); // MKSM
+    register_ps2_load_turbo_tests(); // MKSM
     register_ps2_bringup_trace_tests(); // MKSM
     register_ps2_guest_trace_tests(); // MKSM
     register_ps2_discord_rpc_tests(); // MKSM
