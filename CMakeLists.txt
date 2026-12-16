@@ -1,14 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
 
-if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND DEFINED ENV{VITASDK})
-    set(PS2X_VITA_TOOLCHAIN_FILE "$ENV{VITASDK}/share/vita.toolchain.cmake")
-    if(EXISTS "${PS2X_VITA_TOOLCHAIN_FILE}")
-        set(CMAKE_TOOLCHAIN_FILE "${PS2X_VITA_TOOLCHAIN_FILE}" CACHE PATH
-            "Toolchain file used for cross-compiling" FORCE)
-        message(STATUS "Using VitaSDK toolchain from VITASDK: ${CMAKE_TOOLCHAIN_FILE}")
-    endif()
-endif()
-
 project(PS2RetroX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -17,15 +8,6 @@ option(PS2X_BUILD_RECOMP "Build ps2xRecomp" ON)
 option(PS2X_BUILD_RUNTIME "Build ps2xRuntime" ON)
 option(PS2X_BUILD_ANALYZER "Build ps2xAnalyzer" ON)
 option(PS2X_BUILD_TEST "Build ps2xTest" ON)
-option(PS2X_BUILD_STUDIO "Build ps2xStudio" ON)
-
-if(ANDROID)
-    message(STATUS "Android target detected, building runtime only")
-    set(PS2X_BUILD_RECOMP OFF)
-    set(PS2X_BUILD_ANALYZER OFF)
-    set(PS2X_BUILD_TEST OFF)
-    set(PS2X_BUILD_STUDIO OFF)
-endif()
 
 set(PS2X_IS_ARM_TARGET OFF)
 set(PS2X_IS_AARCH64_TARGET OFF)
@@ -103,6 +85,3 @@ if(PS2X_BUILD_TEST)
     add_subdirectory("ps2xTest")
 endif()
 
-if(PS2X_BUILD_STUDIO)
-    add_subdirectory("ps2xStudio")
-endif()
