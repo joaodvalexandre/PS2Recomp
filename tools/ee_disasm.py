@@ -3,8 +3,8 @@ branches, and decoding the EE-only instructions capstone does not know (COP2 mac
 comes from the generated code (the runner folder, default ps2xRuntime/src/runner, one file per function, after a
 build) and, with --config, from the names in the game's recompiler TOML ("name@0xADDRESS" entries).
 
-    python tools/ee_disasm.py <ELF> 0x24D050 [--runner <folder>] [--config <file.toml>]      # the function that starts there
-    python tools/ee_disasm.py <ELF> 0x24D050 0x24D078                                       # an address range
+    python tools/ee_disasm.py <ELF> 0x100000 [--runner <folder>] [--config <file.toml>]      # the function that starts there
+    python tools/ee_disasm.py <ELF> 0x100000 0x100028                                       # an address range
     python tools/ee_disasm.py <ELF> sceCdSync                                               # by name
 
 Data references are not resolved; `lui`/`addiu` pairs are left to the reader. Requires `pip install capstone`."""

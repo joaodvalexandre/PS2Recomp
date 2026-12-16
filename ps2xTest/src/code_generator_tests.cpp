@@ -485,7 +485,7 @@ void register_code_generator_tests()
             t.IsTrue(generated.find("GPR_S32(ctx, 6) >= 0") == std::string::npos, "no 32-bit sign test may remain");
         });
 
-        // MKSM: BC2F/BC2T test VU1 busy (VPU-STAT VBS1). MKSM's wait-for-VU1 loop (0x24EA10) tested the VU0
+        // MKSM: BC2F/BC2T test VU1 busy (VPU-STAT VBS1). A game's wait-for-VU1 loop tested the VU0
         // STATUS Z flag and spun forever after the movie before a stage.
         tc.Run("BC2T and BC2F test VU1 busy in VPU-STAT", [](TestCase &t) {
             R5900Decoder decoder;

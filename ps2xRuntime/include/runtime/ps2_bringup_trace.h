@@ -1,7 +1,7 @@
 #pragma once
 
-// MKSM: the bring-up diagnostics of a recompiled game, in the runtime for any game (moved from the MKSM override
-// module; the game module keeps its MKSM_* names as aliases of these PS2X_* variables).
+// MKSM: the bring-up diagnostics of a recompiled game, in the runtime for any game (moved from a game's override
+// module; a game module may keep its own names as aliases of these PS2X_* variables).
 //
 //   PS2X_TRACE_CALLS=0xADDR,...   counts the calls of up to 32 guest functions, logs the first eight of each (a0..a3, ra)
 //                                 and, every PS2X_TRACE_SUMMARY calls (3000) of the first one, a summary: counts, time,

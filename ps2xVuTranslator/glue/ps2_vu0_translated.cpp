@@ -17,10 +17,10 @@
 //   PS2X_VU0_STATS=1    (diagnostic) with PS2X_VU0=1: a [ps2x-vu0] line every 10 s with the launches translated and
 //                       interpreted. The verify modes always print their counts.
 //
-// MAC and status flags: the translation does not produce the ones a launch leaves (the translator's PROGRESS.md in the game repository). The EE
+// MAC and status flags: the translation does not produce the ones a launch leaves (the translator's progress notes). The EE
 // never reads them after a microprogram: the game's code never reads the status register with CFC2, and each of its
 // CFC2 reads of the MAC (VI17) and clip (VI18) registers comes a few instructions after a VU0 macro instruction that
-// rewrites them (checked over the whole ELF on 2026-12-05, docs/MKSM.md).
+// rewrites them (checked over the whole ELF of the game this was written for, on 2026-12-05).
 #include "ps2_runtime.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_memory.h"

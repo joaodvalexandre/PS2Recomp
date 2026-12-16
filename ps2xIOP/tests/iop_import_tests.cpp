@@ -98,7 +98,7 @@ namespace
         return false;
     }
 
-    // MKSM: a block freed on the IOP heap is used again (MKSM loads every sound bank through a 32 KB transfer buffer
+    // MKSM: a block freed on the IOP heap is used again (a game may load every sound bank through a 32 KB transfer buffer
     // it allocates and frees; with a bump allocator the heap ran out after a few room changes)
     bool testHeapReusesFreedBlocks()
     {

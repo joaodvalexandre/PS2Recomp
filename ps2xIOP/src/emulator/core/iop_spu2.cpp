@@ -738,7 +738,7 @@ namespace ps2x::iop::detail
         if (!v.active)
             return 0;
         // pitch 4.12 (0x1000 = 48 kHz); the hardware's 4-point gaussian interpolation over the last four samples, with
-        // bits 4-11 of the counter as the table index (MKSM: was linear between the last two, which left the images of
+        // bits 4-11 of the counter as the table index (was linear between the last two, which left the images of
         // the samples' spectrum in the output: a crunchy sound on pitched instruments and drums)
         v.pitchCounter += std::min<uint32_t>(v.pitch, 0x3FFFu);
         while (v.pitchCounter >= 0x1000u && v.active)

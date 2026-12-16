@@ -811,7 +811,7 @@ void register_ps2_gs_tests()
         // MKSM: libgraph's display modes. sceGsResetGraph sets SMODE1 for the video mode (a GS emulation that models the CRTC,
         // paraLLEl-GS, reads the mode from it) and the display registers directly; sceGsSetDefDBuff fills DISPLAY in output
         // clocks and raster lines as libgraph does; the CPU backend shows half of DH's lines per field in interlaced frame
-        // mode, so MKSM's 640x256 PAL fields are still presented at their own height.
+        // mode, so a game's 640x256 PAL fields are still presented at their own height.
         tc.Run("libgraph's PAL display modes: SMODE1, DISPLAY in clocks and lines, a field's height", [](TestCase &t)
         {
             PS2Runtime runtime;
@@ -4717,7 +4717,7 @@ void register_ps2_gs_tests()
         });
 
         // MKSM: field rendering is shown as the TV picture: the displayed field and the one before it woven at twice the
-        // height, in the order that combs least, each row blended with its neighbours. MKSM draws every other
+        // height, in the order that combs least, each row blended with its neighbours. a game draws every other
         // field half a line lower in its own vertices; shown one after the other, the picture moved a line every frame.
         // MKSM: a 2x field of paraLLEl-GS's field-aware scanout keeps its own rows (the even ones), which the weave
         // then interleaves as at 1x: the woven high-resolution picture (PS2X_GS_RESOLUTION=2).
@@ -5248,7 +5248,7 @@ void register_ps2_gs_tests()
 
             // a folder
             namespace fs = std::filesystem;
-            const fs::path dir = fs::temp_directory_path() / "mksm_pack_index_test";
+            const fs::path dir = fs::temp_directory_path() / "ps2x_pack_index_test";
             fs::remove_all(dir);
             fs::create_directories(dir / "deep" / "er");
             auto touch = [&](const fs::path &p, size_t n)
@@ -5931,7 +5931,7 @@ void register_ps2_gs_tests()
                      "a vertical blank should reach the backend with the field and the weave setting");
             gs.setFieldBlending(false);
             gs.vblank();
-            t.IsTrue(raw.vblanks == 2u && !raw.vblankDeinterlace, "MKSM_DEINTERLACE=0 should reach the backend too");
+            t.IsTrue(raw.vblanks == 2u && !raw.vblankDeinterlace, "PS2X_DEINTERLACE=0 should reach the backend too");
             gs.setFieldBlending(true);
 
             gs.latchHostPresentationFrame();

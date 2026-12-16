@@ -115,7 +115,7 @@ namespace ps2x::iop::detail
         void clearOutput() noexcept { m_output.clear(); }
         void trimOutput(size_t maxFrames); // drops the oldest frames beyond maxFrames
 
-        // ---- MKSM: switches (the defaults are the ones of the game; the environment sets them in the constructor)
+        // ---- MKSM: switches (the defaults are the ones of a game; the environment sets them in the constructor)
         void setSweepsEnabled(bool enabled) noexcept { m_sweeps = enabled; }
         void setWetAsDry(bool enabled) noexcept { m_wetAsDry = enabled; }
         // a trace line sink (null: no trace): a key-on and an unheard voice's end are logged through it

@@ -4,7 +4,7 @@
 // MKSM: the map of a disc whose files were extracted, so that a read of the disc's own sectors needs no image. Each
 // sector of the disc is in one range: a file's (served from the extracted file), stored (the few sectors that are in no
 // file, kept in a side file: system area, volume descriptors, directories) or zero. Written by an installer that reads
-// the image once (the WuShi launcher), read by the runtime (Support.h, readCdSectors), at <cd root>/disc.map with the
+// the image once (a launcher), read by the runtime (Support.h, readCdSectors), at <cd root>/disc.map with the
 // stored sectors in <cd root>/disc.sectors. No dependencies beyond the standard library.
 //
 // disc.map, text:   "disc-map 1 <total sectors>"

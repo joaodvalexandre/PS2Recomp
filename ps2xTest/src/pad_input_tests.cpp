@@ -126,7 +126,7 @@ void register_pad_input_tests()
         });
 
         // MKSM: the IOP's pad driver keeps the buffer given to scePadPortOpen up to date (two 128-byte halves, each
-        // starting with the 32 bytes scePadRead returns). MKSM reads its buttons from there;
+        // starting with the 32 bytes scePadRead returns). a game may read its buttons from there;
         // with the buffer left at zero every button looked held and no press registered.
         // MKSM: a port's own override comes before the one of every port, and leaves the other port alone
         tc.Run("scePadRead uses a port's own override first", [](TestCase &t)

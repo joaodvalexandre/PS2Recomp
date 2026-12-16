@@ -1,6 +1,6 @@
 // vu1gen: ahead-of-time translator of the game's VU1 and VU0 programs.
 //
-//   vu1gen --elf <SLES_535.24> [--images <config/vu1_images.txt>] [--vu0-images <config/vu0_images.txt>]
+//   vu1gen --elf <game ELF> [--images <config/vu1_images.txt>] [--vu0-images <config/vu0_images.txt>]
 //          [--listing <folder>] [--out <folder>] [--report <file>]
 //
 // Reads the images the configurations name from the game ELF (at least one configuration), checks them against the

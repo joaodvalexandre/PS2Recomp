@@ -287,7 +287,7 @@ struct GSPresentationRequest
     uint64_t bgcolor = 0;
     uint64_t vsyncTick = 0;
     uint32_t field = 0;
-    bool deinterlace = true; // MKSM: false shows the fields one by one (MKSM_DEINTERLACE=0, GS::setFieldBlending)
+    bool deinterlace = true; // MKSM: false shows the fields one by one (PS2X_DEINTERLACE=0, GS::setFieldBlending)
     GSFrameReg contextFrames[2]{};
     GSFrameReg preferredSource{};
     uint32_t preferredDestFbp = 0;

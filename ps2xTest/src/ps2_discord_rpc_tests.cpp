@@ -20,7 +20,7 @@ namespace
     Activity sampleActivity()
     {
         Activity a;
-        a.details = "Playing MKSM";
+        a.details = "Playing a game";
         a.startUnix = 1765000000;
         return a;
     }
@@ -39,7 +39,7 @@ namespace
 
         bool start()
         {
-            char name[] = "/tmp/mksm-discord-test-XXXXXX";
+            char name[] = "/tmp/ps2x-discord-test-XXXXXX";
             const int tmp = mkstemp(name);
             if (tmp < 0)
                 return false;
@@ -169,16 +169,16 @@ void register_ps2_discord_rpc_tests()
                      "the handshake carries version 1 and the client id");
             t.Equals(setActivityJson(sampleActivity(), 4242, "1"),
                      std::string("{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":4242,\"activity\":{\"details\":"
-                                 "\"Playing MKSM\",\"timestamps\":{\"start\":1765000000}}},"
+                                 "\"Playing a game\",\"timestamps\":{\"start\":1765000000}}},"
                                  "\"nonce\":\"1\"}"),
                      "details and start time, no empty fields");
             Activity a = sampleActivity();
             a.state = "Goro's Lair";
             a.largeImage = "icon";
-            a.largeText = "MKSM";
+            a.largeText = "Example";
             const std::string json = setActivityJson(a, 1, "2");
             t.IsTrue(json.find("\"state\":\"Goro's Lair\"") != std::string::npos, "the state is included when set");
-            t.IsTrue(json.find("\"assets\":{\"large_image\":\"icon\",\"large_text\":\"MKSM\"}") != std::string::npos,
+            t.IsTrue(json.find("\"assets\":{\"large_image\":\"icon\",\"large_text\":\"Example\"}") != std::string::npos,
                      "the assets are included when set");
         });
 
@@ -195,7 +195,7 @@ void register_ps2_discord_rpc_tests()
             client.stop();
             t.Equals(fake.handshake, std::string("{\"v\":1,\"client_id\":\"987654321\"}"), "the handshake arrived");
             t.IsTrue(fake.activity.find("\"cmd\":\"SET_ACTIVITY\"") != std::string::npos, "the activity arrived");
-            t.IsTrue(fake.activity.find("Playing MKSM") != std::string::npos,
+            t.IsTrue(fake.activity.find("Playing a game") != std::string::npos,
                      "the activity holds the text");
             t.IsTrue(fake.gotPong, "the PING was answered with a PONG");
             t.Equals(fake.pong, std::string("{\"n\":7}"), "the PONG repeats the PING's payload");

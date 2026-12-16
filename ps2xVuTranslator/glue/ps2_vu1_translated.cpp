@@ -1,6 +1,6 @@
 // VU1 programs translated ahead of time (ps2xVuTranslator) in place of upstream's interpreter.
 //
-// The game's VU1 microcode is translated to C++ at build time (the translator's PROGRESS.md in the game repository); the generated library
+// The game's VU1 microcode is translated to C++ at build time (the translator's progress notes); the generated library
 // (vu1n_programs) is linked into the runner by ps2xVuTranslator/cmake/translation.cmake. This file replaces the VIF1 MSCAL
 // and MSCNT callbacks upstream's runtime installs (PS2Runtime::syncCoreSubsystems) and runs a launch with the
 // translated program when the micro memory is one of the translated images and the entry is one of its entries;

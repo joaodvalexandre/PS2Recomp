@@ -199,8 +199,8 @@ void register_ps2_memory_tests()
         tc.Run("the window title starts with the game's name when one is set", [](TestCase &t)
         {
             t.IsTrue(ps2_frame_counter::titleName().empty(), "no name is set by default");
-            t.Equals(ps2_frame_counter::windowTitle("MKSM", 1234u, 20.0),
-                     std::string("MKSM | frame 1234 | 20.0 fps"),
+            t.Equals(ps2_frame_counter::windowTitle("Example", 1234u, 20.0),
+                     std::string("Example | frame 1234 | 20.0 fps"),
                      "the title should show the name, the displayed frames and the frame rate");
         });
 
@@ -2441,7 +2441,7 @@ void register_ps2_memory_tests()
             t.Equals(mem.readIORegister(kFromSpr + 0x20u), 0u, "QWC should be consumed");
         });
 
-        // MKSM: MKSM builds its text packets in the scratchpad and sends them with sceDmaSend(gif, offset |
+        // MKSM: a game builds its text packets in the scratchpad and sends them with sceDmaSend(gif, offset |
         // 0x80000000). Bit 31 of a DMA address selects the scratchpad; the runtime read main memory at the offset (an
         // empty chain at address 0) and no text was drawn.
         tc.Run("DMA addresses with the SPR bit read the scratchpad", [](TestCase &t)

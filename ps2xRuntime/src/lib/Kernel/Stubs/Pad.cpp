@@ -662,7 +662,7 @@ namespace ps2_stubs
 
         // MKSM: the IOP's pad driver keeps the buffer given to scePadPortOpen up to date: two 128-byte halves (libpad's
         // scePadGetDmaStr takes the one with the newer frame count), each starting with the 32 bytes scePadRead returns.
-        // MKSM reads its buttons and sticks straight from it (bytes 2-7, at 0x212808); left at
+        // A game may read its buttons and sticks straight from it (bytes 2-7); left at
         // zero, every button looked held and no press ever registered.
         uint32_t dmaAddr = 0u;
         {
